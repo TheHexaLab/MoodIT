@@ -1054,6 +1054,37 @@ describe('réconciliation via polling de secours', () => {
     vi.useRealTimers();
   });
 
+  it('verdict poussé PENDANT la lecture du statut au plafond : consommé, pas « non confirmée »', async () => {
+    // Marqueur expiré : l'attente conclut aussitôt, après une dernière lecture du statut. Le verdict
+    // arrive pendant cette lecture ; l'effet des verdicts tardifs passe avant que lateRef soit posé.
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({ answers: {}, attemptsBefore: 0, attemptId: 9, submittedAt: Date.now() - 50 * 60_000 })
+    );
+    let outcome: AttemptOutcome | null = null;
+    let history: AttemptSummary[] = [];
+    let releaseStatus: ((s: 'pending') => void) | null = null;
+    const onFetchAttemptStatus = vi.fn(() => new Promise<'pending'>((r) => { releaseStatus = r; }));
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => history),
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        onFetchAttemptStatus,
+        attemptOutcome: outcome,
+        submissionNotConfirmedMessage: 'NOT_CONFIRMED',
+      })
+    );
+    await waitFor(() => expect(releaseStatus).not.toBeNull());
+    outcome = { quizId: QUIZ_ID, attemptId: 9, ok: true };
+    rerender();
+    history = [summary(9)];
+    await act(async () => { releaseStatus!('pending'); });
+    await waitFor(() => expect(result.current.result?.attemptId).toBe(9));
+    expect(result.current.submitError).toBeNull();
+  });
+
   it('remontage APRÈS le plafond, tentative supprimée : son statut donne « vérification impossible »', async () => {
     localStorage.setItem(
       `moodit:quiz-pending-submission:${QUIZ_ID}`,
@@ -1181,11 +1212,23 @@ describe('réconciliation via polling de secours', () => {
     const before = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
     unmount();
     const callsBefore = onFetchAttempts.mock.calls.length;
-    await act(async () => { rejectPost(new SubmissionInProgressError(coreId)); });
+    // Le 409 arrive 5 s plus tard : un marqueur RÉÉCRIT porte cette nouvelle heure, alors que le
+    // marqueur d'avant le POST (laissé tel quel par un retour anticipé) garderait l'ancienne.
+    const later = before.submittedAt + 5_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      await act(async () => { rejectPost(new SubmissionInProgressError(coreId)); });
+    } finally {
+      now.mockRestore();
+    }
     const marker = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
     expect(marker.attemptId).toBe(expectedId);
-    expect(marker.submittedAt).toBeGreaterThanOrEqual(before.submittedAt);
-    if (expectedId === undefined) expect(marker.knownAttemptIds).toEqual([5]);
+    expect(marker.submittedAt).toBe(later);
+    if (expectedId === undefined) {
+      expect(marker.knownAttemptIds).toEqual([5]);
+      // Vue démontée : pas de relecture, donc pas de liste relue.
+      expect(marker.landedKnownIds).toBeUndefined();
+    }
     // Vue démontée : pas de relecture de l'historique.
     expect(onFetchAttempts.mock.calls.length).toBe(callsBefore);
   });

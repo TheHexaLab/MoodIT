@@ -236,7 +236,10 @@ déploiement et avertit si elle n'est pas au moins 1 ; vérifier à la main :
   propre filet : `RpcGradingIntegrationTest` (six langages, forge refusée), et l'isolation du
   conteneur `RunnerSandboxIntegrationTest`. Les cas JSX/TSX et HTML exigent les bundles vendor
   (`react-runtime.js`, `htmlparser.js`) via `APP_VENDOR_DIR` (la CI les extrait de l'étape `jsvendor`) ;
-  sans eux, ils s'ignorent. En local : cf. `scripts/`.
+  sans eux, ils s'ignorent. En local, depuis la racine du dépôt (mêmes commandes que la CI) :
+  `docker build --target jsvendor -t moodit-jsvendor execution-service`, puis
+  `cid=$(docker create moodit-jsvendor) && mkdir -p vendor-ci && docker cp "$cid:/out/." vendor-ci/ && docker rm "$cid"`,
+  et lancer les tests avec `APP_VENDOR_DIR=$PWD/vendor-ci`.
   Couvre aussi les limites : un état SQL de plus de 100 Ko reçu complet, et une allocation bornée
   au-dessus de la limite mémoire, tuée par elle (avec un témoin sous la limite, qui réussit).
 - **Runner des compilés** : `RpcGradingIntegrationTest` et `RunnerSandboxIntegrationTest` (même job CI ; construit d'abord les

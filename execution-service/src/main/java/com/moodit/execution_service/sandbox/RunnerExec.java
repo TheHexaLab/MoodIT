@@ -48,10 +48,21 @@ public class RunnerExec {
     /**
      * Démarrage du conteneur + compilation : doit COUVRIR le budget de compilation du superviseur
      * (EXEC_COMPILE_TIMEOUT_S = 60 s), sinon le mur tue le conteneur pendant une compilation
-     * légitime (rustc, mcs…) et l'utilisateur reçoit un 502 au lieu d'une erreur claire.
+     * légitime (rustc, mcs…) et l'utilisateur reçoit un 502 au lieu d'une erreur claire. Le mur
+     * n'ajoute ensuite que {@code timeoutMs}, alors que le superviseur arrondit le temps limite
+     * d'exécution à la seconde avec un PLANCHER d'1 s ({@code max(1, timeout_ms // 1000)}) : la
+     * seconde manquante est comptée ici aussi, avec {@link #STARTUP_MARGIN_MS}. Invariant
+     * (vérifié contre supervisor.py par DockerEvaluatorTest) :
+     * {@code WALL_OVERHEAD_MS >= EXEC_COMPILE_TIMEOUT_S × 1000 + 1 000 + STARTUP_MARGIN_MS}.
      */
     static final long WALL_OVERHEAD_MS = 75_000;
-    private static final long DEFAULT_RUN_TIMEOUT_MS = 3_000;
+    /**
+     * Démarrage hors compilation et hors exécution : création du conteneur, copie du job,
+     * lancement de l'interpréteur Python du superviseur et lecture de sa sortie — quelques
+     * secondes sur un hôte chargé, d'où 10 s.
+     */
+    static final long STARTUP_MARGIN_MS = 10_000;
+    static final long DEFAULT_RUN_TIMEOUT_MS = 3_000;
 
     private final DockerSandbox sandbox;
     private final String imagePrefix;

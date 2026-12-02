@@ -375,11 +375,10 @@ class QuizServiceSubmitIT {
     em.getEntityManager().createNativeQuery("UPDATE quiz SET allow_retry = TRUE").executeUpdate();
     // Une tentative déjà corrigée avant (la reprise laisse passer le comptage) : le pending
     // est la n° 2. Les conditions « pending » de la requête d'agrégats (snapshotForSubmission,
-    // mockée dans les tests unitaires) sont vérifiées dans cette classe, sur la vraie base — ce
-    // test-ci n'en vérifie aucune : celle de l'id par
-    // attemptNumberingGap_nextSubmissionTakesMaxPlusOne (sans elle, des tentatives corrigées
-    // passeraient pour un pending), celle de la relance par
-    // failedRegradeThenOwnPending_isInProgressNotRegrade.
+    // mockée dans les tests unitaires) sont vérifiées dans cette classe, sur la vraie base :
+    // celle de l'id ici même (sans elle, la tentative n° 1 corrigée passerait pour un pending et
+    // la première soumission serait refusée) et par attemptNumberingGap_nextSubmissionTakesMaxPlusOne,
+    // celle de la relance par failedRegradeThenOwnPending_isInProgressNotRegrade.
     persistAttempt(em.find(Quiz.class, quizId), em.getEntityManager()
         .createQuery("SELECT u FROM User u WHERE u.email = :email", User.class)
         .setParameter("email", USER_EMAIL).getSingleResult(), 1, "done");

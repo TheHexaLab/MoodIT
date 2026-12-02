@@ -614,6 +614,13 @@ export function useQuizAttempt({
           // Avant de conclure « non confirmée » (plafond, ou retour après lui) : une tentative
           // supprimée ou déjà corrigée se reconnaît à son statut.
           if (await settledByStatus()) return;
+          // Verdict poussé PENDANT cette lecture du statut : l'effet des verdicts tardifs a couru
+          // avant que lateRef soit posé ci-dessous — il est traité ici, sinon il était perdu.
+          const pushedDuringStatus = takeOutcome();
+          if (pushedDuringStatus) {
+            await settle(pushedDuringStatus);
+            return;
+          }
           // Plafond atteint sans verdict : l'attente bloquante cesse, réponses restaurées et renvoi
           // possible. Le verdict, s'il arrive encore, sera consommé (lateRef). Le marqueur, lui,
           // est GARDÉ (expiré) s'il vient d'expirer : effacé, le remontage restaurait le brouillon
@@ -680,11 +687,12 @@ export function useQuizAttempt({
         setCurrentAttemptId(null);
         setPhase('taking');
         setLoading(false);
-        // Marqueur SANS id (rechargement pendant le POST : le 202 n'a pas été lu) : son statut ne
-        // peut pas être lu, et une tentative supprimée laisserait le voile jusqu'au plafond.
-        // Attente bloquante bornée (RECONCILE_FAST_MS) puis « non confirmée » : « Réessayer »
-        // relit l'historique, sinon renvoie — un 409 « en_cours » donne l'id et rejoint l'attente,
-        // sans perte.
+        // Marqueur SANS id — onglet rechargé ou fermé pendant le POST (réponse jamais lue), retour
+        // sur le quiz avant la réponse du POST, ou 409 « en_cours » sans id : son statut ne peut
+        // pas être lu, et une tentative supprimée laisserait le voile jusqu'au plafond. Attente
+        // bloquante bornée (RECONCILE_FAST_MS) puis « non confirmée » : « Réessayer » relit
+        // l'historique, sinon renvoie — un 409 « en_cours » donne en général l'id (core peut
+        // l'omettre : voie des tentatives connues) et rejoint l'attente, sans perte.
         await reconcilePending(
           initialQuiz.id,
           pending,

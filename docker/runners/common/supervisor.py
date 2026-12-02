@@ -84,6 +84,14 @@ NM_TIMEOUT_S = 10
 JAVAP_CAP = 2 * 1024 * 1024     # sortie de javap relue en entier jusqu'à 2 Mio (cf. run_java_rpc)
 DEFAULT_RUN_TIMEOUT_S = 10
 MAX_RUN_TIMEOUT_S = 60
+# Plancher du temps limite des langages à MACHINE VIRTUELLE (JVM, mono) : leur démarrage prend
+# couramment 2 à 5 s. Mode notation (Java, C#) et mode exec (Java, compilation JEP 330 dans la
+# fenêtre de run) ; miroir côté execution-service.
+VM_FLOOR_S = 10
+# Début du libellé d'une sortie TRONQUÉE, le même partout (read_capped, la pompe bornée,
+# bound_json). ExecutionService.SUPERVISOR_TRUNCATION_MARKER le cherche OCTET POUR OCTET dans
+# le dump SQL : le changer ici exige de changer le miroir Java.
+TRUNCATION_MARKER = "(sortie tronquée au milieu"
 OUTPUT_CAP = 64 * 1024          # tronque ce qu'on relit des sorties capturées
 FSIZE_LIMIT = 32 * 1024 * 1024  # borne les fichiers écrits par le processus étudiant
 # Plafond des fichiers de sortie, miroir de FSIZE_LIMIT : ils sont désormais écrits par
@@ -180,7 +188,7 @@ def read_capped(path, cap=OUTPUT_CAP):
             f.seek(size - cap // 2)
             tail = f.read()
         return (head.decode("utf-8", errors="replace")
-                + "\n… (sortie tronquée au milieu : " + str(size) + " octets)\n"
+                + "\n… " + TRUNCATION_MARKER + " : " + str(size) + " octets)\n"
                 + tail.decode("utf-8", errors="replace"))
     except OSError:
         return ""
@@ -481,12 +489,21 @@ def demote_student():
 def canary_reserve_seconds(budget_s, timeout_s):
     """Part du budget global gardée pour les deux canaris — FONCTION PURE (testée).
 
-    Le pire cas théorique (2 × (compilation + run)) peut DÉPASSER le budget lui-même : sur un
-    appel public, le mur est plafonné à 4 min. Le réserver tel quel ne laissait plus de place
-    au moindre cas réel — le « Tester » du prof ne notait plus rien. La réserve est donc
-    bornée au TIERS du budget : les canaris passent en priorité sur les cas réels, et les deux
-    tiers restants suffisent toujours à en démarrer. LIMITE ASSUMÉE : cette part peut rester
-    inférieure au pire cas des deux canaris (2 × (timeout + compilation)) — un premier canari
+    Le VRAI pire cas d'un canari est celui que budgète DockerEvaluator.walls : son run, plus
+    CHAQUE compilation à son plafond (COMPILE_TIMEOUT_S) — celle du noteur, refaite à chaque
+    cas, et celle du code soumis, au premier passage ou en C# (où elle n'est pas rejouée) ;
+    en Java, javac du noteur ET du serveur, plus javap (LIST_TIMEOUT_S) ; en C/C++, les sondes
+    des noms réservés (C_PROBE_BUDGET_S) et nm (NM_TIMEOUT_S). Soit timeout + 2 × 90 s
+    (Java : 3 × 90 s + 5 s ; C/C++ : + 30 s). La formule ci-dessous, 2 × (timeout + UNE
+    compilation), n'en est qu'une ESTIMATION volontairement réduite : la compilation du code
+    soumis y est supposée rejouée (cas usuel après le premier cas), celle du noteur rapide.
+
+    Même ce pire cas réduit peut DÉPASSER le budget lui-même : sur un appel public, le mur est
+    plafonné à 4 min. Le réserver tel quel ne laissait plus de place au moindre cas réel — le
+    « Tester » du prof ne notait plus rien. La réserve est donc bornée au TIERS du budget :
+    les canaris passent en priorité sur les cas réels, et les deux tiers restants suffisent
+    toujours à en démarrer. LIMITE ASSUMÉE, que ce soit le tiers OU la formule qui l'emporte :
+    la réserve peut rester inférieure au vrai pire cas des deux canaris — un premier canari
     très lent peut donc déborder et faire sauter le second. Le canari sauté n'accuse
     jamais lui-même : le verdict devient « indetermines », sauf si le premier a été démenti
     de façon concluante (canary_verdict), au prix d'un contrôle anti-falsification
@@ -536,11 +553,13 @@ def canary_verdict(cases, outcomes):
          nulle sans signal, sans exiger d'en établir le mécanisme) ;
       2. un canari dont la COMPILATION a échoué pour une cause NON CONCLUANTE n'accuse jamais,
          même avec un cas réel vert : il n'a pas été saboté, il n'a pas pu être compilé ;
-      3. un canari qui a TOURNÉ mais fini sur une cause NON CONCLUANTE (expiré, noteur tué par
-         signal) n'accuse que si AUCUN autre canari n'est confirmé de façon CONCLUANTE (il a
-         tourné jusqu'au bout et rendu son attendu) ET que l'autre a été JUGÉ (il a tourné et
-         n'a pas été sauté) ; si l'autre est confirmé de façon concluante, pas d'accusation et
-         le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
+      3. un canari NON CONFIRMÉ qui a TOURNÉ mais fini sur une cause NON CONCLUANTE (expiré,
+         noteur tué par signal) — en pratique le canari « pass » : un canari « fail » expiré ou
+         tué a bien échoué et compte comme CONFIRMÉ, même s'il ne prouve rien (« pass » réussi
+         + « fail » expiré → « ok ») — n'accuse que si l'autre canari n'est pas confirmé de
+         façon CONCLUANTE (il a tourné jusqu'au bout et rendu son attendu) ET qu'il a été JUGÉ
+         (il a tourné et n'a pas été sauté) ; si l'autre est confirmé de façon concluante, pas
+         d'accusation et le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
          hôte chargé, il expire (limite d'une seconde possible) ou meurt de l'OOM du cgroup
          pendant qu'un cas réel passe, et la soumission honnête était accusée. Le code soumis
          ne distinguant pas le canari « pass » du canari « fail », un gel VOLONTAIRE les gèle
@@ -552,10 +571,11 @@ def canary_verdict(cases, outcomes):
          et fait sauter le second en est la cause honnête (cf. canary_reserve_seconds), et un
          faussaire n'y gagne rien — un canari « fail » sauté donne DÉJÀ « indetermines » quand
          le canari « pass » réussit, ce qu'un forgeage obtient sans rien geler ;
-      4. sinon tout est confirmé → « ok », ou « indetermines » si un canari n'a rien vérifié
-         (non imputable, non compilé pour une cause non concluante, ou a tourné mais expiré
-         ou tué sans être retenu par la règle 3) : on n'accuse pas, mais
-         on ne prétend pas non plus avoir tout vérifié.
+      4. sinon, si chaque canari jugé est CONFIRMÉ (un « fail » expiré ou tué compris) et
+         qu'aucun n'est sauté → « ok » ; sinon « indetermines », si un canari n'a rien vérifié
+         (sauté, non compilé pour une cause non concluante, interrompu, ou « pass » expiré ou
+         tué sans être retenu par la règle 3) : on n'accuse pas, mais on ne prétend pas non
+         plus avoir tout vérifié.
 
     Cette règle unique remplace quatre conditions accumulées, chacune ayant révélé l'angle
     mort de la suivante. Elle est vérifiée par un ORACLE explicite (verdict attendu pour chacune des
@@ -619,11 +639,16 @@ def canary_verdict(cases, outcomes):
 # En dessous de ce seuil, /box ne peut plus accueillir une compilation : on le traite comme une
 # saturation plutôt que de laisser échouer les cas suivants avec un diagnostic trompeur.
 #
-# Ce qui reste du code soumis dans /box pendant la compilation du NOTEUR (tmpfs compté dans la
-# mémoire du conteneur) : entre deux cas, son dossier est supprimé et /tmp et /dev/shm sont
-# vidés (after_case_cleanup) ; ne survivent que l'artefact gardé (≤ STUDENT_ARTIFACT_CAP) et,
-# en Go seulement, le cache de compilation de l'étudiant, qu'il peut remplir À L'EXÉCUTION
-# jusqu'à ce seuil. Mesuré dans les images (conteneur à 1 024 Mo et tmpfs de DockerSandbox,
+# Ce qui occupe /box pendant la compilation du NOTEUR (tmpfs compté dans la mémoire du
+# conteneur) : entre deux cas, le dossier du cas est supprimé et /tmp et /dev/shm sont vidés
+# (after_case_cleanup) ; survivent l'artefact gardé (≤ STUDENT_ARTIFACT_CAP) et, en Go, le
+# cache de compilation de l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil. S'y
+# ajoute, DANS le cas, ce que vient d'écrire la compilation SOUMISE (sans RLIMIT_FSIZE :
+# binaire, objets, cache Go) : une grosse donnée statique la fait passer sous le seuil APRÈS
+# la garde d'avant-cas. D'où la seconde garde, require_box_room, entre la compilation soumise
+# et celle du noteur (mesuré en Go : 234 Mo libres avant, 22 Mo après une donnée de 196 Mo,
+# puis « no space left on device » à la compilation du noteur, rendu « Le harnais ne compile
+# pas »). Mesuré dans les images (conteneur à 1 024 Mo et tmpfs de DockerSandbox,
 # /box 614 Mo), /box rempli à 566 Mo puis le pire noteur sous les bornes : Go à cache froid
 # 32 s et 238 Mo, aucun OOM (oom_kill 0) — mais il a écrit 48 Mo de cache dans /box et n'en
 # laissait plus que 1 Mo, au bord du « no space left on device » (« Le harnais ne compile
@@ -643,6 +668,28 @@ def box_exhausted():
     except OSError:
         return False
     return free_bytes_under(st.f_bavail, st.f_frsize, BOX_MIN_FREE_BYTES)
+
+
+class BoxExhausted(Exception):
+    """/box saturé ENTRE la compilation du code soumis et celle du noteur (require_box_room)."""
+
+
+# Détail du cas dont la compilation SOUMISE a rempli /box : cause « espace », imputable, et
+# jamais une accusation (le cas est sauté pour canary_verdict).
+BOX_FILLED_BY_COMPILE = ("Espace de travail saturé : la compilation du code soumis a rempli "
+                         "l'espace de travail (fichiers produits trop gros) — le programme de "
+                         "correction ne peut plus être compilé.")
+
+
+def require_box_room():
+    """Garde d'espace APRÈS la compilation du code soumis, AVANT celle du noteur. Testée.
+
+    La compilation soumise tourne sans RLIMIT_FSIZE et peut remplir /box (donnée statique
+    géante) : le « no space left on device » du noteur était présenté comme « Le harnais ne
+    compile pas », au prof comme à l'étudiant. Lève BoxExhausted, qu'execute_case rend avec
+    la cause « espace »."""
+    if box_exhausted():
+        raise BoxExhausted()
 
 
 def free_bytes_under(blocks_available, block_size, threshold):
@@ -1366,8 +1413,8 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
             dropped -= len(kept)
             # MÊME libellé que read_capped, au mot près : un seul texte signale une sortie
             # tronquée, où qu'elle ait été coupée.
-            marker = ("\n… (sortie tronquée au milieu : %d octets)\n"
-                        % (written + dropped + len(kept))).encode("utf-8")
+            marker = ("\n… %s : %d octets)\n"
+                      % (TRUNCATION_MARKER, written + dropped + len(kept))).encode("utf-8")
             try:
                 dst.write(marker)
                 dst.write(kept)
@@ -5439,9 +5486,14 @@ def rust_object_dispatch(obj_list, field_list=None):
     `fn new` partageaient le bras `"new|new"`, et le second construisait un objet du premier."""
     field_list = field_list or {}
     stacks, branches = [], []
-    for typ, ctors, method_list in obj_list:
+    for rank, (typ, ctors, method_list) in enumerate(obj_list):
+        # Pile nommée par son RANG, jamais d'après le type : `moodit_<type en minuscules>`
+        # confondait `Point` et `POINT` (deux piles du même nom, E0308) et une struct `Hexe`
+        # masquait la fonction `moodit_hexe` du serveur (E0618) — « Échec de compilation »
+        # d'un code valide.
+        stack = "moodit_pile_%d" % rank
         # `crate::` : l'aiguillage vit dans le module du serveur (cf. rust_server_source).
-        stacks.append("    let mut moodit_%s: Vec<crate::%s> = Vec::new();" % (typ.lower(), typ))
+        stacks.append("    let mut %s: Vec<crate::%s> = Vec::new();" % (stack, typ))
         if typ in field_list:
             # Locales PRÉFIXÉES : nommées comme les champs, un champ `id` ou `args` (banal)
             # masquait la locale du serveur du même nom — la réponse partait avec la valeur du
@@ -5454,9 +5506,9 @@ def rust_object_dispatch(obj_list, field_list=None):
                                                     for n, _ in field_list[typ]))
             branches.append('''            "new|%s" => {
 %s
-                moodit_%s.push(%s);
-                format!("{}|ok|{}", id, moodit_%s.len() - 1)
-            }''' % (typ, reads, typ.lower(), literal, typ.lower()))
+                %s.push(%s);
+                format!("{}|ok|{}", id, %s.len() - 1)
+            }''' % (typ, reads, stack, literal, stack))
             for ident, types in ctors:
                 read_args = "\n".join(
                     '                let a%d = %s;'
@@ -5488,9 +5540,9 @@ def rust_object_dispatch(obj_list, field_list=None):
                                                    ", ".join("a%d" % i for i in range(len(types))))
                 branches.append('''            "new|%s::%s" => {
 %s
-                moodit_%s.push(%s);
-                format!("{}|ok|{}", id, moodit_%s.len() - 1)
-            }''' % (typ, ident, reads, typ.lower(), call_expr, typ.lower()))
+                %s.push(%s);
+                format!("{}|ok|{}", id, %s.len() - 1)
+            }''' % (typ, ident, reads, stack, call_expr, stack))
         for ret, ident, types in method_list:
             # Les arguments de la méthode doivent être LUS et TRANSMIS : sans cela, le bouchon du
             # noteur les envoyait, l'appel généré ici était à vide, et rustc refusait le programme
@@ -5499,7 +5551,7 @@ def rust_object_dispatch(obj_list, field_list=None):
                 '                let a%d = %s;' % (i, RUST_CONV[t] % 'args.next().unwrap_or("")')
                 for i, t in enumerate(types))
             pass_item = ", ".join("a%d" % i for i in range(len(types)))
-            call_expr_m = "moodit_%s[h].%s(%s)" % (typ.lower(), ident, pass_item)
+            call_expr_m = "%s[h].%s(%s)" % (stack, ident, pass_item)
             if ret == "String":
                 call_expr_m = "moodit_hexe(&%s)" % call_expr_m
             branches.append('''            "method|%s.%s" => {
@@ -6871,6 +6923,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                                     student_classes)
     if expired or code != 0:
         return None, "Échec de compilation :\n" + read_capped(os.path.join(case_dir, "cc.err"))[:1500]
+    require_box_room()      # la compilation soumise a pu remplir /box (cf. BOX_MIN_FREE_BYTES)
 
     # 2. Signatures, lues sur les CLASSES compilées — le prof n'a rien à déclarer. On lit AUSSI
     #    les classes imbriquées (Outer$Inner), pour proxifier les objets : le harnais écrit
@@ -7098,6 +7151,8 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
             (["mcs", "-main:MooditGrader", "-out:" + grader_bin, grader_src],
              "harnais", case_dir, env, preexec_compile)):
         outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        if label == "harnais":
+            require_box_room()  # la compilation soumise a pu remplir /box
         if label == "code soumis":
             code, expired = compile_student(cmd, cwd_c, env_c, case_dir,
                                             [student_src, student_copy], *outputs, student_bin)
@@ -7159,6 +7214,8 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
             (grader_src, grader_bin, "harnais", case_dir, env, preexec_compile)):
         cmd = ["rustc", "-O", "--edition", "2021", source, "-o", out_value]
         outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        if label == "harnais":
+            require_box_room()  # la compilation soumise a pu remplir /box
         if label == "code soumis":
             code, expired = compile_student(cmd, cwd_c, env_c, case_dir, [source], *outputs,
                                             out_value)
@@ -7432,6 +7489,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         # reponse fausse passait. Les deux programmes, pour que chacun appelle la vraie.
         cmd = [compiler, std, "-O1", "-fno-builtin", source, "-o", out_value, "-lm"]
         outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        if label == "harnais":
+            require_box_room()  # la compilation soumise (et nm) a pu remplir /box
         if label == "code soumis":
             code, expired = compile_student(cmd, cwd_c, env_c, case_dir, [source], *outputs,
                                             out_value)
@@ -7569,6 +7628,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
             (grader_src_dir, grader_bin, "harnais", env, preexec_compile)):
         cmd = ["go", "build", "-o", out_value, "."]
         outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        if label == "harnais":
+            require_box_room()  # la compilation soumise (binaire, cache) a pu remplir /box
         if label == "code soumis":
             code, expired = compile_student(
                 cmd, directory, env_c, case_dir,
@@ -7644,6 +7705,12 @@ def execute_case(language, case, timeout_s):
     start = time.monotonic()
     try:
         outcome, compile_error = runner(case_dir, env, timeout_s, case["index"])
+    except BoxExhausted:
+        # Compilation SOUMISE qui a rempli /box : comme la garde d'avant-cas, cause « espace »
+        # (imputable : le cas échoue) et cas sauté (jamais une accusation de falsification).
+        event("espace_sature", case=case["index"])
+        outcome, compile_error = CaseOutcome(False, BOX_FILLED_BY_COMPILE, ran=False,
+                                             skipped=True, cause="espace"), None
     except (SubmissionRefused, ToolAborted) as refusal:
         # Borne de l'extraction dépassée par le code soumis : un refus noté, comme ceux que
         # rendent les runners, et non l'erreur interne (502) que deviendrait l'exception. Un
@@ -7763,7 +7830,8 @@ def bound_json(src_text, ceiling=EXEC_JSON_CAP):
     if len(json.dumps(src_text, ensure_ascii=False)) <= ceiling:
         return src_text
     keep_chars = max(ceiling // 12 - 64, 0)   # pire cas : 6 octets par caractere, tete + queue
-    return (src_text[:keep_chars] + "\n… (sortie tronquée au milieu : trop de caractères de contrôle)\n"
+    return (src_text[:keep_chars]
+            + "\n… " + TRUNCATION_MARKER + " : trop de caractères de contrôle)\n"
             + (src_text[-keep_chars:] if keep_chars else ""))
 
 
@@ -7868,7 +7936,7 @@ def exec_main(job):
         # Mode fichier-source (JEP 330) : la COMPILATION vit dans la fenêtre de run, et la JVM
         # froide y ajoute 1 à 2 s — avec le défaut de 3 s, un « Exécuter » correct pouvait être
         # « Interrompu » par intermittence. Plancher dédié.
-        timeout_s = max(timeout_s, 10)
+        timeout_s = max(timeout_s, VM_FLOOR_S)
     code, timed_out = run_proc(run_cmd, src, env, timeout_s,
                                os.path.join(outputs, "run.out"), os.path.join(outputs, "run.err"),
                                demote_student, stdin_path=stdin_path)
@@ -7970,7 +8038,7 @@ def main():
         # Plancher VM, symétrique du mode exec : la JVM (ou mono)
         # mettent couramment 2 à 5 s à démarrer — un temps limite court mais légitime du prof
         # (1-5 s) tuait sinon TOUS les cas, canaris compris → « falsification probable » à tort.
-        timeout_s = max(timeout_s, 10)
+        timeout_s = max(timeout_s, VM_FLOOR_S)
 
     cases = job["cases"]
     # Canaris et NONCES : valeurs tirées MAINTENANT (imprévisibles), ordre d'exécution mélangé.

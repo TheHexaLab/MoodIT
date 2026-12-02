@@ -702,7 +702,7 @@ class DockerEvaluatorTest {
     }
 
     @Test
-    void java_mirrors_match_the_supervisor_constants() throws java.io.IOException {
+    void java_mirrors_match_the_supervisor_constants() throws Exception {
         // Ces valeurs sont RECOPIÉES côté Java ; rien ne les reliait à leurs originaux. Un délai
         // relevé côté superviseur sans son miroir faisait tuer au mur des notations légitimes (et
         // une ligne témoin renommée d'un seul côté faisait compter une panne de plateforme contre
@@ -721,11 +721,36 @@ class DockerEvaluatorTest {
                 .isEqualTo(DockerEvaluator.C_TOOLS_BUDGET_MS);
         assertThat(supervisorSeconds(supervisor, "C_PREPROCESS_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.C_PREPROCESS_BUDGET_MS);
-        // Mode exec : le surcoût du mur (démarrage du conteneur + compilation, le temps limite
+        // Mode exec : le surcoût du mur (démarrage du conteneur + compilation ; le temps limite
         // d'exécution s'y AJOUTE dans RunnerExec) doit COUVRIR la compilation du superviseur,
-        // avec une marge pour le démarrage — sinon un rustc ou un mcs légitime finit en 502.
-        assertThat(RunnerExec.WALL_OVERHEAD_MS)
-                .isGreaterThan(supervisorSeconds(supervisor, "EXEC_COMPILE_TIMEOUT_S") * 1000);
+        // la seconde de PLANCHER de son temps limite d'exécution (max(1, timeout_ms // 1000),
+        // que le mur n'ajoute pas) et le démarrage — sinon un rustc ou un mcs légitime finit
+        // en 502.
+        assertThat(RunnerExec.WALL_OVERHEAD_MS).isGreaterThanOrEqualTo(
+                supervisorSeconds(supervisor, "EXEC_COMPILE_TIMEOUT_S") * 1000 + 1_000
+                        + RunnerExec.STARTUP_MARGIN_MS);
+        // Java en mode exec n'a pas d'étape de compilation (JEP 330 : elle vit dans la fenêtre
+        // de run), mais son temps limite y est relevé au plancher VM, que le mur n'ajoute pas :
+        // le surcoût doit le couvrir aussi.
+        assertThat(RunnerExec.WALL_OVERHEAD_MS).isGreaterThanOrEqualTo(
+                supervisorSeconds(supervisor, "VM_FLOOR_S") * 1000 + RunnerExec.STARTUP_MARGIN_MS);
+        // Temps limites : défaut et plafond par cas (notation), défaut du mode exec, plancher VM
+        // (Java, C#) — le mur se calcule sur ces valeurs, le superviseur les applique.
+        assertThat(supervisorSeconds(supervisor, "DEFAULT_RUN_TIMEOUT_S") * 1000)
+                .isEqualTo(DockerEvaluator.DEFAULT_RUN_TIMEOUT_MS);
+        assertThat(supervisorSeconds(supervisor, "MAX_RUN_TIMEOUT_S") * 1000)
+                .isEqualTo(RunnerExec.MAX_RUN_TIMEOUT_MS);
+        assertThat(supervisorSeconds(supervisor, "EXEC_DEFAULT_TIMEOUT_S") * 1000)
+                .isEqualTo(RunnerExec.DEFAULT_RUN_TIMEOUT_MS);
+        assertThat(supervisorSeconds(supervisor, "VM_FLOOR_S") * 1000)
+                .isEqualTo(DockerEvaluator.VM_FLOOR_MS);
+        // Libellé d'une sortie tronquée, cherché OCTET POUR OCTET dans le dump SQL par
+        // ExecutionService (autre paquet : lu par réflexion, la constante reste privée au paquet).
+        java.lang.reflect.Field marker = com.moodit.execution_service.service.ExecutionService.class
+                .getDeclaredField("SUPERVISOR_TRUNCATION_MARKER");
+        marker.setAccessible(true);
+        assertThat(supervisorConstant(supervisor, "TRUNCATION_MARKER"))
+                .isEqualTo("\"" + marker.get(null) + "\"");
     }
 
     @Test

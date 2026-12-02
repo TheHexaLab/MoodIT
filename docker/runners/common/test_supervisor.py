@@ -1377,6 +1377,50 @@ class ObjectApiTest(unittest.TestCase):
         self.assertEqual(supervisor.rust_object_api(self.RUST),
                          [("Rectangle", [("new", ["i32", "i32"])], [("i32", "aire", [])])])
 
+    def test_rust_stacks_are_named_by_rank_not_by_type(self):
+        # `moodit_<type en minuscules>` : `Point` et `POINT` avaient deux piles du même nom
+        # (E0308), une struct `Hexe` masquait la fonction `moodit_hexe` du serveur (E0618).
+        sources = {
+            "casse": ("pub struct Point { v: i32 }\nimpl Point {\n"
+                      "    pub fn new(v: i32) -> Point { Point { v } }\n"
+                      "    pub fn val(&self) -> i32 { self.v }\n}\n"
+                      "pub struct POINT { w: i32 }\nimpl POINT {\n"
+                      "    pub fn new(w: i32) -> POINT { POINT { w } }\n"
+                      "    pub fn val(&self) -> i32 { self.w }\n}\n"),
+            "Hexe": ("pub struct Hexe { s: String }\nimpl Hexe {\n"
+                     "    pub fn new(s: String) -> Hexe { Hexe { s } }\n"
+                     "    pub fn texte(&self) -> String { self.s.clone() }\n}\n"),
+        }
+        generated = {}
+        for label, src in sources.items():
+            extraction = supervisor.blank_code(src, rust=True)
+            obj_list = supervisor.rust_object_api(extraction)
+            fields = supervisor.rust_capture_fields(extraction)
+            stacks, branches = supervisor.rust_object_dispatch(obj_list, fields)
+            for rank, (typ, _, _) in enumerate(obj_list):
+                self.assertIn("let mut moodit_pile_%d: Vec<crate::%s>" % (rank, typ), stacks)
+            self.assertNotIn("moodit_point", stacks + branches)
+            self.assertNotIn("let mut moodit_hexe", stacks)
+            generated[label] = supervisor.rust_server_source(
+                supervisor.rust_signatures(extraction), src, obj_list, fields)
+        self.assertEqual(2, len(supervisor.rust_object_api(
+            supervisor.blank_code(sources["casse"], rust=True))))
+        # Compilation RÉELLE (conteneur moodit-runner-rust) ; ignorée sans rustc.
+        if not shutil.which("rustc"):
+            self.skipTest("rustc absent : compilation des serveurs non exécutée")
+        work = tempfile.mkdtemp()
+        try:
+            for label, source in generated.items():
+                with self.subTest(label=label):
+                    path = os.path.join(work, "etu.rs")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(source)
+                    built = subprocess.run(["rustc", "--edition", "2021", "etu.rs", "-o", "etu"],
+                                           cwd=work, capture_output=True, text=True, timeout=300)
+                    self.assertEqual(0, built.returncode, built.stderr[-1500:])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def test_rust_stub_and_dispatch(self):
         obj_list = supervisor.rust_object_api(self.RUST)
         field_list = supervisor.rust_struct_fields(self.RUST)
@@ -1384,7 +1428,7 @@ class ObjectApiTest(unittest.TestCase):
         self.assertIn("struct Rectangle {\n    largeur: i32,\n    hauteur: i32,\n}", stub_src)
         self.assertIn('"|new|Rectangle"', stub_src)
         stacks, branches = supervisor.rust_object_dispatch(obj_list, field_list)
-        self.assertIn("let mut moodit_rectangle: Vec<crate::Rectangle>", stacks)
+        self.assertIn("let mut moodit_pile_0: Vec<crate::Rectangle>", stacks)
         self.assertIn('"new|Rectangle" =>', branches)
         self.assertIn('"new|Rectangle::new" =>', branches)
         self.assertIn('"method|Rectangle.aire" =>', branches)
@@ -2924,6 +2968,81 @@ class ReservedNamesTest(unittest.TestCase):
                          "classes de celles-ci ; renommez-les.", java_many)
 
 
+class NamedLimitsTest(unittest.TestCase):
+    """Constantes nommées au premier niveau, que le miroir Java relit : leurs valeurs, et leur
+    emploi à TOUS leurs sites (texte rendu identique octet pour octet)."""
+
+    def test_values(self):
+        self.assertEqual(10, supervisor.VM_FLOOR_S)
+        self.assertEqual(10, supervisor.DEFAULT_RUN_TIMEOUT_S)
+        self.assertEqual(60, supervisor.MAX_RUN_TIMEOUT_S)
+        # ExecutionService.SUPERVISOR_TRUNCATION_MARKER, au caractère près.
+        self.assertEqual("(sortie tronquée au milieu", supervisor.TRUNCATION_MARKER)
+
+    def test_every_site_uses_the_names(self):
+        source = inspect.getsource(supervisor)
+        # Le libellé n'est écrit qu'une fois : dans la constante.
+        self.assertEqual(1, source.count("sortie tronquée au milieu"))
+        self.assertNotRegex(source, r"max\(timeout_s, 10\)")
+        for runner in (supervisor.exec_main, supervisor.main):
+            with self.subTest(runner=runner.__name__):
+                self.assertIn("max(timeout_s, VM_FLOOR_S)", inspect.getsource(runner))
+
+    def test_rendered_text_is_unchanged(self):
+        big = "x" * 300
+        bounded = supervisor.bound_json("\x01" * 5000, ceiling=1200)
+        self.assertIn("\n… (sortie tronquée au milieu : trop de caractères de contrôle)\n", bounded)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sortie")
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(big)
+            self.assertIn("\n… (sortie tronquée au milieu : 300 octets)\n",
+                          supervisor.read_capped(path, 100))
+
+
+class BoxRoomAfterStudentCompileTest(unittest.TestCase):
+    """La compilation SOUMISE peut remplir /box (donnée statique géante, sans RLIMIT_FSIZE)
+    après la garde d'avant-cas : le « no space left on device » du noteur passait pour « Le
+    harnais ne compile pas ». Mesuré en Go : 234 Mo libres avant, 22 Mo après."""
+
+    def test_every_compiled_runner_checks_between_the_two_compiles(self):
+        for runner in (supervisor.run_csharp_rpc, supervisor.run_rust_rpc,
+                       supervisor.run_c_rpc, supervisor.run_go_rpc):
+            with self.subTest(runner=runner.__name__):
+                source = inspect.getsource(runner)
+                self.assertRegex(source, r'if label == "harnais":\n\s*require_box_room\(\)')
+                # La garde précède le lancement du noteur, dans le même tour de boucle.
+                guard = source.index("require_box_room()")
+                self.assertLess(guard, source.index("COMPILE_TIMEOUT_S, *outputs, preexec_c"))
+        java = inspect.getsource(supervisor.run_java_rpc)
+        self.assertLess(java.index("compile_student("), java.index("require_box_room()"))
+        self.assertLess(java.index("require_box_room()"), java.index('"-d", grader_classes'))
+
+    def test_full_box_after_student_compile_is_space_not_harness(self):
+        def runner(case_dir, env, timeout_s, case_index):
+            supervisor.require_box_room()
+            raise AssertionError("le noteur n'aurait pas dû être compilé")
+
+        work = tempfile.mkdtemp()
+        try:
+            with unittest.mock.patch.object(supervisor, "BOX", work), \
+                    unittest.mock.patch.object(supervisor, "box_exhausted", return_value=True), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                supervisor.EVENTS.clear()
+                outcome, _ = supervisor.execute_case("essai", {"index": 0}, 5)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self.assertFalse(outcome.passed)
+        self.assertEqual("espace", outcome.cause)
+        self.assertTrue(outcome.skipped)              # jamais une accusation (canary_verdict)
+        self.assertFalse(outcome.harness_build)
+        self.assertEqual(supervisor.BOX_FILLED_BY_COMPILE, outcome.detail)
+        self.assertNotIn("harnais", outcome.detail)
+        self.assertIn("espace_sature", [e["type"] for e in supervisor.EVENTS])
+        with unittest.mock.patch.object(supervisor, "box_exhausted", return_value=False):
+            supervisor.require_box_room()             # assez de place : rien
+
+
 class CanaryTruthTableTest(unittest.TestCase):
     """ORACLE explicite de canary_verdict : pour chaque paire d'états (canari « pass », canari
     « fail ») parmi 9, le verdict attendu SANS cas réel vert puis AVEC un cas réel vert, vérifié
@@ -3756,7 +3875,7 @@ class Review246eTest(unittest.TestCase):
             self.assertEqual([t for t, _, _ in obj_list], ["Calculatrice"], declaration)
             # Structure unité côté noteur : le harnais écrit `Calculatrice` ou `Calculatrice {}`.
             self.assertIn("struct Calculatrice;", supervisor.rust_object_stub(obj_list, fields))
-            self.assertIn("moodit_calculatrice.push(crate::Calculatrice {  });",
+            self.assertIn("moodit_pile_0.push(crate::Calculatrice {  });",
                           supervisor.rust_object_dispatch(obj_list, fields)[1])
         self.assertEqual(supervisor.rust_struct_fields("struct P(i32);\n"), {})
 

@@ -61,7 +61,13 @@ public class DockerEvaluator {
      * de {@code C_PREPROCESS_TIMEOUT_S} du superviseur (10 s).
      */
     static final long C_PREPROCESS_BUDGET_MS = 10_000;
-    private static final long DEFAULT_RUN_TIMEOUT_MS = 10_000;
+    static final long DEFAULT_RUN_TIMEOUT_MS = 10_000;
+    /**
+     * Plancher du temps limite par cas des langages à machine virtuelle (Java, C#) — miroir de
+     * {@code VM_FLOOR_S} du superviseur : le MUR doit couvrir le temps réellement accordé par
+     * cas, pas le temps limite court du prof.
+     */
+    static final long VM_FLOOR_MS = 10_000;
     static final long MAX_WALL_MS = 15 * 60_000;
     /**
      * Plafond du mur pour un appel PUBLIC (« Tester » d'un prof). La route
@@ -338,7 +344,7 @@ public class DockerEvaluator {
         if ("java".equals(runnerLanguage) || "csharp".equals(runnerLanguage)) {
             // Miroir du plancher VM du superviseur (JVM/mono froids) : le MUR doit couvrir le
             // temps réellement accordé par cas, pas le temps limite court du prof.
-            perRun = Math.max(perRun, 10_000);
+            perRun = Math.max(perRun, VM_FLOOR_MS);
         }
         Walls walls = walls(runnerLanguage, cases.size(), perRun, maxWallMs);
         HarnessProjects.Project project =
