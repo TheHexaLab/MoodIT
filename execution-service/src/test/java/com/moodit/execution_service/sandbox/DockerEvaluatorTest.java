@@ -744,6 +744,13 @@ class DockerEvaluatorTest {
                 .isEqualTo(RunnerExec.DEFAULT_RUN_TIMEOUT_MS);
         assertThat(supervisorSeconds(supervisor, "VM_FLOOR_S") * 1000)
                 .isEqualTo(DockerEvaluator.VM_FLOOR_MS);
+        // Seuil d'inodes libres de /box (box_exhausted) : une PETITE part du nr_inodes du tmpfs,
+        // sinon un /box presque vide passerait pour saturé et des cas honnêtes seraient sautés.
+        assertThat(supervisorSeconds(supervisor, "BOX_MIN_FREE_INODES"))
+                .isLessThan(DockerSandbox.BOX_INODES / 8);
+        // Fichiers d'un artefact gardé tout le job, sur le même /box.
+        assertThat(supervisorSeconds(supervisor, "STUDENT_ARTIFACT_MAX_FILES"))
+                .isLessThan(DockerSandbox.BOX_INODES / 8);
         // Libellé d'une sortie tronquée, cherché OCTET POUR OCTET dans le dump SQL par
         // ExecutionService (autre paquet : lu par réflexion, la constante reste privée au paquet).
         java.lang.reflect.Field marker = com.moodit.execution_service.service.ExecutionService.class

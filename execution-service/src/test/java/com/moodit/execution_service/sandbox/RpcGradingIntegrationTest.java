@@ -2864,7 +2864,7 @@ class RpcGradingIntegrationTest {
         // de champs (sans constructeur) — jamais un faux verdict, et un motif qui désigne le bon
         // fautif, pas une accusation de triche. Avec un constructeur, il passe par une poignée :
         // rust_mutating_method_through_a_constructor_handle_is_graded.
-        String compteur = """
+        String counterCode = """
                 struct Compteur {
                     valeur: i32,
                 }
@@ -2878,14 +2878,14 @@ class RpcGradingIntegrationTest {
                 """;
         String harness = "let mut c = Compteur { valeur: 0 };\nc.ajoute(5) == 5";
         // Seul, ce type ne laisse aucune API relayable : refus avant toute compilation.
-        TestResult alone = grade("Rust", harness, compteur);
+        TestResult alone = grade("Rust", harness, counterCode);
         assertThat(alone.passed()).isFalse();
         assertThat(alone.detail()).contains("Aucune fonction exploitable").doesNotContain("⚠");
         // Avec une fonction relayable à côté, l'API existe mais `Compteur` n'y est pas : le
         // harnais qui le nomme ne compile pas (HARNESS_BUILD_ERROR du superviseur), et le prof
         // le voit.
         TestResult withHelper = grade("Rust", harness,
-                compteur + "\nfn aide() -> i32 {\n    0\n}\n");
+                counterCode + "\nfn aide() -> i32 {\n    0\n}\n");
         assertThat(withHelper.passed()).isFalse();
         assertThat(withHelper.detail()).contains("Le harnais ne compile pas").doesNotContain("⚠");
     }

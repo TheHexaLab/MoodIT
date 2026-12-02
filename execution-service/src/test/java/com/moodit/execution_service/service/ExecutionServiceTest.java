@@ -635,10 +635,10 @@ class ExecutionServiceTest {
                 "public class " + longAndControl + " { static int f() { return 1; } }", "return true;"));
         assertThat(both.get(0).detail()).contains("caractère de contrôle ou invisible")
                 .doesNotContain("trop long").doesNotContain(String.valueOf(control));
-        List<TestResult> nul = routed.evaluate(oneTest("Java",
+        List<TestResult> withNul = routed.evaluate(oneTest("Java",
                 "public class A" + (char) 0 + "B { static int f() { return 1; } }", "return true;"));
-        assertThat(nul.get(0).passed()).isFalse();
-        assertThat(nul.get(0).detail()).contains("caractère nul");
+        assertThat(withNul.get(0).passed()).isFalse();
+        assertThat(withNul.get(0).detail()).contains("caractère nul");
         verifyNoInteractions(docker);
     }
 

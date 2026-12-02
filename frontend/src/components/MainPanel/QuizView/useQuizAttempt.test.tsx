@@ -1936,16 +1936,18 @@ describe('tentative à revoir par l\'enseignant', () => {
     expect(onFetchAttemptResult).toHaveBeenCalledTimes(1);
   });
 
-  it('relance réussie par l’enseignant : le verdict poussé recharge et ouvre le résumé', async () => {
+  it('relance réussie par l’enseignant : le verdict poussé ouvre le résumé de la tentative', async () => {
     const onFetchAttempts = vi
       .fn<(quizId: number) => Promise<AttemptSummary[]>>()
       .mockResolvedValueOnce([review(56)])
       .mockResolvedValue([summary(56)]);
     const onFetchAttemptResult = vi.fn(async () => makeResult(56));
+    // Espion STABLE (un `vi.fn` en ligne serait recréé à chaque rendu et ne compterait rien).
+    const onFetchQuiz = vi.fn(async () => makeQuiz());
     let outcome: AttemptOutcome | null = null;
     const { result, rerender } = renderHook(() =>
       useQuizAttempt({
-        initialQuiz, onFetchQuiz: vi.fn(async () => makeQuiz()), onFetchAttempts,
+        initialQuiz, onFetchQuiz, onFetchAttempts,
         onFetchAttemptResult, attemptOutcome: outcome,
       })
     );
@@ -1961,6 +1963,8 @@ describe('tentative à revoir par l\'enseignant', () => {
     await waitFor(() => expect(result.current.result?.attemptId).toBe(56));
     expect(result.current.awaitingReview).toBe(false);
     expect(result.current.phase).toBe('summary');
+    // Pas de rechargement du quiz : seul le chargement initial l'a lu.
+    expect(onFetchQuiz).toHaveBeenCalledTimes(1);
   });
 
   it('relance réussie de la tentative affichée, qui n\'est pas la dernière : son résultat reste affiché', async () => {

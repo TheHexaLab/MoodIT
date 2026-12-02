@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Superviseur de notation MoodIT (#116) — processus de CONFIANCE du conteneur runner.
 
-Tourne en root dans un conteneur jetable (réseau coupé, /box, /tmp et /dev/shm en tmpfs bornés —
-seuls points d'écriture de l'UID étudiant, les images n'ayant aucun autre emplacement
-monde-inscriptible).
+Tourne en root dans un conteneur jetable (réseau coupé, /box, /tmp et /dev/shm en tmpfs bornés,
+plus /dev/mqueue, monté par Docker — seuls points d'écriture de l'UID étudiant, les images
+n'ayant aucun autre emplacement monde-inscriptible ; /tmp, /dev/shm et /dev/mqueue sont vidés
+entre deux cas, cf. purge_shared_dirs).
 Le code étudiant, lui, ne tourne JAMAIS en root : chaque cas est exécuté sous l'UID `student`,
 le harnais du prof tournant dans un AUTRE processus (le noteur), sources verrouillées en 700 root.
 
@@ -929,11 +930,19 @@ def remove_tree(path):
     remove_trees([path])
 
 
+# Dossiers PARTAGÉS inscriptibles par l'UID étudiant, hors /box : vidés entre deux cas.
+# /dev/mqueue (files de messages POSIX, montées par Docker, 1777) en fait partie : une file
+# créée au cas N survivait au cas N+1. Mesuré sous les capacités du conteneur : l'étudiant en
+# crée une dizaine avant RLIMIT_MSGQUEUE, root les retire par unlink (CAP_FOWNER, dossier
+# collant) ; aucun noteur ne s'en sert.
+SHARED_DIRS = ("/tmp", "/dev/shm", "/dev/mqueue")
+
+
 def purge_shared_dirs():
-    """Vide /tmp et /dev/shm entre deux cas : ces tmpfs survivent d'un cas a l'autre, et un
-    fichier depose au cas N (un nonce exfiltre, un relais) etait lisible au cas N+1."""
+    """Vide /tmp, /dev/shm et /dev/mqueue entre deux cas : ils survivent d'un cas a l'autre, et
+    un fichier depose au cas N (un nonce exfiltre, un relais) etait lisible au cas N+1."""
     entries = []
-    for directory in ("/tmp", "/dev/shm"):
+    for directory in SHARED_DIRS:
         try:
             entries += [os.path.join(directory, ident) for ident in os.listdir(directory)]
         except OSError:
@@ -1730,9 +1739,12 @@ def grader_killed(code, passed):
 def grader_output_lost(code, passed):
     """Le NOTEUR est-il sorti en 0 SANS que son jeton nous parvienne ? PURE (testee).
 
-    Les six noteurs ne rendent 0 qu'apres avoir ecrit le jeton sur leur stderr : un code 0 sans
-    jeton veut dire que l'ecriture a echoue CHEZ LUI — son stderr est un fichier de /box, et le
-    tmpfs etait plein. Aucune erreur ne remonte au superviseur dans ce cas (la fermeture du
+    Les noteurs ne rendent 0 qu'apres avoir TENTE d'ecrire le jeton sur leur stderr, et ils
+    rendent 0 MEME si cette ecriture echoue : un code 0 sans jeton veut dire que l'ecriture a
+    echoue CHEZ LUI — son stderr est un fichier de /box, et le tmpfs etait plein. Chaque noteur
+    doit donc ignorer l'echec de cette ecriture : en Rust, `eprintln!` paniquait (mesure :
+    stderr sur un tmpfs plein, sortie 101 ; avec `let _ = writeln!`, sortie 0) et le cas
+    echappait a ce diagnostic. Aucune erreur ne remonte au superviseur dans ce cas (la fermeture du
     fichier reussit), et le cas sortait en « Le harnais a renvoye faux », sans evenement
     `espace_sature` : l'etudiant et le prof cherchaient un bogue de logique inexistant. Le cas
     reste en echec (fail-closed) ; seul le diagnostic change."""
@@ -5694,13 +5706,20 @@ fn main() {
                 None => ::std::string::String::from("panique"),
             },
         };
-        eprintln!("[MOODIT] harnais: {}", moodit_msg.replace('\\n', " ").replace('\\r', " "));
+        // Écriture SANS panique (cf. plus bas) : une panique dans le crochet avorte le noteur.
+        let _ = writeln!(::std::io::stderr(), "[MOODIT] harnais: {}",
+                         moodit_msg.replace('\\n', " ").replace('\\r', " "));
     }));
     let ok = ::std::panic::catch_unwind(moodit_harnais).unwrap_or(false);
     if ok {
-        eprintln!();
-        eprintln!("%s");
-        ::std::io::stderr().flush().unwrap();
+        // Le nonce est écrit SANS paniquer : son stderr est un fichier de /box, et sur un tmpfs
+        // plein la macro d'écriture sur stderr panique — sortie 101, jamais 0, donc grader_output_lost ne voyait
+        // pas la sortie perdue et le cas sortait « Le harnais a renvoyé faux ». Ici l'échec
+        // d'écriture est ignoré et le noteur sort en 0 : « Espace de travail saturé ».
+        let mut moodit_err = ::std::io::stderr();
+        let _ = writeln!(moodit_err);
+        let _ = writeln!(moodit_err, "%s");
+        let _ = moodit_err.flush();
         ::std::process::exit(0);
     }
     ::std::process::exit(1);
@@ -6060,9 +6079,15 @@ public static class MooditRpc {
             ok = false;
         }
         if (ok) {
-            Console.Error.WriteLine();
-            Console.Error.WriteLine(nonce);
-            Console.Error.Flush();
+            // Echec d ecriture IGNORE (stderr sur un /box plein) : mono leve une IOException
+            // non attrapee, sortie 1 au lieu de 0, et le cas sortait « Le harnais a renvoye
+            // faux » au lieu de « Espace de travail sature » (cf. grader_output_lost).
+            try {
+                Console.Error.WriteLine();
+                Console.Error.WriteLine(nonce);
+                Console.Error.Flush();
+            } catch (Exception) {
+            }
             return 0;
         }
         return 1;

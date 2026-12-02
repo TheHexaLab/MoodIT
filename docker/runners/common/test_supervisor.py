@@ -855,7 +855,7 @@ class SignatureFormsTest(unittest.TestCase):
             "class Bo {\nprivate:\n  int v = 0;\n"
             "public::x;\n  int cache() { return 1; }\npublic:\n  int vu() { return 2; }\n};\n")}
         self.assertEqual([("int", "vu", [])], hidden["Bo"])
-        # `public::x` n'est pas une étiquette.
+        # Une `class` sans étiquette est privée par défaut.
         self.assertEqual([], [n for n, _c, _m in supervisor.cpp_object_api(
             "class K {\n  int f() { return 1; }\n};\n")])
 
@@ -3013,6 +3013,70 @@ class NamedLimitsTest(unittest.TestCase):
                           [b"aaaa\nbbbb", b"cc\n", b"dddd\n", b"NONCE\n"], cap=8, tail_bytes=6))
 
 
+class GraderNonceWriteTest(unittest.TestCase):
+    """Le stderr du noteur est un FICHIER de /box : sur un tmpfs plein, l'écriture du nonce
+    échoue. Le noteur doit quand même sortir en 0 (grader_output_lost → « Espace de travail
+    saturé ») : `eprintln!` (Rust) paniquait, sortie 101 ; mono (C#) levait une IOException,
+    sortie 1. Mesuré dans les images ; Java, Go et C/C++ sortaient déjà en 0."""
+
+    def test_rust_nonce_path_never_panics(self):
+        source = supervisor.rust_grader_source([], "true", "NONCE42")
+        main = source[source.index("fn main()"):]
+        self.assertNotIn("eprintln!", main)          # ni le nonce, ni le crochet de panique
+        self.assertNotIn(".unwrap()", main[main.index("if ok"):])
+        self.assertIn('let _ = writeln!(moodit_err, "NONCE42");', main)
+
+    def test_csharp_nonce_write_is_guarded(self):
+        source = supervisor.cs_grader_source([], "return true;", "NONCE42", "Compteur")
+        verdict = source[source.index("if (ok) {"):]
+        self.assertLess(verdict.index("try {"), verdict.index("Console.Error.WriteLine(nonce);"))
+        self.assertLess(verdict.index("catch (Exception)"), verdict.index("return 0;"))
+
+    def test_graders_exit_zero_when_stderr_is_full(self):
+        # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Partie exécutée
+        # dans les conteneurs runner (rustc / mcs) ; ignorée sans compilateur.
+        checks = []
+        if shutil.which("rustc"):
+            checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),
+                           ["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"], ["./noteur"]))
+        if shutil.which("mcs") and shutil.which("mono"):
+            checks.append(("noteur.cs", supervisor.cs_grader_source([], "return true;", "NONCE42",
+                                                                     "Compteur"),
+                           ["mcs", "-main:MooditGrader", "-out:noteur.exe", "noteur.cs"],
+                           ["mono", "noteur.exe"]))
+        if not checks or not os.path.exists("/dev/full"):
+            self.skipTest("ni rustc ni mcs, ou pas de /dev/full : noteurs non exécutés")
+        work = tempfile.mkdtemp()
+        try:
+            for name, source, build, run in checks:
+                with self.subTest(noteur=name):
+                    with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                        f.write(source)
+                    built = subprocess.run(build, cwd=work, capture_output=True, text=True,
+                                           timeout=300)
+                    self.assertEqual(0, built.returncode, built.stdout[-800:] + built.stderr[-800:])
+                    with open("/dev/full", "wb") as full:
+                        ran = subprocess.run(run, cwd=work, stdout=subprocess.DEVNULL,
+                                             stderr=full, timeout=60)
+                    self.assertEqual(0, ran.returncode)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+class SharedDirsPurgeTest(unittest.TestCase):
+    """/dev/mqueue, inscriptible par l'étudiant (inventaire CI), est vidé entre deux cas comme
+    /tmp et /dev/shm : une file POSIX créée au cas N survivait au cas N+1."""
+
+    def test_mqueue_is_purged_with_tmp_and_shm(self):
+        listing = {"/tmp": ["a"], "/dev/shm": ["b"], "/dev/mqueue": ["q0", "q1"]}
+        with unittest.mock.patch.object(supervisor.os, "listdir", side_effect=lambda d: listing[d]), \
+                unittest.mock.patch.object(supervisor, "remove_trees") as removed:
+            supervisor.purge_shared_dirs()
+        self.assertEqual([os.path.join("/tmp", "a"), os.path.join("/dev/shm", "b"),
+                          os.path.join("/dev/mqueue", "q0"), os.path.join("/dev/mqueue", "q1")],
+                         removed.call_args[0][0])
+
+
 class DrainPipeTruncationTest(unittest.TestCase):
     """drain_pipe : TÊTE coupée à la dernière fin de ligne, verrou de la tête, marqueur et
     compte d'octets, QUEUE conservée (elle porte la ligne du jeton)."""
@@ -3066,6 +3130,9 @@ class BoxInodesTest(unittest.TestCase):
     def test_threshold_covers_the_measured_go_grader(self):
         # Noteur Go à cache froid : pic de 1 059 inodes mesuré ; le seuil le couvre.
         self.assertGreater(supervisor.BOX_MIN_FREE_INODES, 1059)
+        # 32 768 = DockerSandbox.BOX_INODES (nr_inodes de /box) ; que le seuil en reste une
+        # petite part est vérifié côté Java contre la vraie constante
+        # (DockerEvaluatorTest.java_mirrors_match_the_supervisor_constants).
         self.assertLess(supervisor.BOX_MIN_FREE_INODES, 32768 // 8)
 
 

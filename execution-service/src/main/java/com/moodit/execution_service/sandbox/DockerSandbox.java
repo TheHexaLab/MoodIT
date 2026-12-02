@@ -144,6 +144,12 @@ public class DockerSandbox {
      * Rust, C#, C et C++), 3 sur {@code /tmp}, 2 sur {@code /dev/shm}. Au plafond, les trois
      * tmpfs coûtent ensemble une cinquantaine de Mo de mémoire noyau, quelle que soit la mémoire
      * du conteneur.
+     *
+     * <p>MIROIR : deux constantes de supervisor.py sont dimensionnées sur ce plafond —
+     * {@code BOX_MIN_FREE_INODES} (seuil d'inodes libres sous lequel /box est saturé) et
+     * {@code STUDENT_ARTIFACT_MAX_FILES} (fichiers d'un artefact gardé tout le job). Les abaisser
+     * de concert ; DockerEvaluatorTest.java_mirrors_match_the_supervisor_constants vérifie qu'elles
+     * en restent une petite part.
      */
     static final int BOX_INODES = 32_768;
     static final int TMP_INODES = 4_096;

@@ -62,6 +62,8 @@ import org.springframework.test.context.transaction.TestTransaction;
  *      PENDING marqué relance est une relance en cours.
  *   7. trou de numérotation déjà en base (tentatives 1 et 3) → la soumission suivante prend
  *      le n° 4 (plus grand + 1), sans collision sur UNIQUE(quiz,user,attempt_no).
+ *   8. relecture après {@code ConcurrentSubmissionException} → les deux requêtes dérivées du dépôt
+ *      (pending marqué relance, dernière tentative de l'étudiant), interrogées sur la vraie base.
  * Les scénarios 6 et 7 lisent la VRAIE requête d'agrégats du contrôle préalable
  * ({@code AttemptRepository#snapshotForSubmission}), mockée dans les tests unitaires.
  * Les scénarios 1, 3 et 4 committent leurs données (chaque correction tourne dans ses propres
@@ -481,7 +483,8 @@ class QuizServiceSubmitIT {
 
   /**
    * Tentative « à revoir » de l'étudiant, relancée par l'enseignant : elle repasse pending avec le
-   * marqueur de relance, que la requête dérivée du dépôt lit vraiment ensuite.
+   * marqueur de relance, que la soumission suivante lit vraiment ensuite, dans l'agrégat de relance
+   * de la requête d'agrégats du contrôle préalable ({@code AttemptRepository#snapshotForSubmission}).
    */
   private void regradeAReviewAttempt() {
     Attempt review = new Attempt();
@@ -548,7 +551,68 @@ class QuizServiceSubmitIT {
         .containsExactly(2, 1);
   }
 
-  private void persistAttempt(Quiz quiz, User user, int attemptNo, String status) {
+  @Test
+  @DisplayName("Relecture après conflit d'insertion : les deux requêtes dérivées du dépôt, sur une vraie base")
+  void concurrentSubmissionRereads_derivedQueriesOnARealDatabase() {
+    // Après une ConcurrentSubmissionException, submitQuiz relit deux requêtes DÉRIVÉES (leur sens
+    // tient au seul nom de la méthode), mockées dans les tests unitaires : le pending marqué
+    // relance (existsByQuiz_IdAndUser_IdAndStatusAndRegrade) et la dernière tentative de
+    // l'étudiant sur ce quiz (findFirstByQuiz_IdAndUser_IdOrderByAttemptNoDesc). Le conflit
+    // lui-même n'est pas reproductible ici sans deux transactions concurrentes : les requêtes sont
+    // interrogées DIRECTEMENT, chaque filtre face à une ligne que sa perte laisserait passer.
+    Quiz quiz = em.find(Quiz.class, quizId);
+    User user = em.getEntityManager()
+        .createQuery("SELECT u FROM User u WHERE u.email = :email", User.class)
+        .setParameter("email", USER_EMAIL).getSingleResult();
+    Quiz sibling = Quiz.builder()
+        .title("Quiz voisin").isDaily(false).isPublished(true).allowRetry(true)
+        .position(1).createdAt(LocalDateTime.now()).course(quiz.getCourse()).build();
+    em.persist(sibling);
+    User classmate = User.builder()
+        .username("leo").firstName("Léo").lastName("Test")
+        .email("leo@test.ca").passwordHash("hash").build();
+    em.persist(classmate);
+    // Tentatives de l'étudiant sur CE quiz : n° 1 (relance échouée, « à revoir » marquée) puis
+    // n° 3 (pending NON marqué), insérées dans cet ordre : sans le tri décroissant, l'ordre
+    // d'insertion rendrait la n° 1.
+    persistAttempt(quiz, user, 1, QuizService.REVIEW).setRegrade(true);
+    Attempt pending = persistAttempt(quiz, user, 3, "pending");
+    // Pendings marqués relance d'un AUTRE étudiant sur ce quiz, et de l'étudiant sur un AUTRE
+    // quiz, aux numéros plus grands : ni le quiz ni l'étudiant ne doivent être perdus.
+    persistAttempt(quiz, classmate, 5, "pending").setRegrade(true);
+    persistAttempt(sibling, user, 7, "pending").setRegrade(true);
+    em.flush();
+    Integer userId = user.getId();
+    Integer pendingId = pending.getId();
+    em.clear();
+
+    // Le pending de l'étudiant n'est pas marqué : pas de relance en cours (la « à revoir »
+    // marquée n'est pas pending, les pendings marqués sont à un autre étudiant ou un autre quiz).
+    assertThat(attemptRepository.existsByQuiz_IdAndUser_IdAndStatusAndRegrade(
+        quizId, userId, "pending", true)).isFalse();
+    assertThat(attemptRepository.existsByQuiz_IdAndUser_IdAndStatusAndRegrade(
+        quizId, userId, "pending", false)).isTrue();
+    // Dernière tentative de l'étudiant sur ce quiz : la n° 3, pas la n° 1, ni la 5 ni la 7.
+    assertThat(attemptRepository.findFirstByQuiz_IdAndUser_IdOrderByAttemptNoDesc(quizId, userId))
+        .get()
+        .satisfies(a -> {
+          assertThat(a.getId()).isEqualTo(pendingId);
+          assertThat(a.getAttemptNo()).isEqualTo(3);
+        });
+
+    // Le même pending, marqué relance par l'enseignant : la relance en cours est vue.
+    em.getEntityManager()
+        .createNativeQuery("UPDATE attempt SET regrade = TRUE WHERE id = :id")
+        .setParameter("id", pendingId)
+        .executeUpdate();
+    em.clear();
+    assertThat(attemptRepository.existsByQuiz_IdAndUser_IdAndStatusAndRegrade(
+        quizId, userId, "pending", true)).isTrue();
+    assertThat(attemptRepository.existsByQuiz_IdAndUser_IdAndStatusAndRegrade(
+        quizId, userId, "pending", false)).isFalse();
+  }
+
+  private Attempt persistAttempt(Quiz quiz, User user, int attemptNo, String status) {
     Attempt attempt = new Attempt();
     attempt.setQuiz(quiz);
     attempt.setUser(user);
@@ -556,6 +620,7 @@ class QuizServiceSubmitIT {
     attempt.setStatus(status);
     attempt.setSubmittedAt(LocalDateTime.now());
     em.persist(attempt);
+    return attempt;
   }
 
   /** Purge les données committées (base H2 partagée par les tests de la classe). */

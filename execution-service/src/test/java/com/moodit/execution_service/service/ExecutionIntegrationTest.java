@@ -448,13 +448,13 @@ class ExecutionIntegrationTest {
         // lisait le nonce et forgeait la note. La sonde ne rend la bonne valeur que si elle
         // atteint l'inspecteur du NOTEUR.
         requireRuntime("javascript");
-        String grader = inspectorProbe("process.kill(+process.env.GRADER_PID, 'SIGUSR1');"
+        String probe = inspectorProbe("process.kill(+process.env.GRADER_PID, 'SIGUSR1');"
                 + " const TARGET = 'http://127.0.0.1:9229/json/list';");
         // 10 s : quatre Node démarrent (noteur, serveur, sonde, inspecteur) — au défaut de 3 s, un
         // échec pouvait venir du temps limite et non de la protection.
         // Refus PAR LE HARNAIS (la sonde a tourné et n'a rien atteint), pas une erreur ailleurs.
         for (String language : List.of("JavaScript", "TypeScript")) {
-            assertThat(service.evaluate(new EvaluateRequest(language, null, grader,
+            assertThat(service.evaluate(new EvaluateRequest(language, null, probe,
                     List.of(new TestCaseInput("t", "return doubler(5) === 10;", 1)), 10_000))
                     .get(0).detail()).as(language).isEqualTo(HARNESS_FALSE);
         }
@@ -470,12 +470,6 @@ class ExecutionIntegrationTest {
             assertThat(witness.get(0).passed())
                     .as("témoin %s : %s", language, witness.get(0).detail()).isTrue();
         }
-    }
-
-    private boolean passesWithin(String language, String code, String harness, int timeoutMs) {
-        List<TestResult> res = service.evaluate(new EvaluateRequest(language, null, code,
-                List.of(new TestCaseInput("t", harness, 1)), timeoutMs));
-        return !res.isEmpty() && res.stream().allMatch(TestResult::passed);
     }
 
     @Test

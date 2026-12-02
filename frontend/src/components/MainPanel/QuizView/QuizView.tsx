@@ -152,6 +152,29 @@ const QuizView: React.FC<QuizViewProps> = ({
   // Spinner PLEIN QUIZ : chargement initial, envoi en cours, ou réconciliation post-refresh.
   const busy = attempt.loading || attempt.submitting || attempt.reconciling;
 
+  // Popup d'erreur fermé : pendant l'envoi, `inert` a retiré le focus du contenu (il retombe sur
+  // <body>), et le popup qui suit a mémorisé <body> comme déclencheur. À sa fermeture, l'étudiant
+  // au clavier devait retraverser toute la page. Focus PERDU seulement (absent, sur <body> ou
+  // détaché, comme dans EditorShell) : on le replace sur le bouton principal du pied (le dernier,
+  // « Soumettre », « Suivant » ou « Refaire le quiz »), sinon sur le titre du quiz.
+  const contentRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLSpanElement>(null);
+  const hadSubmitErrorRef = useRef(false);
+  useEffect(() => {
+    const hadSubmitError = hadSubmitErrorRef.current;
+    hadSubmitErrorRef.current = attempt.submitError != null;
+    // « Réessayer » : le popup se ferme sur un nouvel envoi, le contenu est encore inerte.
+    if (!hadSubmitError || attempt.submitError != null || busy) return;
+    const active = document.activeElement;
+    const orphaned = !active || active === document.body || !active.isConnected;
+    if (!orphaned) return;
+    const footerButtons = contentRef.current?.querySelectorAll<HTMLButtonElement>(
+      'footer button:not(:disabled)'
+    );
+    const primary = footerButtons?.[footerButtons.length - 1];
+    (primary ?? titleRef.current)?.focus({ preventScroll: true });
+  }, [attempt.submitError, busy]);
+
   // Changement de tentative par la barre : la puce activée est rendue au même id dans la barre
   // suivante (cf. AttemptBar, props `focusId` / `onFocused`), sinon le focus retombait sur <body>.
   const [chipFocus, setChipFocus] = useState<number | null>(null);
@@ -235,14 +258,15 @@ const QuizView: React.FC<QuizViewProps> = ({
 
       {/* Sous le voile, le contenu reste atteignable au clavier : `inert` le retire du parcours
           (sinon « Soumettre » restait actionnable pendant l'attente de la correction). */}
-      <div className={styles.content} inert={busy} aria-busy={busy || undefined}>
+      <div ref={contentRef} className={styles.content} inert={busy} aria-busy={busy || undefined}>
         <header className={styles.header}>
           <div className={styles.headerTitle}>
             <span className={styles.bolt}>
               <ChannelTypeIcon type="quiz" />
             </span>
             <span className={styles.titleText}>
-              <span className={styles.title}>{headerTitle}</span>
+              {/* Focalisable par programme seulement : repli du focus à la fermeture du popup. */}
+              <span ref={titleRef} tabIndex={-1} className={styles.title}>{headerTitle}</span>
             </span>
           </div>
 

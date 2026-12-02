@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.io.support.ResourcePropertySource;
 
 /**
  * Client de correction (execution-service, endpoint interne) : appel avec le jeton, verdicts dans
@@ -263,11 +265,13 @@ class ExecutionClientTest {
     }
 
     @Test
-    @DisplayName("Le budget serveur surchargé est suivi par le miroir client (même variable d'environnement)")
+    @DisplayName("Le plafond interprété suit le budget serveur passé au constructeur, relevé comme abaissé")
     void readTimeout_followsOverriddenServerBudget() {
-        // Le budget est lu dans la MÊME variable qu'execution-service (EXEC_INTERPRETED_BUDGET_MS) :
-        // un plafond client figé devenait trop COURT dès qu'on relevait le budget serveur, et core
-        // abandonnait une correction encore en cours — exactement le bug de #216. Ici 30 min.
+        // Un plafond client figé devenait trop COURT dès qu'on relevait le budget serveur, et core
+        // abandonnait une correction encore en cours — exactement le bug de #216. Ce test passe le
+        // budget au constructeur à la main : il épingle le CALCUL, pas la lecture de la variable
+        // d'environnement partagée avec execution-service (EXEC_INTERPRETED_BUDGET_MS), qu'épingle
+        // springWiring_readsSharedEnvironmentVariables en démarrant le bean par Spring. Ici 30 min.
         ExecutionClient released = new ExecutionClient("http://localhost:1", TOKEN, 2_000,
                 10_000, 20_000, 15_000, 30 * 60_000);
         assertThat(released.readTimeoutMs("Python", 100, null))
@@ -277,6 +281,79 @@ class ExecutionClientTest {
                 10_000, 20_000, 15_000, 5 * 60_000);
         assertThat(tight.readTimeoutMs("Python", 100, null))
                 .isEqualTo(10_000 + 5 * 60_000 + PER_UNIT);
+    }
+
+    /**
+     * Contexte Spring minimal autour du SEUL bean {@link ExecutionClient}, avec le VRAI
+     * {@code application.properties} de core (sans ConfigData : ni {@code .env} local, ni profil),
+     * pour que chaque réglage passe par la chaîne de production : variable d'environnement →
+     * placeholder → {@code @Value}. Les valeurs posées par {@code withPropertyValues} tiennent lieu
+     * de variables d'environnement.
+     */
+    private static ApplicationContextRunner springContext() {
+        return new ApplicationContextRunner()
+                .withInitializer(context -> {
+                    try {
+                        context.getEnvironment().getPropertySources().addLast(
+                                new ResourcePropertySource("classpath:application.properties"));
+                    } catch (IOException e) {
+                        throw new java.io.UncheckedIOException(e);
+                    }
+                })
+                .withBean(ExecutionClient.class);
+    }
+
+    @Test
+    @DisplayName("Démarré par Spring, le client lit les variables d'environnement partagées avec execution-service")
+    void springWiring_readsSharedEnvironmentVariables() {
+        // Les autres tests appellent les constructeurs à la main : une faute dans le NOM d'une
+        // variable d'un placeholder (@Value ou application.properties) passerait inaperçue, et core
+        // retomberait en silence sur son défaut alors qu'execution-service suit la variable — un
+        // miroir plus court que le budget réel (#216). Valeurs toutes DIFFÉRENTES des défauts.
+        springContext()
+                .withPropertyValues("INTERNAL_TOKEN=" + TOKEN,
+                        "EXEC_INTERPRETED_BUDGET_MS=1800000",   // défaut 900000
+                        "EXEC_INTERNAL_QUEUE_WAIT_MS=15000")    // défaut 120000
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    ExecutionClient client = context.getBean(ExecutionClient.class);
+                    // Base (10 s) et per-test (20 s) restent à leurs défauts : l'unité vaut donc
+                    // PER_UNIT (attente de file de 15 s). 100 harnais : plafond = budget (30 min)
+                    // + une unité de dépassement.
+                    assertThat(client.readTimeoutMs("Python", 100, null))
+                            .isEqualTo(10_000 + 30 * 60_000 + PER_UNIT);
+                    // Compilé : l'attente de file seule, sans le budget interprété.
+                    assertThat(client.readTimeoutMs("Java", 4, null))
+                            .isEqualTo(10_000 + 15_000 + 15 * 60_000 + 5_000 + LIFECYCLE);
+                });
+    }
+
+    @Test
+    @DisplayName("Démarré par Spring, le délai de reprise suit EXEC_UNREACHABLE_RETRY_MS (0 : aucun nouvel essai)")
+    void springWiring_unreachableRetryFollowsEnvironmentVariable() throws Exception {
+        // Défaut : 120 s de nouveaux essais. À 0 par la variable, un service injoignable rend
+        // null aussitôt, sans aucune pause ; un câblage rompu retomberait sur le défaut et
+        // passerait par le sleeper, qui interrompt alors l'appel.
+        int port = closedPort();
+        springContext()
+                .withPropertyValues("INTERNAL_TOKEN=" + TOKEN,
+                        "EXEC_SERVICE_PORT=" + port,
+                        "EXEC_UNREACHABLE_RETRY_MS=0")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    ExecutionClient client = context.getBean(ExecutionClient.class);
+                    List<Long> pauses = new java.util.ArrayList<>();
+                    client.sleeper = millis -> {
+                        pauses.add(millis);
+                        throw new InterruptedException();
+                    };
+                    try {
+                        assertThat(client.evaluate("Python", "x", TWO_HARNESSES)).isNull();
+                        assertThat(pauses).isEmpty();
+                    } finally {
+                        Thread.interrupted();
+                    }
+                });
     }
 
     @Test

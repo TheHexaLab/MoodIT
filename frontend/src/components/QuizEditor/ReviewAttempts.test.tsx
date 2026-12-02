@@ -106,6 +106,23 @@ describe('QuizEditor — tentatives à revoir', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('libellés `review` de l\'éditeur transmis au corps des tentatives à revoir', async () => {
+    render(
+      <QuizEditor
+        courseId={42}
+        quizzes={[makeQuiz({ reviewAttemptCount: 1 })]}
+        onClose={vi.fn()}
+        handlers={{ onFetchReviewAttempts: vi.fn(async () => [EVA]), onRegradeAttempt: vi.fn() }}
+        labels={{ review: { intro: 'INTRO_EDITEUR', attemptLabel: (n) => `ESSAI_${n}` } }}
+      />
+    );
+    fireEvent.click(screen.getByLabelText(listT.reviewAria('Quiz A', 1)));
+    await screen.findByText('Éva Test');
+    expect(screen.getByText('INTRO_EDITEUR')).toBeTruthy();
+    expect(screen.getByText(`ESSAI_${EVA.attemptNo}`)).toBeTruthy();
+    expect(screen.queryByText(reviewT.intro)).toBeNull();
+  });
+
   it('pastille → liste ; relance → ligne retirée et pastille décrémentée', async () => {
     const onFetchReviewAttempts = vi.fn(async () => [EVA, BOB]);
     const onRegradeAttempt = vi.fn(async () => undefined);

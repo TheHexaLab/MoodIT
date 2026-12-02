@@ -393,7 +393,10 @@
     flex: 1 0 100%;
     margin: 0;
     padding-left: calc(1.125rem + 0.625rem);
-    font-family: inherit;
+    /* Sortie brute du compilateur : les repères « ^~~ » de gcc ou javac s'alignent sur les
+       colonnes de la ligne citée, ce qui demande une police à chasse fixe (même pile que le
+       Markdown et le journal d'audit, le projet n'a pas de variable de police mono). */
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.75rem;
     color: var(--text-muted);
     white-space: pre-wrap;

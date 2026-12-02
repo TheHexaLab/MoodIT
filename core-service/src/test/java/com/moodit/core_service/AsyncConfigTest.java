@@ -3,14 +3,19 @@ package com.moodit.core_service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.core.io.support.ResourcePropertySource;
 import org.springframework.context.support.StaticApplicationContext;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -159,6 +164,46 @@ class AsyncConfigTest {
       release.countDown();
       executor.shutdown();
     }
+  }
+
+  @Test
+  @DisplayName("Démarré par Spring, le pool du code suit QUIZ_CODE_GRADING_THREADS et QUIZ_CODE_GRADING_QUEUE")
+  void springWiring_codeExecutorFollowsEnvironmentVariables() {
+    // Les autres tests appellent quizCodeExecutor(threads, file) à la main : une faute dans la
+    // clé d'un @Value ou dans le nom d'une variable d'application.properties passerait inaperçue,
+    // et le pool retomberait en silence sur ses défauts (3 fils, 500 places). Contexte minimal
+    // autour d'AsyncConfig, avec le VRAI application.properties de core (sans ConfigData : ni
+    // .env local, ni profil) ; les valeurs, DIFFÉRENTES des défauts, tiennent lieu de variables
+    // d'environnement.
+    new ApplicationContextRunner()
+        .withInitializer(
+            context -> {
+              try {
+                context
+                    .getEnvironment()
+                    .getPropertySources()
+                    .addLast(new ResourcePropertySource("classpath:application.properties"));
+              } catch (IOException e) {
+                throw new UncheckedIOException(e);
+              }
+            })
+        .withUserConfiguration(AsyncConfig.class)
+        .withPropertyValues("QUIZ_CODE_GRADING_THREADS=7", "QUIZ_CODE_GRADING_QUEUE=42")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              ThreadPoolTaskExecutor code =
+                  context.getBean("quizCodeExecutor", ThreadPoolTaskExecutor.class);
+              assertThat(code.getCorePoolSize()).isEqualTo(7);
+              assertThat(code.getMaxPoolSize()).isEqualTo(7);
+              assertThat(code.getQueueCapacity()).isEqualTo(42);
+              // Le pool sans harnais n'est pas réglable : ces variables ne le touchent pas.
+              ThreadPoolTaskExecutor plain =
+                  context.getBean("quizExecutor", ThreadPoolTaskExecutor.class);
+              assertThat(plain.getCorePoolSize()).isEqualTo(2);
+              assertThat(plain.getMaxPoolSize()).isEqualTo(4);
+              assertThat(plain.getQueueCapacity()).isEqualTo(100);
+            });
   }
 
   @Test

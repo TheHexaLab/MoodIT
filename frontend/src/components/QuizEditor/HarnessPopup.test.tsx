@@ -72,9 +72,20 @@ describe('HarnessBody', () => {
         return 1;
       });
     try {
-      renderHarness();
+      // Deux harnais existants : seule la 3e carte, celle qui vient d'être ajoutée, convient.
+      renderHarness({
+        testCases: [
+          { id: 1, name: 'Cas A', harnessCode: 'codeA', weight: 1 },
+          { id: 2, name: 'Cas B', harnessCode: 'codeB', weight: 1 },
+        ],
+      });
       fireEvent.click(screen.getByText(`+ ${t.add}`));
-      expect(scrolled).toHaveBeenCalled();
+      const names = screen.getAllByPlaceholderText(t.namePlaceholder);
+      expect(names).toHaveLength(3);
+      const newCard = names[2].closest('[class*="harnessCard"]:not([class*="harnessCardHead"])');
+      expect(newCard).not.toBeNull();
+      expect(scrolled).toHaveBeenCalledTimes(1);
+      expect(scrolled.mock.contexts[0]).toBe(newCard);
     } finally {
       raf.mockRestore();
       // Restaurer le prototype : sans ça, le mock fuyait dans les tests suivants du fichier.

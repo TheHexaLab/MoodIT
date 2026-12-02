@@ -414,6 +414,88 @@ describe('QuizView — pied de navigation', () => {
     expect(container.querySelector('[inert]')?.getAttribute('aria-busy')).toBe('true');
   });
 
+  it('envoi en échec puis fermeture du popup (Échap) : le focus revient dans la vue, pas sur <body>', async () => {
+    // Un navigateur retire le focus d'un contenu devenu `inert` pendant l'envoi : le popup
+    // d'erreur mémorisait alors <body> comme déclencheur. jsdom n'applique pas `inert` au focus :
+    // on reproduit cette perte au moment de l'envoi.
+    const onSubmitQuiz = vi.fn(async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      throw new Error('réseau');
+    });
+    renderView({ onSubmitQuiz });
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    const submit = screen.getByRole('button', { name: /Soumettre/ });
+    submit.focus();
+    await act(async () => {
+      fireEvent.click(submit);
+    });
+    const dialog = await screen.findByRole('alertdialog');
+    // prefers-reduced-motion : fermeture synchrone (jsdom n'émet pas `animationend`).
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: true, media: query }) as MediaQueryList);
+    try {
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(document.activeElement).not.toBe(document.body);
+    // Bouton principal du pied : l'étudiant peut renvoyer sans retraverser la page.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /Soumettre/ }));
+  });
+
+  it('échec ordinaire de l’envoi : libellé « soumission échouée » de la vue', async () => {
+    const onSubmitQuiz = vi.fn(async () => {
+      throw new Error('réseau');
+    });
+    // Libellé propre à la vue : prouve qu'il est transmis au hook (pas son défaut).
+    renderView({ onSubmitQuiz, labels: { view: { submitError: 'ECHEC_VUE' } } });
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Soumettre/ }));
+    });
+    await waitFor(() => expect(screen.getByText('ECHEC_VUE')).toBeTruthy());
+    expect(screen.queryByText('La soumission a échoué. Réessayez.')).toBeNull();
+  });
+
+  it('tentative attendue supprimée : libellé « vérification impossible » de la vue', async () => {
+    localStorage.setItem(
+      'moodit:quiz-pending-submission:55',
+      JSON.stringify({ answers: {}, attemptsBefore: 0, attemptId: 9, submittedAt: Date.now() - 50 * 60_000 })
+    );
+    render(
+      <QuizView
+        course={course}
+        channel={channel}
+        onFetchQuiz={vi.fn(async () => makeQuiz())}
+        onFetchAttempts={vi.fn(async () => [])}
+        onFetchAttemptStatus={vi.fn(async () => 'gone' as const)}
+        onSubmitQuiz={vi.fn(async () => ({ attemptId: 9 }))}
+        // Libellé propre à la vue : prouve qu'il est transmis au hook (pas son défaut).
+        labels={{ view: { codeVerificationUnavailable: 'VERIF_VUE' } }}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('VERIF_VUE')).toBeTruthy());
+  });
+
+  it('attente non conclue : libellé « non confirmée » de la vue, sous le titre « Correction en cours »', async () => {
+    localStorage.setItem(
+      'moodit:quiz-pending-submission:55',
+      JSON.stringify({ answers: {}, attemptsBefore: 0, attemptId: 9, submittedAt: Date.now() - 50 * 60_000 })
+    );
+    // Libellé propre à la vue : prouve qu'il est transmis au hook (pas son défaut).
+    renderView({
+      onSubmitQuiz: vi.fn(async () => ({ attemptId: 9 })),
+      labels: { view: { submissionNotConfirmed: 'NON_CONFIRME_VUE' } },
+    });
+    await waitFor(() => expect(screen.getByText('NON_CONFIRME_VUE')).toBeTruthy());
+    expect(screen.getByText('Correction en cours')).toBeTruthy();
+    expect(screen.queryByText('Soumission impossible')).toBeNull();
+  });
+
   it('« Soumettre » actif quand la tentative n’est pas consommée', async () => {
     renderView();
     await waitLoaded();
@@ -886,5 +968,22 @@ describe('QuizView — labels surchargés', () => {
     await waitFor(() => expect(screen.getByText('Question un')).toBeTruthy());
     expect(screen.getByText('Next')).toBeTruthy();
     expect(screen.getByText('Back')).toBeTruthy();
+  });
+
+  it('échec du chargement : libellé « chargement impossible » de la vue', async () => {
+    render(
+      <QuizView
+        course={course}
+        channel={channel}
+        onFetchQuiz={vi.fn(async () => {
+          throw new Error('503');
+        })}
+        onFetchAttempts={vi.fn(async () => [])}
+        // Libellé propre à la vue : prouve qu'il est transmis au hook (pas son défaut).
+        labels={{ view: { loadError: 'CHARGEMENT_VUE' } }}
+      />
+    );
+    await waitFor(() => expect(screen.getByText('CHARGEMENT_VUE')).toBeTruthy());
+    expect(screen.queryByText('Impossible de charger le quiz. Réessayez.')).toBeNull();
   });
 });
