@@ -18,7 +18,8 @@
 # donc les cas cachés de la prod — le dépôt est public.
 /precheck-*.sql.gz
 # Bundles JS (cas JSX/TSX et HTML : react-runtime.js, htmlparser.js) extraits pour les tests
-# d'intégration d'execution-service (CI, et en local selon « Comment tester »).
+# d'intégration d'execution-service (job `integration` de .github/workflows/tests.yml, à
+# reproduire en local avec les mêmes commandes).
 /vendor-ci/
 
 # ==============================

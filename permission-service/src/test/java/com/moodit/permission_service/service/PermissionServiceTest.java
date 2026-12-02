@@ -915,7 +915,8 @@ class PermissionServiceTest {
   }
 
   @Test
-  void execEvaluate_globalGuardian_allowed() {
+  // hasGlobalRole = au moins un rôle global, quel qu'il soit (Admin ou Gardien).
+  void execEvaluate_anyGlobalRole_allowed() {
     loggedIn(user(5));
     when(membershipService.hasGlobalRole(5L)).thenReturn(true);
     assertThat(service().isAllowed(EMAIL, "/exec/evaluate", "POST", "{}")).isTrue();

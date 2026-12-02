@@ -35,8 +35,9 @@ export type QuizPhase = 'taking' | 'summary' | 'review';
  * l'onglet pendant la CORRECTION asynchrone (l'état React est perdu, mais le serveur finit la
  * correction et enregistre la tentative). `attemptId` (présent une fois le 202 reçu) permet
  * d'honorer le verdict WS ciblé (`quiz:attempt-*`) pendant l'attente et de lire le statut de la
- * tentative. Sans `attemptId` (onglet rechargé ou fermé pendant le POST, 202 jamais lu ; 409
- * « en_cours » sans id), `knownAttemptIds` = tentatives déjà connues : tout verdict d'une AUTRE
+ * tentative. Sans `attemptId` — onglet rechargé ou fermé pendant le POST (réponse jamais lue),
+ * retour sur le quiz avant la réponse du POST, ou 409 « en_cours » sans id —, `knownAttemptIds` =
+ * tentatives déjà connues : tout verdict d'une AUTRE
  * tentative de ce quiz est celui de la correction en cours (une seule à la fois par étudiant et
  * par quiz). `attemptsBefore` (nb de tentatives avant l'envoi) ne sert plus qu'aux marqueurs
  * d'ANCIEN format, sans id ni tentatives connues (cf. landedAttempt) ; il reste écrit pour eux.
@@ -1004,10 +1005,10 @@ export function useQuizAttempt({
         const accepted = await onSubmitQuiz(toSubmission(quiz, answers));
         // On connaît l'id : on peut honorer le verdict WS ciblé et lire le statut de la tentative.
         // Écrit AVANT le test de montage : vue démontée pendant le POST (changement de canal), le
-        // marqueur garde ainsi son id au retour. Seuls un rechargement ou une fermeture de
-        // l'onglet pendant le POST (202 jamais lu) laissent un marqueur sans id. Seulement si le
-        // marqueur stocké est toujours le nôtre (même `submittedAt`) : un envoi plus récent d'un
-        // autre onglet ne doit pas être écrasé.
+        // marqueur garde ainsi son id au retour. Restent sans id : un onglet rechargé ou fermé
+        // pendant le POST (réponse jamais lue), un retour sur le quiz AVANT la réponse du POST, un
+        // 409 « en_cours » sans id. Seulement si le marqueur stocké est toujours le nôtre (même
+        // `submittedAt`) : un envoi plus récent d'un autre onglet ne doit pas être écrasé.
         const pending = { answers, attemptsBefore, attemptId: accepted.attemptId, submittedAt };
         if (ownsMarker(initialQuiz.id, submittedAt)) writePending(initialQuiz.id, pending);
         if (!mountedRef.current) return;
@@ -1036,7 +1037,9 @@ export function useQuizAttempt({
       //   de la vue peut être périmée (autre appareil). La correction concurrente a pu finir avant
       //   cette relecture — sa tentative y est alors déjà, et seul son verdict conclura.
       if (usingServer && e instanceof SubmissionInProgressError) {
-        if (!mountedRef.current) return;
+        // Le marqueur est écrit MÊME vue démontée (comme au 202) : sinon l'id de la correction en
+        // cours (donné par core, ou celui de la soumission attendue) était perdu, et le retour se
+        // contentait d'une attente bornée, sans lecture du statut.
         // Un id que core donnerait pour une tentative CONNUE avant l'envoi ne peut pas être
         // celui de la correction en cours : ignoré, on retombe sur la voie sans id.
         const fromServer =
@@ -1047,13 +1050,15 @@ export function useQuizAttempt({
           // Échéance : depuis ce renvoi (le début de la correction en cours est inconnu).
           pending = { answers, attemptsBefore, attemptId: inProgressId, submittedAt: Date.now() };
         } else {
-          let fresh: AttemptSummary[] | null;
-          try {
-            fresh = fetchAttemptsRef.current ? await fetchAttemptsRef.current(initialQuiz.id) : null;
-          } catch {
-            fresh = null; // relecture en échec : la liste de la vue, faute de mieux
+          // Vue démontée : pas de relecture (le marqueur est écrit tel quel, avant de quitter).
+          let fresh: AttemptSummary[] | null = null;
+          if (mountedRef.current) {
+            try {
+              fresh = fetchAttemptsRef.current ? await fetchAttemptsRef.current(initialQuiz.id) : null;
+            } catch {
+              fresh = null; // relecture en échec : la liste de la vue, faute de mieux
+            }
           }
-          if (!mountedRef.current) return;
           pending = {
             answers,
             attemptsBefore, // marqueurs d'ancien format seulement (cf. PendingSubmission)
@@ -1065,6 +1070,7 @@ export function useQuizAttempt({
         // Marqueur d'un envoi plus récent (autre onglet) : laissé tel quel ; l'attente de cet onglet
         // garde son propre `pending` en mémoire.
         if (ownsMarker(initialQuiz.id, submittedAt)) writePending(initialQuiz.id, pending);
+        if (!mountedRef.current) return;
         setSubmitting(false);
         await reconcilePending(initialQuiz.id, pending);
         return;

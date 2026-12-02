@@ -210,8 +210,9 @@ class ClassifyTest(unittest.TestCase):
     def test_reserved_name_on_proxied_question_is_blocking(self):
         # Refus rendu par CodeAssembler (Python, JavaScript/TypeScript, Bash) pour un symbole
         # que le harnais nomme et qui masque une intégrée. Le code de départ partant avec la
-        # demande, ses propres noms n'y sont jamais refusés : ce refus est un garde-fou (noteur
-        # d'une autre version), et il vaudrait pour toute réponse qui suit l'énoncé.
+        # demande, ses propres noms sont épargnés, sauf ceux que la boucle RPC du noteur emploie
+        # (print, Proxy, head… : CodeAssembler.notImposed) — cause attendue d'un refus ici ; un
+        # noteur d'une autre version en est la seconde. Il vaudrait pour toute réponse.
         for detail in ("Nom réservé : « sum » est réservé : il masque une fonction intégrée "
                        "de Python, que le harnais peut appeler. Renommer cette fonction ou "
                        "cette classe, puis resoumettre.\n",
@@ -490,6 +491,14 @@ class SupervisorDriftTest(unittest.TestCase):
                                                                    classes={"_Rect"}),
             "réservé C++ (2)": sup.implementation_reserved_message(["a__b", "_G"], cpp=True),
         }
+        # Le plus fréquent en C/C++ : la sonde des en-têtes (même appel que le superviseur, qui
+        # suffixe l'origine des en-têtes que voit le harnais).
+        for cpp, label in ((False, "C"), (True, "C++")):
+            origin = "la bibliothèque standard (%s)" % ", ".join(sup.c_harness_headers(cpp))
+            classes = {"vector"} if cpp else ()
+            messages["sonde %s (1)" % label] = sup.reserved_name_message(["abs"], origin, classes)
+            messages["sonde %s (2)" % label] = sup.reserved_name_message(
+                ["abs", "vector"] if cpp else ["abs", "strlen"], origin, classes)
         start = "int f(int x) { return x; }"
         for label, detail in messages.items():
             with self.subTest(message=label):

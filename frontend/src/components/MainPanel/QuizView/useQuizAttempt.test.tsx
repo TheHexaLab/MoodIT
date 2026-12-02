@@ -13,6 +13,9 @@ import type { Quiz } from '../../../types/domain';
 
 const QUIZ_ID = 42;
 
+/** Forme du marqueur « en vol » stocké (localStorage), pour les tests qui en posent un. */
+type PendingMarker = Record<string, unknown>;
+
 function makeQuiz(overrides: Partial<Quiz> = {}): Quiz {
   return {
     id: QUIZ_ID,
@@ -1076,9 +1079,9 @@ describe('réconciliation via polling de secours', () => {
     // Un autre onglet a écrit un envoi plus récent pendant ce POST : il n'est pas écrasé — qu'il
     // ait déjà son id ou non (une garde sur l'id ne suffirait pas).
     ['marqueur d’un envoi plus récent avec id (autre onglet) → laissé tel quel',
-      { answers: {}, attemptsBefore: 0, attemptId: 77, submittedAt: Date.now() + 1 }],
+      { answers: {}, attemptsBefore: 0, attemptId: 77 }],
     ['marqueur d’un envoi plus récent SANS id (autre onglet) → laissé tel quel',
-      { answers: {}, attemptsBefore: 0, knownAttemptIds: [], submittedAt: Date.now() + 1 }],
+      { answers: {}, attemptsBefore: 0, knownAttemptIds: [] }],
   ])('202 reçu vue démontée : %s', async (_case, otherMarker) => {
     let resolvePost!: (v: { attemptId: number }) => void;
     const { result, unmount } = renderHook(() =>
@@ -1092,12 +1095,14 @@ describe('réconciliation via polling de secours', () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     act(() => { void result.current.submit(); });
     unmount();
-    if (otherMarker) {
-      localStorage.setItem(`moodit:quiz-pending-submission:${QUIZ_ID}`, JSON.stringify(otherMarker));
+    // Envoi de l'autre onglet, daté APRÈS celui de A (pendant son POST).
+    const injected = otherMarker ? { ...otherMarker, submittedAt: Date.now() + 60_000 } : null;
+    if (injected) {
+      localStorage.setItem(`moodit:quiz-pending-submission:${QUIZ_ID}`, JSON.stringify(injected));
     }
     await act(async () => { resolvePost({ attemptId: 9 }); });
     const marker = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
-    if (otherMarker) expect(marker).toEqual(otherMarker);
+    if (injected) expect(marker).toEqual(injected);
     else expect(marker.attemptId).toBe(9);
   });
 
@@ -1107,14 +1112,15 @@ describe('réconciliation via polling de secours', () => {
     // POST en échec (réseau) : le marqueur n'est pas effacé sous l'envoi de B.
     ['POST en échec (réseau)', () => new Error('réseau')],
   ])('deux onglets, %s pour A pendant que B a écrit un envoi plus récent : marqueur de B intact', async (_case, failure) => {
-    const markerB = { answers: {}, attemptsBefore: 0, attemptId: 77, submittedAt: Date.now() + 1 };
+    let markerB: PendingMarker | null = null;
     const { result } = renderHook(() =>
       useQuizAttempt({
         initialQuiz,
         onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
         onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
         onSubmitQuiz: vi.fn(async () => {
-          // B envoie pendant le POST de A.
+          // B envoie pendant le POST de A : son marqueur est daté APRÈS l'envoi de A.
+          markerB = { answers: {}, attemptsBefore: 0, attemptId: 77, submittedAt: Date.now() + 60_000 };
           localStorage.setItem(`moodit:quiz-pending-submission:${QUIZ_ID}`, JSON.stringify(markerB));
           throw failure();
         }),
@@ -1150,6 +1156,38 @@ describe('réconciliation via polling de secours', () => {
     );
     await waitFor(() => expect(result.current.reconciling).toBe(true));
     expect(result.current.answers[101]).toEqual({ kind: 'choice', answerIds: [1] });
+  });
+
+  it.each([
+    // Id donné par core : écrit dans le marqueur malgré le démontage.
+    ['avec l’id de core', 9, 9],
+    // Sans id : le marqueur est quand même écrit (tentatives connues), avant de quitter.
+    ['sans id', undefined, undefined],
+  ])('409 « en_cours » reçu vue démontée (%s) : marqueur écrit avant de quitter', async (_case, coreId, expectedId) => {
+    let rejectPost!: (e: unknown) => void;
+    const onFetchAttempts = vi.fn(async () => [summary(5)]);
+    const { result, unmount } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts,
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        onSubmitQuiz: vi.fn(() => new Promise<{ attemptId: number }>((_r, rej) => { rejectPost = rej; })),
+      })
+    );
+    await waitFor(() => expect(result.current.result?.attemptId).toBe(5));
+    act(() => result.current.retry());
+    act(() => { void result.current.submit(); });
+    const before = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
+    unmount();
+    const callsBefore = onFetchAttempts.mock.calls.length;
+    await act(async () => { rejectPost(new SubmissionInProgressError(coreId)); });
+    const marker = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
+    expect(marker.attemptId).toBe(expectedId);
+    expect(marker.submittedAt).toBeGreaterThanOrEqual(before.submittedAt);
+    if (expectedId === undefined) expect(marker.knownAttemptIds).toEqual([5]);
+    // Vue démontée : pas de relecture de l'historique.
+    expect(onFetchAttempts.mock.calls.length).toBe(callsBefore);
   });
 
   it('marqueur SANS id relu au remontage (rechargement pendant le POST) : attente bornée, puis « non confirmée »', async () => {
@@ -1238,9 +1276,10 @@ describe('réconciliation via polling de secours', () => {
     ['marqueur récent → seulement l’attente restante', 44 * 60_000, 90_000],
   ])('échéance comptée depuis l’envoi (%s)', async (_case, age, wait) => {
     vi.useFakeTimers();
+    // Marqueur AVEC id : aucune borne de 2 min ne s'applique, seule l'échéance depuis l'envoi.
     localStorage.setItem(
       `moodit:quiz-pending-submission:${QUIZ_ID}`,
-      JSON.stringify({ answers: {}, attemptsBefore: 0, knownAttemptIds: [], submittedAt: Date.now() - age })
+      JSON.stringify({ answers: {}, attemptsBefore: 0, attemptId: 9, submittedAt: Date.now() - age })
     );
     const { result } = renderHook(() =>
       useQuizAttempt({

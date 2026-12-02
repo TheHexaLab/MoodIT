@@ -50,7 +50,7 @@ public class RunnerExec {
      * (EXEC_COMPILE_TIMEOUT_S = 60 s), sinon le mur tue le conteneur pendant une compilation
      * légitime (rustc, mcs…) et l'utilisateur reçoit un 502 au lieu d'une erreur claire.
      */
-    private static final long WALL_OVERHEAD_MS = 75_000;
+    static final long WALL_OVERHEAD_MS = 75_000;
     private static final long DEFAULT_RUN_TIMEOUT_MS = 3_000;
 
     private final DockerSandbox sandbox;

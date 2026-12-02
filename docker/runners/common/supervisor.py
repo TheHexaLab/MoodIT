@@ -481,7 +481,7 @@ def demote_student():
 def canary_reserve_seconds(budget_s, timeout_s):
     """Part du budget global gardée pour les deux canaris — FONCTION PURE (testée).
 
-    Le pire cas théorique (2 × compilation + run) peut DÉPASSER le budget lui-même : sur un
+    Le pire cas théorique (2 × (compilation + run)) peut DÉPASSER le budget lui-même : sur un
     appel public, le mur est plafonné à 4 min. Le réserver tel quel ne laissait plus de place
     au moindre cas réel — le « Tester » du prof ne notait plus rien. La réserve est donc
     bornée au TIERS du budget : les canaris passent en priorité sur les cas réels, et les deux
@@ -538,8 +538,9 @@ def canary_verdict(cases, outcomes):
          même avec un cas réel vert : il n'a pas été saboté, il n'a pas pu être compilé ;
       3. un canari qui a TOURNÉ mais fini sur une cause NON CONCLUANTE (expiré, noteur tué par
          signal) n'accuse que si AUCUN autre canari n'est confirmé de façon CONCLUANTE (il a
-         tourné jusqu'au bout et rendu son attendu) ET que l'autre a été JUGÉ (il a tourné et n'a pas été sauté). Le canari
-         n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
+         tourné jusqu'au bout et rendu son attendu) ET que l'autre a été JUGÉ (il a tourné et
+         n'a pas été sauté) ; si l'autre est confirmé de façon concluante, pas d'accusation et
+         le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
          hôte chargé, il expire (limite d'une seconde possible) ou meurt de l'OOM du cgroup
          pendant qu'un cas réel passe, et la soumission honnête était accusée. Le code soumis
          ne distinguant pas le canari « pass » du canari « fail », un gel VOLONTAIRE les gèle
@@ -552,7 +553,8 @@ def canary_verdict(cases, outcomes):
          faussaire n'y gagne rien — un canari « fail » sauté donne DÉJÀ « indetermines » quand
          le canari « pass » réussit, ce qu'un forgeage obtient sans rien geler ;
       4. sinon tout est confirmé → « ok », ou « indetermines » si un canari n'a rien vérifié
-         (non imputable, ou non compilé pour une cause non concluante) : on n'accuse pas, mais
+         (non imputable, non compilé pour une cause non concluante, ou a tourné mais expiré
+         ou tué sans être retenu par la règle 3) : on n'accuse pas, mais
          on ne prétend pas non plus avoir tout vérifié.
 
     Cette règle unique remplace quatre conditions accumulées, chacune ayant révélé l'angle
@@ -4804,8 +4806,11 @@ def c_linked_symbols_message(linked):
 
 def go_predeclared_message(reserved):
     """Refus d'un nom de paquet Go qui masque un identifiant prédéclaré. PURE (testée).
-    Fonction, type, variable ou constante (`type string struct{}`, `const true = 1`), qui
-    empêche le noteur ou le serveur généré de compiler : nom neutre, programme de correction."""
+    Deux causes réunies dans `reserved` : un nom (fonction, type, variable ou constante —
+    `type string struct{}`, `const true = 1`) qui empêcherait le serveur généré de compiler
+    (go_server_hidden), et un identifiant prédéclaré que le HARNAIS emploie (go_hidden_names :
+    `func max` quand le harnais écrit `max(...)`), qu'il appellerait à la place de l'intégré.
+    Nom neutre, programme de correction."""
     return reserved_name_message(reserved, "le langage Go (identifiant prédéclaré)",
                                  neutral=True, recipient="programme de correction")
 

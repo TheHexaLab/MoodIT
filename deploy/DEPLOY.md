@@ -273,7 +273,13 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 > le **code de départ** de la question déclare : c'est celui que l'énoncé impose (« écris
 > `sum(l)` »), et il se note comme avant (#22). Core envoie ce code de départ avec chaque
 > correction, et le script aussi. Une question au code de départ refusé malgré tout sort
-> **BLOQUANT** (garde-fou). Une question interprétée **sans code de départ** sort À VÉRIFIER,
+> **BLOQUANT**. Cause attendue : un nom que la boucle RPC du noteur emploie elle-même reste
+> refusé même imposé (`CodeAssembler.notImposed` ; par exemple `print`, `isinstance` en Python,
+> `Proxy`, `JSON`, `Buffer` en JavaScript/TypeScript, `head`, `od`, `tr`, `printf` en Bash) :
+> son mandataire remplacerait l'outil dans la boucle, et toute réponse qui suit l'énoncé
+> serait refusée. Correction : renommer la fonction dans l'énoncé, le code de départ et les
+> harnais. Seconde cause, plus rare : un noteur d'une autre version que celle du script. Une
+> question interprétée **sans code de départ** sort À VÉRIFIER,
 > comme une compilée : la rejouer avec une solution (« Tester ») ; si son énoncé impose un nom
 > d'intégrée, lui ajouter un code de départ qui le déclare. Même règle quand le code de départ
 > existe mais ne déclare pas ce nom (gabarit `def solution()` laissé tel quel alors que l'énoncé

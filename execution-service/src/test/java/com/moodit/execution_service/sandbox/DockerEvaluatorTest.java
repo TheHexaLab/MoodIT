@@ -686,6 +686,48 @@ class DockerEvaluatorTest {
         }
     }
 
+    /** Valeur d'une constante de premier niveau de supervisor.py ({@code NOM = valeur}). */
+    private static String supervisorConstant(String source, String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("(?m)^" + name + " = (\"[^\"\\n]*\"|[0-9_]+)\\s*(?:#.*)?$")
+                .matcher(source);
+        assertThat(m.find()).as("constante %s introuvable dans supervisor.py", name).isTrue();
+        String value = m.group(1);
+        assertThat(m.find()).as("constante %s définie deux fois", name).isFalse();
+        return value;
+    }
+
+    private static long supervisorSeconds(String source, String name) {
+        return Long.parseLong(supervisorConstant(source, name).replace("_", ""));
+    }
+
+    @Test
+    void java_mirrors_match_the_supervisor_constants() throws java.io.IOException {
+        // Ces valeurs sont RECOPIÉES côté Java ; rien ne les reliait à leurs originaux. Un délai
+        // relevé côté superviseur sans son miroir faisait tuer au mur des notations légitimes (et
+        // une ligne témoin renommée d'un seul côté faisait compter une panne de plateforme contre
+        // l'étudiant, cf. deadSupervisor).
+        String supervisor = java.nio.file.Files.readString(
+                java.nio.file.Path.of("..", "docker", "runners", "common", "supervisor.py"));
+        assertThat(supervisorConstant(supervisor, "SUBMITTED_CODE_STAGE"))
+                .isEqualTo("\"" + DockerEvaluator.SUBMITTED_CODE_STAGE + "\"");
+        assertThat(supervisorSeconds(supervisor, "COMPILE_TIMEOUT_S") * 1000)
+                .isEqualTo(DockerEvaluator.COMPILE_BUDGET_MS);
+        assertThat(supervisorSeconds(supervisor, "LIST_TIMEOUT_S") * 1000)
+                .isEqualTo(DockerEvaluator.LIST_BUDGET_MS);
+        // Outils C/C++ par cas : délai TOTAL des sondes plus nm.
+        assertThat((supervisorSeconds(supervisor, "C_PROBE_BUDGET_S")
+                + supervisorSeconds(supervisor, "NM_TIMEOUT_S")) * 1000)
+                .isEqualTo(DockerEvaluator.C_TOOLS_BUDGET_MS);
+        assertThat(supervisorSeconds(supervisor, "C_PREPROCESS_TIMEOUT_S") * 1000)
+                .isEqualTo(DockerEvaluator.C_PREPROCESS_BUDGET_MS);
+        // Mode exec : le surcoût du mur (démarrage du conteneur + compilation, le temps limite
+        // d'exécution s'y AJOUTE dans RunnerExec) doit COUVRIR la compilation du superviseur,
+        // avec une marge pour le démarrage — sinon un rustc ou un mcs légitime finit en 502.
+        assertThat(RunnerExec.WALL_OVERHEAD_MS)
+                .isGreaterThan(supervisorSeconds(supervisor, "EXEC_COMPILE_TIMEOUT_S") * 1000);
+    }
+
     @Test
     void no_dockerfile_leaves_a_dangling_continuation() throws java.io.IOException {
         // Un `\` en fin de ligne suivi d'une ligne VIDE fait avaler l'instruction suivante par

@@ -39,7 +39,7 @@ public class DockerEvaluator {
      * chaque cas (harnais différent) recompile son projet. Beaucoup de cas lents peuvent
      * atteindre le plafond MAX_WALL_MS (15 min) — limite assumée, documentée dans le README.
      */
-    private static final long COMPILE_BUDGET_MS = 90_000;
+    static final long COMPILE_BUDGET_MS = 90_000;
     /**
      * Budget de la LECTURE DES SIGNATURES du superviseur — miroir de son LIST_TIMEOUT_S.
      * C'est un processus de plus dans le même cas ({@code javap -p} sur les classes du code
@@ -47,7 +47,7 @@ public class DockerEvaluator {
      * l'invariant ci-dessous budgète, et un cas lancé juste avant l'échéance se faisait tuer au
      * mur — tous les verdicts du job perdus.
      */
-    private static final long LIST_BUDGET_MS = 5_000;
+    static final long LIST_BUDGET_MS = 5_000;
     /**
      * Outils C/C++ PAR CAS autour des deux compilations — miroir de {@code C_PROBE_BUDGET_S}
      * (20 s : délai TOTAL des sondes des noms réservés, {@code gcc -fsyntax-only}) et de
@@ -55,12 +55,12 @@ public class DockerEvaluator {
      * superviseur. Les sondes avaient chacune le délai d'une compilation (90 s) et {@code nm}
      * aussi, sans que le mur les compte.
      */
-    private static final long C_TOOLS_BUDGET_MS = 30_000;
+    static final long C_TOOLS_BUDGET_MS = 30_000;
     /**
      * Préprocesseur seul ({@code gcc -E -fdirectives-only}), UNE fois par job en C/C++ — miroir
      * de {@code C_PREPROCESS_TIMEOUT_S} du superviseur (10 s).
      */
-    private static final long C_PREPROCESS_BUDGET_MS = 10_000;
+    static final long C_PREPROCESS_BUDGET_MS = 10_000;
     private static final long DEFAULT_RUN_TIMEOUT_MS = 10_000;
     static final long MAX_WALL_MS = 15 * 60_000;
     /**

@@ -38,7 +38,12 @@ aussi, pour un seul contrôle : depuis #116, une fonction ou une classe que le h
 qui porte le nom d'une intégrée du langage (`sum`, `max`, `Number`, `test`…) est REFUSÉE
 (« Nom réservé ») — sauf si le CODE DE DÉPART de la question la déclare : c'est alors celle que
 l'énoncé impose, notée comme avant (#22). Le code de départ part donc avec la demande, comme
-dans la correction. Un refus malgré lui sort BLOQUANT (garde-fou) ; une question sans code de
+dans la correction. Un refus malgré lui sort BLOQUANT. Cause attendue : un nom que la boucle
+RPC du noteur emploie elle-même reste refusé même imposé (CodeAssembler.notImposed : par exemple
+`print`, `isinstance` en Python, `Proxy`, `JSON`, `Buffer` en JavaScript/TypeScript, `head`, `od`,
+`tr`, `printf` en Bash) — toute réponse qui suit l'énoncé serait refusée ; renommer la fonction
+dans l'énoncé, le code de départ et les harnais. Seconde cause : un noteur d'une autre version
+que celle du script. Une question sans code de
 départ sort À VÉRIFIER : si son énoncé impose un tel nom, lui donner un code de départ qui le
 déclare. De même pour un cas dont le harnais n'emploie AUCUN nom déclaré par le code de départ
 (gabarit laissé tel quel) : le rejeu ne peut pas voir le refus que recevra l'étudiant. Tout autre
@@ -422,9 +427,11 @@ def classify_proxied(detail, passed):
     """Classe le verdict d'UN cas d'une question interprétée à mandataires. PURE (testée).
 
     Un seul contrôle : le refus « Nom réservé », rendu avant toute exécution du harnais. Le code
-    de départ partant avec la demande, un nom qu'il déclare n'est jamais refusé : un refus ici
-    est un garde-fou (noteur d'une autre version), déterministe, qui vaudrait pour toute réponse
-    qui suit l'énoncé."""
+    de départ partant avec la demande, un nom qu'il déclare est épargné, SAUF un nom que la
+    boucle RPC du noteur emploie elle-même (print, Proxy, head…, cf. CodeAssembler.notImposed) :
+    c'est la cause attendue d'un refus ici — renommer la fonction dans l'énoncé, le code de
+    départ et les harnais. Seconde cause : un noteur d'une autre version. Dans les deux cas le
+    refus est déterministe et vaudrait pour toute réponse qui suit l'énoncé."""
     if not passed and RESERVED_NAME in (detail or ""):
         return BLOCKING
     return OK

@@ -89,7 +89,8 @@ public class QuizController {
     /**
      * Relance la correction d'une tentative « à revoir » (#116, S4) : <b>202 Accepted</b>, le
      * résultat part à l'étudiant par WebSocket comme pour une soumission. 404 si la tentative n'est
-     * pas de ce quiz, 409 si elle n'est pas à revoir. Autorisation par rôle assurée en amont par le
+     * pas de ce quiz, 409 si elle n'est pas à revoir ou si l'étudiant a déjà une correction en cours
+     * sur ce quiz. Autorisation par rôle assurée en amont par le
      * permission-service (règle POST /quizzes/{quizId}/attempts/{attemptId}/regrade).
      */
     @PostMapping("/{quizId}/attempts/{attemptId}/regrade")

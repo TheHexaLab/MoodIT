@@ -203,6 +203,35 @@ class DockerSandboxTest {
     }
 
     @Test
+    void utf8_character_split_across_two_frames_is_decoded_once() {
+        // Docker découpe les journaux en trames sans égard aux caractères : « é » (0xC3 0xA9)
+        // peut tomber à cheval sur deux trames. Décodé trame par trame, il devenait « �� » dans
+        // le JSON du verdict (et dans le détail montré au prof) ; les octets sont accumulés puis
+        // décodés UNE fois.
+        var create = createCmdReturning("cid");
+        var remove = org.mockito.Mockito.mock(com.github.dockerjava.api.command.RemoveContainerCmd.class);
+        var docker = dockerMock(create, remove, 0);
+        var logs = docker.logContainerCmd("cid");
+        byte[] head = {'{', '"', 'd', '"', ':', '"', (byte) 0xC3};
+        byte[] tail = {(byte) 0xA9, '"', '}'};
+        org.mockito.Mockito.doAnswer(inv -> {
+            com.github.dockerjava.api.async.ResultCallback.Adapter<com.github.dockerjava.api.model.Frame> cb =
+                    inv.getArgument(0);
+            cb.onStart(() -> { });
+            cb.onNext(new com.github.dockerjava.api.model.Frame(
+                    com.github.dockerjava.api.model.StreamType.STDOUT, head));
+            cb.onNext(new com.github.dockerjava.api.model.Frame(
+                    com.github.dockerjava.api.model.StreamType.STDOUT, tail));
+            cb.onComplete();
+            return cb;
+        }).when(logs).exec(org.mockito.ArgumentMatchers.any());
+
+        DockerSandbox.ContainerRun run = new DockerSandbox(docker, 512, 64, 1.0)
+                .run("img", Map.of("job.json", "{}"), 5000);
+        assertThat(run.stdout()).isEqualTo("{\"d\":\"é\"}");
+    }
+
+    @Test
     void oom_killed_state_is_read_before_removal() {
         // S3 (#116) : State.OOMKilled est lu AVANT la suppression du conteneur. Seul, il ne dit
         // rien (vrai dès qu'un processus quelconque a été tué) ; avec la sortie 137, il désigne

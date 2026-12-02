@@ -2881,6 +2881,11 @@ class ReservedNamesTest(unittest.TestCase):
         self.assertTrue(go.startswith("Noms réservés : « string », « true » sont déjà fournis au "
                                       "programme de correction par le langage Go"), go)
         self.assertNotIn("fonction", go)
+        # Seconde cause : identifiant prédéclaré que le harnais emploie (go_hidden_names).
+        harness_named = supervisor.go_predeclared_message(["max"])
+        self.assertTrue(harness_named.startswith("Nom réservé : « max » est déjà fourni au "
+                                                 "programme de correction par le langage Go"),
+                        harness_named)
         linked = supervisor.c_linked_symbols_message(supervisor.c_symbols_defined_in_binary(
             ["0000000000404040 B stdout\n"]))
         self.assertTrue(linked.startswith("Nom réservé : « stdout » est déjà fourni au programme "
