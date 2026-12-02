@@ -17,6 +17,35 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class ExecutionLimiterTest {
 
+    /** Messages WARN journalisés par ExecutionLimiter pendant la construction d'un limiteur. */
+    private static java.util.List<String> startupWarnings(int maxConcurrent, int maxPerUser) {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(ExecutionLimiter.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            new ExecutionLimiter(maxConcurrent, 0, maxPerUser);
+        } finally {
+            logger.detachAppender(appender);
+        }
+        return appender.list.stream()
+                .filter(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN)
+                .map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+                .toList();
+    }
+
+    @Test
+    void startup_warns_when_one_user_can_fill_every_public_slot() {
+        // Places publiques = max-concurrent − 1. Dès que max-per-user les égale, UN compte peut
+        // toutes les occuper et refuser « Exécuter »/« Tester » à toute l'instance.
+        assertThat(startupWarnings(3, 2)).as("égalité exacte : 2 places, 2 par utilisateur")
+                .singleElement().asString().contains("max-per-user (2)").contains("places publiques (2)");
+        assertThat(startupWarnings(3, 3)).as("au-delà").hasSize(1);
+        assertThat(startupWarnings(4, 2)).as("3 places, 2 par utilisateur : rien à dire").isEmpty();
+    }
+
     /** Lance {@code action} dans un autre fil et attend qu'elle ait démarré (place occupée). */
     private static Future<String> occupy(ExecutorService pool, CountDownLatch release,
             java.util.function.Function<java.util.function.Supplier<String>, String> slot) throws Exception {

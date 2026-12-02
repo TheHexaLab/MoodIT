@@ -2860,9 +2860,9 @@ class RpcGradingIntegrationTest {
     @Test
     void rust_mutating_method_not_wrongly_graded() {
         // En capture de champs, l'objet est reconstruit à chaque appel : une méthode `&mut self`
-        // verrait sa modification perdue EN SILENCE. Le type n'est donc pas proxifié de cette
-        // façon — le harnais ne compile pas et le prof le voit, plutôt qu'un faux verdict.
-        TestResult r = grade("Rust", "let mut c = Compteur { valeur: 0 };\nc.ajoute(5) == 5", """
+        // verrait sa modification perdue EN SILENCE. Le type n'est donc pas proxifié — jamais
+        // un faux verdict, et un motif qui désigne le bon fautif, pas une accusation de triche.
+        String compteur = """
                 struct Compteur {
                     valeur: i32,
                 }
@@ -2873,10 +2873,19 @@ class RpcGradingIntegrationTest {
                         self.valeur
                     }
                 }
-                """);
-        assertThat(r.passed()).isFalse();
-        // Et le motif désigne le bon fautif : le harnais, pas une accusation de triche.
-        assertThat(r.detail() == null ? "" : r.detail()).doesNotContain("⚠");
+                """;
+        String harness = "let mut c = Compteur { valeur: 0 };\nc.ajoute(5) == 5";
+        // Seul, ce type ne laisse aucune API relayable : refus avant toute compilation.
+        TestResult alone = grade("Rust", harness, compteur);
+        assertThat(alone.passed()).isFalse();
+        assertThat(alone.detail()).contains("Aucune fonction exploitable").doesNotContain("⚠");
+        // Avec une fonction relayable à côté, l'API existe mais `Compteur` n'y est pas : le
+        // harnais qui le nomme ne compile pas (HARNESS_BUILD_ERROR du superviseur), et le prof
+        // le voit.
+        TestResult withHelper = grade("Rust", harness,
+                compteur + "\nfn aide() -> i32 {\n    0\n}\n");
+        assertThat(withHelper.passed()).isFalse();
+        assertThat(withHelper.detail()).contains("Le harnais ne compile pas").doesNotContain("⚠");
     }
 
     @Test

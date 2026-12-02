@@ -19,7 +19,8 @@ Modèle de confiance :
   - DÉTECTION  : il n'y en a pas, et c'est le propos. Le harnais et le nonce n'entrent dans
     aucun processus ni fichier que le code soumis puisse atteindre : il n'y a rien à
     surveiller. Les événements restants portent sur l'INFRASTRUCTURE (budget_depasse,
-    espace_sature, erreur_superviseur) et sur les canaris.
+    espace_sature, erreur_superviseur), sur les canaris, plus la trace de routine des
+    compilations rejouées (compilation_rejouee, echec_compilation_rejoue).
 
 Deux MODES (job.json) :
   - « evaluate » (défaut) : notation des langages COMPILÉS décrite ci-dessus
@@ -491,8 +492,9 @@ def canary_reserve_seconds(budget_s, timeout_s):
 
     Le VRAI pire cas d'un canari est celui que budgète DockerEvaluator.walls : son run, plus
     CHAQUE compilation à son plafond (COMPILE_TIMEOUT_S) — celle du noteur, refaite à chaque
-    cas, et celle du code soumis au premier passage de ses entrées (en C#, aussi au premier
-    cas dont le harnais vise une autre classe) ; en Java, javac du noteur ET du serveur, plus
+    cas, et celle du code soumis, que walls compte aussi à CHAQUE cas car elle peut être
+    refaite (premier passage de ses entrées ; en C#, premier cas dont le harnais vise une autre
+    classe ; artefact trop gros pour être gardé ; échec non concluant rejoué) ; en Java, javac du noteur ET du serveur, plus
     javap (LIST_TIMEOUT_S) ; en C/C++, les sondes des noms réservés (C_PROBE_BUDGET_S) et nm
     (NM_TIMEOUT_S) ; plus, dans le mur, l'inventaire et la marge par cas. La formule
     ci-dessous, 2 × (timeout + UNE compilation), n'en est qu'une ESTIMATION volontairement
@@ -646,7 +648,8 @@ def canary_verdict(cases, outcomes):
 # (after_case_cleanup) ; survivent les artefacts gardés (≤ STUDENT_ARTIFACT_CAP chacun) — UN
 # seul en général, mais en C# un par classe DISTINCTE que nomme un harnais, canaris compris
 # (le serveur porte cette classe, cf. STUDENT_BUILDS) — et, en Go, le cache de compilation de
-# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil. La marge reste juste avec cet
+# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil, ainsi que le cache du noteur
+# (/box/gocache : bibliothèque standard, gardé chaud d'un cas à l'autre, ~48 Mo). La marge reste juste avec cet
 # inventaire : les deux gardes mesurent l'espace LIBRE, quoi qu'il l'occupe, et l'artefact du
 # cas courant est sauvé (compile_student) AVANT la seconde ; ce que la marge doit couvrir, c'est
 # la compilation du noteur, dont le pire cas mesuré est Go (48 Mo de cache), pas mcs. S'y

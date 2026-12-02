@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CodeAssemblerTest {
 
     // Dossier vendor bidon : les langages assemblés ici (python/js/ts/php/bash/json/sql) ne le
-    // lisent pas. Seuls HTML et JSX chargent un bundle : le test JSX
+    // lisent pas. Seuls HTML, JSX et TSX chargent un bundle : le test JSX
     // (jsx_isolates_render_and_keeps_nonce_out_of_student_reach) fournit son propre dossier
     // vendor ; HTML n'est pas couvert par ces tests unitaires.
     private final CodeAssembler assembler = new CodeAssembler("/nonexistent-vendor");
