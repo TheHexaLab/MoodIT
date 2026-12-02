@@ -70,9 +70,10 @@ class ClassifyTest(unittest.TestCase):
                   "compilateur arrêté) : rejouer la correction.")
         self.assertEqual(chk.TO_CHECK, chk.classify(detail, False, "int f(int x) { return x; }"))
         # Inventaire javap, javac du serveur RPC (Java) ou sonde des noms réservés expirés :
-        # même chose (les trois messages TOOL_ABORTED du superviseur).
+        # même chose (messages de la forme des trois TOOL_ABORTED du superviseur ; seul le
+        # préfixe compte pour le classement, et SupervisorDriftTest le suit).
         for tool in ("Un outil de la notation n'a pas abouti : l'inventaire des méthodes de la "
-                     "classe Solution (javap) a dépassé 30 s ou a été arrêté.",
+                     "classe Solution (javap) a dépassé 5 s ou a été arrêté.",
                      "Un outil de la notation n'a pas abouti : la compilation du serveur RPC "
                      "(javac) n'a pas fini (temps limite dépassé ou compilateur arrêté).",
                      "Un outil de la notation n'a pas abouti : la vérification des noms réservés "

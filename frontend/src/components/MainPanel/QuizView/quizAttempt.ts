@@ -434,18 +434,6 @@ export type FetchAttemptStatusHandler = (
   attemptId: number
 ) => MaybePromise<AttemptStatus>;
 
-/**
- * Erreur du contrat de soumission : le backend n'a pas pu vérifier les questions de code
- * (service d'exécution indisponible, HTTP 503). La tentative n'a PAS été enregistrée →
- * l'étudiant peut renvoyer. Distincte d'un échec générique pour afficher un message adapté.
- */
-export class CodeVerificationUnavailableError extends Error {
-  constructor() {
-    super('Code verification unavailable');
-    this.name = 'CodeVerificationUnavailableError';
-  }
-}
-
 /** Message affiché quand le service d'exécution refuse faute de place (HTTP 429, #24). */
 export const EXECUTION_BUSY_MESSAGE =
   "Trop d'exécutions en cours. Attends quelques secondes, puis réessaie.";

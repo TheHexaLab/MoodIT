@@ -258,8 +258,9 @@ interface UseQuizAttemptParams {
    */
   submitAlreadySubmittedMessage?: string;
   /**
-   * Message affiché si la vérification du code est indisponible (503) : la tentative n'a pas été
-   * enregistrée, l'étudiant peut renvoyer (label, surchargeable).
+   * Message affiché quand la correction a échoué et que la tentative a été supprimée (verdict
+   * d'échec poussé, statut « gone », ou verdict d'échec arrivé après le plafond) : l'étudiant
+   * peut renvoyer (label, surchargeable).
    */
   codeVerificationUnavailableMessage?: string;
   /**

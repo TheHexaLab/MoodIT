@@ -35,8 +35,9 @@ export interface QuizViewLabels {
    * consommée (autre onglet…). La vue rouvre le résumé.
    */
   submitAlreadySubmitted: string;
-  /** Message d'erreur quand la vérification du code est indisponible (503) : la tentative
-   *  n'a pas été enregistrée, l'étudiant peut renvoyer. */
+  /** Message quand la correction a échoué et que la tentative a été supprimée (verdict
+   *  d'échec poussé, statut « gone », ou verdict d'échec arrivé après le plafond) :
+   *  l'étudiant peut renvoyer. */
   codeVerificationUnavailable: string;
   /**
    * Message quand la correction d'une soumission n'est pas encore confirmée à la fin de l'attente

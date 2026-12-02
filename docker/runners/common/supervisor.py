@@ -491,12 +491,14 @@ def canary_reserve_seconds(budget_s, timeout_s):
 
     Le VRAI pire cas d'un canari est celui que budgète DockerEvaluator.walls : son run, plus
     CHAQUE compilation à son plafond (COMPILE_TIMEOUT_S) — celle du noteur, refaite à chaque
-    cas, et celle du code soumis, au premier passage ou en C# (où elle n'est pas rejouée) ;
-    en Java, javac du noteur ET du serveur, plus javap (LIST_TIMEOUT_S) ; en C/C++, les sondes
-    des noms réservés (C_PROBE_BUDGET_S) et nm (NM_TIMEOUT_S). Soit timeout + 2 × 90 s
-    (Java : 3 × 90 s + 5 s ; C/C++ : + 30 s). La formule ci-dessous, 2 × (timeout + UNE
-    compilation), n'en est qu'une ESTIMATION volontairement réduite : la compilation du code
-    soumis y est supposée rejouée (cas usuel après le premier cas), celle du noteur rapide.
+    cas, et celle du code soumis au premier passage de ses entrées (en C#, aussi au premier
+    cas dont le harnais vise une autre classe) ; en Java, javac du noteur ET du serveur, plus
+    javap (LIST_TIMEOUT_S) ; en C/C++, les sondes des noms réservés (C_PROBE_BUDGET_S) et nm
+    (NM_TIMEOUT_S) ; plus, dans le mur, l'inventaire et la marge par cas. La formule
+    ci-dessous, 2 × (timeout + UNE compilation), n'en est qu'une ESTIMATION volontairement
+    réduite : seule la compilation du noteur y est comptée, à son plafond ; celle du code
+    soumis est supposée rejouée (cas usuel après le premier cas) ; en Java, ni javap ni le
+    javac du serveur.
 
     Même ce pire cas réduit peut DÉPASSER le budget lui-même : sur un appel public, le mur est
     plafonné à 4 min. Le réserver tel quel ne laissait plus de place au moindre cas réel — le
@@ -641,8 +643,13 @@ def canary_verdict(cases, outcomes):
 #
 # Ce qui occupe /box pendant la compilation du NOTEUR (tmpfs compté dans la mémoire du
 # conteneur) : entre deux cas, le dossier du cas est supprimé et /tmp et /dev/shm sont vidés
-# (after_case_cleanup) ; survivent l'artefact gardé (≤ STUDENT_ARTIFACT_CAP) et, en Go, le
-# cache de compilation de l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil. S'y
+# (after_case_cleanup) ; survivent les artefacts gardés (≤ STUDENT_ARTIFACT_CAP chacun) — UN
+# seul en général, mais en C# un par classe DISTINCTE que nomme un harnais, canaris compris
+# (le serveur porte cette classe, cf. STUDENT_BUILDS) — et, en Go, le cache de compilation de
+# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil. La marge reste juste avec cet
+# inventaire : les deux gardes mesurent l'espace LIBRE, quoi qu'il l'occupe, et l'artefact du
+# cas courant est sauvé (compile_student) AVANT la seconde ; ce que la marge doit couvrir, c'est
+# la compilation du noteur, dont le pire cas mesuré est Go (48 Mo de cache), pas mcs. S'y
 # ajoute, DANS le cas, ce que vient d'écrire la compilation SOUMISE (sans RLIMIT_FSIZE :
 # binaire, objets, cache Go) : une grosse donnée statique la fait passer sous le seuil APRÈS
 # la garde d'avant-cas. D'où la seconde garde, require_box_room, entre la compilation soumise
@@ -1644,7 +1651,8 @@ class CaseOutcome:
         #                  provocable par le code soumis, refusé en amont par des bornes.
         # IMPUTABLES (le cas est noté, en échec ; un canari ainsi sauté n'accuse pas) :
         #   "budget"       budget global de la notation épuisé avant le cas (sauté) ;
-        #   "espace"       /box saturé avant le cas, par le code soumis (sauté) ;
+        #   "espace"       /box saturé par le code soumis, avant le cas ou par sa compilation
+        #                  avant celle du noteur (require_box_room) (sauté) ;
         #   "environnement" OSError pendant le cas : disque, liens ou processus que l'étudiant
         #                  partage et peut provoquer (sauté).
         self.cause = cause
@@ -8035,7 +8043,7 @@ def main():
     timeout_s = max(1, min(MAX_RUN_TIMEOUT_S,
                            int(job.get("timeout_ms") or DEFAULT_RUN_TIMEOUT_S * 1000) // 1000))
     if language in ("java", "csharp"):
-        # Plancher VM, symétrique du mode exec : la JVM (ou mono)
+        # Plancher VM (en mode exec, appliqué à Java seulement) : la JVM (ou mono)
         # mettent couramment 2 à 5 s à démarrer — un temps limite court mais légitime du prof
         # (1-5 s) tuait sinon TOUS les cas, canaris compris → « falsification probable » à tort.
         timeout_s = max(timeout_s, VM_FLOOR_S)

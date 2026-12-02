@@ -2998,6 +2998,41 @@ class NamedLimitsTest(unittest.TestCase):
                 f.write(big)
             self.assertIn("\n… (sortie tronquée au milieu : 300 octets)\n",
                           supervisor.read_capped(path, 100))
+        # Troisième site : la pompe bornée (drain_pipe).
+        self.assertIn("\n… (sortie tronquée au milieu : 23 octets)\n".encode(),
+                      DrainPipeTruncationTest.drain(
+                          [b"aaaa\nbbbb", b"cc\n", b"dddd\n", b"NONCE\n"], cap=8, tail_bytes=6))
+
+
+class DrainPipeTruncationTest(unittest.TestCase):
+    """drain_pipe : TÊTE coupée à la dernière fin de ligne, verrou de la tête, marqueur et
+    compte d'octets, QUEUE conservée (elle porte la ligne du jeton)."""
+
+    @staticmethod
+    def drain(chunks, cap, tail_bytes):
+        pending = list(chunks)
+
+        class Source:
+            def read(self, _n):
+                return pending.pop(0) if pending else b""
+
+        dst = io.BytesIO()
+        supervisor.drain_pipe(Source(), dst, cap=cap, tail_bytes=tail_bytes)
+        return dst.getvalue()
+
+    def test_head_cut_at_last_newline_then_locked(self):
+        # 23 octets : la tête s'arrête à « aaaa\n » (coupe à la fin de ligne, 5 octets < cap) ;
+        # « cc\n » tiendrait encore sous le plafond mais la tête est VERROUILLÉE : il part dans
+        # le compte, et la queue garde la ligne du jeton.
+        out = self.drain([b"aaaa\nbbbb", b"cc\n", b"dddd\n", b"NONCE\n"], cap=8, tail_bytes=6)
+        self.assertEqual("aaaa\n\n… (sortie tronquée au milieu : 23 octets)\nNONCE\n".encode(), out)
+
+    def test_single_block_without_newline_leaves_an_empty_head(self):
+        out = self.drain([b"abcdefghij"], cap=8, tail_bytes=6)
+        self.assertEqual("\n… (sortie tronquée au milieu : 10 octets)\nefghij".encode(), out)
+
+    def test_under_the_cap_is_copied_verbatim(self):
+        self.assertEqual(b"ab\ncd\n", self.drain([b"ab\n", b"cd\n"], cap=8, tail_bytes=6))
 
 
 class BoxRoomAfterStudentCompileTest(unittest.TestCase):
@@ -3014,6 +3049,10 @@ class BoxRoomAfterStudentCompileTest(unittest.TestCase):
                 # La garde précède le lancement du noteur, dans le même tour de boucle.
                 guard = source.index("require_box_room()")
                 self.assertLess(guard, source.index("COMPILE_TIMEOUT_S, *outputs, preexec_c"))
+                # Et la boucle compile le code soumis AVANT le noteur : tuple « code soumis »
+                # (élément suivi d'une virgule) avant le tuple « harnais ». Inversés, la garde
+                # tournerait avant la compilation qu'elle doit surveiller.
+                self.assertLess(source.index('"code soumis",'), source.index('"harnais",'))
         java = inspect.getsource(supervisor.run_java_rpc)
         self.assertLess(java.index("compile_student("), java.index("require_box_room()"))
         self.assertLess(java.index("require_box_room()"), java.index('"-d", grader_classes'))

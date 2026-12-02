@@ -46,7 +46,7 @@ public class RunnerExec {
 
     private static final JsonMapper MAPPER = JsonMapper.builder().build();
     /**
-     * Démarrage du conteneur + compilation : doit COUVRIR le budget de compilation du superviseur
+     * Surcoût du mur (qui court du démarrage du conteneur à sa sortie) : doit COUVRIR le budget de compilation du superviseur
      * (EXEC_COMPILE_TIMEOUT_S = 60 s), sinon le mur tue le conteneur pendant une compilation
      * légitime (rustc, mcs…) et l'utilisateur reçoit un 502 au lieu d'une erreur claire. Le mur
      * n'ajoute ensuite que {@code timeoutMs}, alors que le superviseur arrondit le temps limite
@@ -57,9 +57,12 @@ public class RunnerExec {
      */
     static final long WALL_OVERHEAD_MS = 75_000;
     /**
-     * Démarrage hors compilation et hors exécution : création du conteneur, copie du job,
-     * lancement de l'interpréteur Python du superviseur et lecture de sa sortie — quelques
-     * secondes sur un hôte chargé, d'où 10 s.
+     * Ce que le mur chronomètre hors compilation et hors exécution : démarrage du superviseur
+     * (interpréteur Python), déplacement du job de la zone de transit vers /box et chown, puis
+     * après chaque processus le balayage des survivants, la purge de /tmp et /dev/shm, l'attente
+     * des pompes, et l'impression du JSON — quelques secondes sur un hôte chargé, d'où 10 s. La
+     * création du conteneur, la copie du job et la lecture des journaux sont HORS mur (bornées par
+     * les délais du client Docker, et budgétées côté core dans CONTAINER_LIFECYCLE_MS).
      */
     static final long STARTUP_MARGIN_MS = 10_000;
     static final long DEFAULT_RUN_TIMEOUT_MS = 3_000;
