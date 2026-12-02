@@ -45,7 +45,7 @@ import org.springframework.test.context.transaction.TestTransaction;
  *   1. exécution indisponible → la tentative pending est SUPPRIMÉE (rien ne subsiste, l'étudiant
  *      peut renvoyer sans consommer sa tentative) ;
  *   2. exécution réussie → verdicts persistés, tentative {@code "done"}, question Code notée ;
- *   3. plafond des échecs sans verdict (#116, S4) → au troisième, la tentative est GARDÉE « à
+ *   3. plafond des échecs sans verdict (#116, S4) → au plafond ({@link #CAP}), la tentative est GARDÉE « à
  *      revoir » (historique, tentative unique consommée, liste de l'enseignant), puis la relance
  *      de l'enseignant la note et remet le compte à zéro ;
  *   4. relance qui échoue sur un quiz avec reprise → la tentative reste « à revoir » pendant la
@@ -79,10 +79,14 @@ import org.springframework.test.context.transaction.TestTransaction;
       "spring.datasource.username=sa",
       "spring.datasource.password=",
       "spring.jpa.hibernate.ddl-auto=create-drop",
-      // Les scénarios du plafond comptent trois échecs : le figer, quel que soit le .env local.
-      "app.quiz.grading.max-no-verdict-failures=3"
+      // Plafond figé quel que soit le .env local, et DIFFÉRENT du défaut du code (3) : les
+      // scénarios prouvent ainsi que le réglage est réellement lu par Spring.
+      "app.quiz.grading.max-no-verdict-failures=" + QuizServiceSubmitIT.CAP
     })
 class QuizServiceSubmitIT {
+
+  /** Plafond des échecs sans verdict fixé pour ces scénarios (le défaut du code est 3). */
+  static final int CAP = 2;
 
   // QuizService a besoin d'un ObjectMapper (sérialisation des réponses) : non fourni par le slice JPA.
   @TestConfiguration
@@ -213,7 +217,7 @@ class QuizServiceSubmitIT {
   }
 
   @Test
-  @DisplayName("Plafond (#116, S4) : 3 échecs sans verdict → tentative gardée à revoir, relance → notée, compte remis à zéro")
+  @DisplayName("Plafond (#116, S4) : plafond d'échecs sans verdict (réglage lu) atteint → tentative gardée à revoir, relance → notée, compte remis à zéro")
   void noVerdictCap_keepsAttemptForReview_thenRegradeGrades() {
     when(executionClient.evaluate(any(), any(), any(), any(), any()))
         .thenThrow(new com.moodit.core_service.exception.CodeVerificationNoVerdictException());
@@ -224,7 +228,7 @@ class QuizServiceSubmitIT {
     committed = true;
 
     Integer attemptId = null;
-    for (int failure = 1; failure <= 3; failure++) {
+    for (int failure = 1; failure <= CAP; failure++) {
       TestTransaction.start();
       attemptId = quizService.submitQuiz(quizId, submissionWithCode("print(1)"), USER_EMAIL);
       TestTransaction.flagForCommit();
@@ -235,7 +239,7 @@ class QuizServiceSubmitIT {
       TestTransaction.start();
       assertThat(count("SELECT no_verdict_count FROM grading_failure")).isEqualTo(failure);
       // En deçà du plafond, la tentative est supprimée ; au plafond, elle est GARDÉE.
-      assertThat(count("SELECT count(*) FROM attempt")).isEqualTo(failure < 3 ? 0L : 1L);
+      assertThat(count("SELECT count(*) FROM attempt")).isEqualTo(failure < CAP ? 0L : 1L);
       TestTransaction.end();
     }
     Integer reviewId = attemptId;
@@ -261,7 +265,7 @@ class QuizServiceSubmitIT {
         .singleElement()
         .satisfies(r -> {
           assertThat(r.attemptId()).isEqualTo(reviewId);
-          assertThat(r.noVerdictFailures()).isEqualTo(3);
+          assertThat(r.noVerdictFailures()).isEqualTo(CAP);
           assertThat(r.studentName()).isEqualTo("Éva Test");
         });
     TestTransaction.end();
@@ -298,7 +302,7 @@ class QuizServiceSubmitIT {
     committed = true;
 
     Integer reviewId = null;
-    for (int failure = 1; failure <= 3; failure++) {
+    for (int failure = 1; failure <= CAP; failure++) {
       TestTransaction.start();
       reviewId = quizService.submitQuiz(quizId, submissionWithCode("print(1)"), USER_EMAIL);
       TestTransaction.flagForCommit();

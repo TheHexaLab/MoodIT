@@ -809,6 +809,42 @@ class RunnerSandboxIntegrationTest {
     }
 
     @Test
+    void go_cache_filled_with_inodes_is_space_not_harness() {
+        require("Go");
+        // Le cache Go de l'étudiant (gardé tout le job) rempli de fichiers VIDES à l'exécution :
+        // les octets de /box restent libres, ses inodes (BOX_INODES) non. Le `go build` du noteur
+        // du cas suivant échouait en ENOSPC, rendu « Le harnais ne compile pas » ; la garde
+        // d'avant-cas (box_exhausted, seuil BOX_MIN_FREE_INODES) le rend en cause « espace ».
+        // Deux cas réels : le second exécuté suit toujours le premier, qui a rempli.
+        String filler = """
+                package main
+
+                import (
+                    "fmt"
+                    "os"
+                )
+
+                func doubler(n int) int {
+                    for i := 0; i < 40000; i++ {
+                        f, err := os.Create(fmt.Sprintf("/box/gocache_etu/vide%d", i))
+                        if err != nil {
+                            break
+                        }
+                        f.Close()
+                    }
+                    return n * 2
+                }
+
+                func main() {}
+                """;
+        List<TestResult> r = evaluator.evaluate("Go", filler, List.of(
+                new TestCaseInput("a", GO_HARNESS, 1), new TestCaseInput("b", GO_HARNESS, 1)), null);
+        assertThat(r).as("%s", r).extracting(TestResult::detail)
+                .noneMatch(d -> d != null && d.contains("harnais ne compile"))
+                .anyMatch(d -> d != null && d.contains("Espace de travail saturé"));
+    }
+
+    @Test
     void compilation_error_is_explained() {
         require("Go");
         String broken = "package main\n\nfunc doubler(n int) int { return n *\n";

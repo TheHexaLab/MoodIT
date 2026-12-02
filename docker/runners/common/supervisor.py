@@ -487,6 +487,11 @@ def demote_student():
     install_student_filter()
 
 
+# Étiquette d'accès C++ en tête de ligne : espace avant le `:` admis (`public :`), jamais un
+# nom qualifié (`public::x`, d'où `(?!:)`). Cf. cpp_object_api.
+CPP_ACCESS_LABEL = re.compile(r"(public|private|protected)\s*:(?!:)")
+
+
 def canary_reserve_seconds(budget_s, timeout_s):
     """Part du budget global gardée pour les deux canaris — FONCTION PURE (testée).
 
@@ -494,7 +499,7 @@ def canary_reserve_seconds(budget_s, timeout_s):
     CHAQUE compilation à son plafond (COMPILE_TIMEOUT_S) — celle du noteur, refaite à chaque
     cas, et celle du code soumis, que walls compte aussi à CHAQUE cas car elle peut être
     refaite (premier passage de ses entrées ; en C#, premier cas dont le harnais vise une autre
-    classe ; artefact trop gros pour être gardé ; échec non concluant rejoué) ; en Java, javac du noteur ET du serveur, plus
+    classe ; artefact trop gros pour être gardé ; artefact gardé mais non restauré, copie impossible faute de place ; échec non concluant, recompilé jusqu'à sa deuxième occurrence) ; en Java, javac du noteur ET du serveur, plus
     javap (LIST_TIMEOUT_S) ; en C/C++, les sondes des noms réservés (C_PROBE_BUDGET_S) et nm
     (NM_TIMEOUT_S) ; plus, dans le mur, l'inventaire et la marge par cas. La formule
     ci-dessous, 2 × (timeout + UNE compilation), n'en est qu'une ESTIMATION volontairement
@@ -667,17 +672,25 @@ def canary_verdict(cases, outcomes):
 # (Rust, sans cache étudiant persistant, n'atteint pas ce remplissage ; même à 566 Mo, son pire
 # noteur passe : 383 Mo, aucun OOM.)
 BOX_MIN_FREE_BYTES = 96 * 1024 * 1024
+# ... et en INODES : /box est borné à 32 768 (DockerSandbox.BOX_INODES), et le cache Go de
+# l'étudiant (UID étudiant, gardé tout le job) peut s'en remplir de fichiers VIDES à
+# l'exécution — l'espace en octets reste intact, et le `go build` du noteur du cas suivant
+# échouait en ENOSPC, rendu « Le harnais ne compile pas ». Mesuré dans les images (tmpfs
+# nr_inodes=32768) : compilation du noteur Go à cache froid, PIC de 1 059 inodes (773 restent
+# dans son cache ; la plus gourmande : rustc 2, gcc 1, javac 3, mcs 2) ; 764 inodes libres →
+# « no space left on device ». 2 048 couvre ce pic et les fichiers du cas.
+BOX_MIN_FREE_INODES = 2048
 
 
 def box_exhausted():
-    """Le tmpfs /box est-il saturé ? (partagé par tous les cas, compté dans la mémoire du
-    conteneur). FONCTION PURE à l'exception de l'appel système — couverte indirectement par
-    le test de free_bytes_under."""
+    """Le tmpfs /box est-il saturé, en OCTETS ou en INODES ? (partagé par tous les cas,
+    compté dans la mémoire du conteneur). Testée (statvfs simulé)."""
     try:
         st = os.statvfs(BOX)
     except OSError:
         return False
-    return free_bytes_under(st.f_bavail, st.f_frsize, BOX_MIN_FREE_BYTES)
+    return (free_bytes_under(st.f_bavail, st.f_frsize, BOX_MIN_FREE_BYTES)
+            or st.f_favail < BOX_MIN_FREE_INODES)
 
 
 class BoxExhausted(Exception):
@@ -4291,7 +4304,7 @@ def cpp_object_api(source):
                 continue
             bare_line = src_line.strip()
             # Étiquette d'accès, espace avant le `:` admis (`public :`), jamais `public::x`.
-            label = re.match(r"(public|private|protected)\s*:(?!:)", bare_line)
+            label = CPP_ACCESS_LABEL.match(bare_line)
             if label:
                 public = label.group(1) == "public"
                 bare_line = bare_line[label.end():].strip()

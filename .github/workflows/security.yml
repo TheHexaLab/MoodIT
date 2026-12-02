@@ -173,10 +173,10 @@ jobs:
       - name: Scanner l'image runner
         run: |
           trivy() { docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache -v "$PWD:/out" "$TRIVY_IMAGE" "$@"; }
-          # SARIF limité aux CRITICAL : c'est la sévérité sur laquelle porte la règle du dépôt, et
-          # au-delà de 5 000 résultats par run Code scanning tronque (c et rust en comptent ~200
-          # en CRITICAL, mais plus de 1 900 avec les HIGH). Le tableau du journal, lui, garde
-          # HIGH+CRITICAL : la vue complète reste consultable.
+          # SARIF limité aux CRITICAL : c'est la sévérité sur laquelle porte la règle du dépôt
+          # (c et rust comptent ~200 alertes CRITICAL, plus de 1 900 avec les HIGH, qui noieraient
+          # l'onglet Code scanning sous des CVE amont non corrigeables ici). Le tableau du journal,
+          # lui, garde HIGH+CRITICAL : la vue complète reste consultable.
           trivy image --severity CRITICAL --ignore-unfixed --exit-code 0 \
             --format sarif --output /out/trivy.sarif moodit-runner-${{ matrix.lang }}:latest
           trivy image -q --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 --skip-db-update \

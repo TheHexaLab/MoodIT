@@ -242,6 +242,22 @@ describe('QuizView — pied de navigation', () => {
     expect(screen.queryByRole('button', { name: 'Réessayer' })).toBeNull();
   });
 
+  it('400 sans message lisible : libellé « refusé » de la vue, sans « Réessayer »', async () => {
+    const onSubmitQuiz = vi.fn(async () => {
+      throw new SubmissionRejectedError('');
+    });
+    // Libellé propre à la vue : prouve qu'il est transmis au hook (pas son défaut).
+    renderView({ onSubmitQuiz, labels: { view: { submitRejected: 'REFUS_VUE' } } });
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Soumettre/ }));
+    });
+    await waitFor(() => expect(screen.getByText('REFUS_VUE')).toBeTruthy());
+    expect(screen.queryByRole('button', { name: 'Réessayer' })).toBeNull();
+  });
+
   it('409 « relance » : message de recorrection, sans « Réessayer », réponses gardées en passation', async () => {
     const onSubmitQuiz = vi.fn(async () => {
       throw new SubmissionRejectedError('', 'regrading');

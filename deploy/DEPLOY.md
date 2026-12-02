@@ -415,13 +415,13 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 > `origin/deploiement`, donc à la version qu'on veut quitter (et un `update.sh` en cron annule de
 > même un retour fait à la main). Deux voies :
 >
-> - **durable** : un revert de la fusion sur `main` qui **garde `db/` intact**, puis la PR
+> - **durable** : un revert de la fusion de #246 sur `main` qui **garde `db/` intact**, puis la PR
 >   `main → deploiement` habituelle ; `update.sh` déploie alors l'ancienne version (sans
 >   `docker/runners/`, il n'y construit pas d'images runner ; pour `V5`, voir plus bas) :
 >
 >   ```bash
 >   git switch -c fix/116-retour-arriere origin/main
->   git revert -m 1 --no-commit <commit de fusion>
+>   git revert -m 1 --no-commit <commit de fusion>   # après un squash : sans -m 1
 >   git checkout HEAD -- db     # migrations (V4 à V7) et démo telles que sur main
 >   git commit                   # titre conventionnel, ex. « revert(execution): … (#116) »
 >   ```

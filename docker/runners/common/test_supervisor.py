@@ -20,6 +20,7 @@ import tempfile
 import inspect
 import io
 import unittest
+import types
 import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -846,6 +847,14 @@ class SignatureFormsTest(unittest.TestCase):
             "class Forme {\nprotected:\n  Forme() {}\npublic:\n  int aire() { return 1; }\n};\n"
             "class Carre : public Forme {\npublic:\n  int cote() { return 2; }\n};\n")}
         self.assertEqual([[]], protege["Carre"])
+        # `public::x` n'est PAS une étiquette : la section privée continue, et la méthode qui
+        # suit n'est pas exposée. Assertion directe sur le motif, et par son effet.
+        self.assertIsNone(supervisor.CPP_ACCESS_LABEL.match("public::x = 1;"))
+        self.assertEqual("public", supervisor.CPP_ACCESS_LABEL.match("public :").group(1))
+        hidden = {n: m for n, _c, m in supervisor.cpp_object_api(
+            "class Bo {\nprivate:\n  int v = 0;\n"
+            "public::x;\n  int cache() { return 1; }\npublic:\n  int vu() { return 2; }\n};\n")}
+        self.assertEqual([("int", "vu", [])], hidden["Bo"])
         # `public::x` n'est pas une étiquette.
         self.assertEqual([], [n for n, _c, _m in supervisor.cpp_object_api(
             "class K {\n  int f() { return 1; }\n};\n")])
@@ -3033,6 +3042,31 @@ class DrainPipeTruncationTest(unittest.TestCase):
 
     def test_under_the_cap_is_copied_verbatim(self):
         self.assertEqual(b"ab\ncd\n", self.drain([b"ab\n", b"cd\n"], cap=8, tail_bytes=6))
+
+
+class BoxInodesTest(unittest.TestCase):
+    """/box épuisé en INODES (fichiers vides du cache Go de l'étudiant), octets intacts : le
+    noteur Go du cas suivant échouait en ENOSPC, rendu « Le harnais ne compile pas »."""
+
+    @staticmethod
+    def exhausted(free_inodes, free_bytes=600 * 1024 * 1024):
+        st = types.SimpleNamespace(f_bavail=free_bytes // 4096, f_frsize=4096,
+                                   f_favail=free_inodes)
+        with unittest.mock.patch.object(supervisor.os, "statvfs", return_value=st, create=True):
+            return supervisor.box_exhausted()
+
+    def test_few_inodes_is_exhausted_even_with_free_bytes(self):
+        self.assertTrue(self.exhausted(764))                     # mesuré : ENOSPC du noteur Go
+        self.assertTrue(self.exhausted(supervisor.BOX_MIN_FREE_INODES - 1))
+        self.assertFalse(self.exhausted(supervisor.BOX_MIN_FREE_INODES))
+        self.assertFalse(self.exhausted(32764))
+        # Les octets comptent toujours.
+        self.assertTrue(self.exhausted(32764, free_bytes=10 * 1024 * 1024))
+
+    def test_threshold_covers_the_measured_go_grader(self):
+        # Noteur Go à cache froid : pic de 1 059 inodes mesuré ; le seuil le couvre.
+        self.assertGreater(supervisor.BOX_MIN_FREE_INODES, 1059)
+        self.assertLess(supervisor.BOX_MIN_FREE_INODES, 32768 // 8)
 
 
 class BoxRoomAfterStudentCompileTest(unittest.TestCase):

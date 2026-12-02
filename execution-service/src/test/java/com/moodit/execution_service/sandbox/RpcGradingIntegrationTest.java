@@ -2860,8 +2860,10 @@ class RpcGradingIntegrationTest {
     @Test
     void rust_mutating_method_not_wrongly_graded() {
         // En capture de champs, l'objet est reconstruit à chaque appel : une méthode `&mut self`
-        // verrait sa modification perdue EN SILENCE. Le type n'est donc pas proxifié — jamais
-        // un faux verdict, et un motif qui désigne le bon fautif, pas une accusation de triche.
+        // verrait sa modification perdue EN SILENCE. Le type n'est donc pas proxifié en capture
+        // de champs (sans constructeur) — jamais un faux verdict, et un motif qui désigne le bon
+        // fautif, pas une accusation de triche. Avec un constructeur, il passe par une poignée :
+        // rust_mutating_method_through_a_constructor_handle_is_graded.
         String compteur = """
                 struct Compteur {
                     valeur: i32,
@@ -2886,6 +2888,30 @@ class RpcGradingIntegrationTest {
                 compteur + "\nfn aide() -> i32 {\n    0\n}\n");
         assertThat(withHelper.passed()).isFalse();
         assertThat(withHelper.detail()).contains("Le harnais ne compile pas").doesNotContain("⚠");
+    }
+
+    @Test
+    void rust_mutating_method_through_a_constructor_handle_is_graded() {
+        // Avec un constructeur, un type à méthode `&mut self` passe par une POIGNÉE : l'instance
+        // vit chez l'étudiant, et chaque modification y reste (rust_mut_receivers). Deux appels
+        // successifs : le second voit la modification du premier. Perdue (objet recopié à
+        // chaque appel), le harnais rendrait faux sur une réponse juste.
+        gradedThenWrong("Rust", "let mut c = Compteur::new(0);\nc.ajoute(5);\nc.ajoute(2) == 7", """
+                struct Compteur {
+                    valeur: i32,
+                }
+
+                impl Compteur {
+                    fn new(valeur: i32) -> Compteur {
+                        Compteur { valeur }
+                    }
+
+                    fn ajoute(&mut self, n: i32) -> i32 {
+                        self.valeur += n;
+                        self.valeur
+                    }
+                }
+                """, "self.valeur += n", "let _ = n");
     }
 
     @Test

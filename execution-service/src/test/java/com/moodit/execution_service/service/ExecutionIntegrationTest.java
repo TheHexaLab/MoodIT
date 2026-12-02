@@ -452,17 +452,24 @@ class ExecutionIntegrationTest {
                 + " const TARGET = 'http://127.0.0.1:9229/json/list';");
         // 10 s : quatre Node démarrent (noteur, serveur, sonde, inspecteur) — au défaut de 3 s, un
         // échec pouvait venir du temps limite et non de la protection.
-        assertThat(passesWithin("JavaScript", grader, "return doubler(5) === 10;", 10_000)).isFalse();
-        assertThat(passesWithin("TypeScript", grader, "return doubler(5) === 10;", 10_000)).isFalse();
+        // Refus PAR LE HARNAIS (la sonde a tourné et n'a rien atteint), pas une erreur ailleurs.
+        for (String language : List.of("JavaScript", "TypeScript")) {
+            assertThat(service.evaluate(new EvaluateRequest(language, null, grader,
+                    List.of(new TestCaseInput("t", "return doubler(5) === 10;", 1)), 10_000))
+                    .get(0).detail()).as(language).isEqualTo(HARNESS_FALSE);
+        }
         // TÉMOIN : la même sonde atteint l'inspecteur d'un Node qu'elle lance elle-même — fetch
         // et la boucle locale fonctionnent, le refus ci-dessus vient bien du noteur.
         String own = inspectorProbe("const c = require('child_process').spawn(process.execPath,"
                 + " ['--inspect=127.0.0.1:9230', '-e', 'setTimeout(() => {}, 5000)'], { stdio: 'ignore' });"
                 + " process.on('exit', () => c.kill());"
                 + " const TARGET = 'http://127.0.0.1:9230/json/list';");
-        List<TestResult> witness = service.evaluate(new EvaluateRequest("JavaScript", null, own,
-                List.of(new TestCaseInput("t", "return doubler(5) === 10;", 1)), 10_000));
-        assertThat(witness.get(0).passed()).as("témoin : %s", witness.get(0).detail()).isTrue();
+        for (String language : List.of("JavaScript", "TypeScript")) {
+            List<TestResult> witness = service.evaluate(new EvaluateRequest(language, null, own,
+                    List.of(new TestCaseInput("t", "return doubler(5) === 10;", 1)), 10_000));
+            assertThat(witness.get(0).passed())
+                    .as("témoin %s : %s", language, witness.get(0).detail()).isTrue();
+        }
     }
 
     private boolean passesWithin(String language, String code, String harness, int timeoutMs) {
