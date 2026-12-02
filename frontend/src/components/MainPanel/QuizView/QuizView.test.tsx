@@ -445,6 +445,103 @@ describe('QuizView — pied de navigation', () => {
     expect(document.activeElement).toBe(screen.getByRole('button', { name: /Soumettre/ }));
   });
 
+  it('« Réessayer » puis envoi accepté et corrigé : le focus revient dans le résumé, pas sur <body>', async () => {
+    // Revue #246 : le popup se ferme sur le nouvel envoi, vue occupée ; la restitution du focus
+    // était abandonnée au lieu d'attendre la fin de l'attente.
+    const graded = {
+      attemptId: 9, earned: 2, max: 3,
+      questions: [
+        { questionId: 1, earned: 1, max: 1 },
+        { questionId: 2, earned: 1, max: 1 },
+        { questionId: 3, earned: 0, max: 1 },
+      ],
+    } as QuizResult;
+    const onSubmitQuiz = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        // Perte du focus par `inert` pendant l'envoi (jsdom ne l'applique pas au focus).
+        (document.activeElement as HTMLElement | null)?.blur();
+        throw new Error('réseau');
+      })
+      .mockImplementation(async () => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        return { attemptId: 9 };
+      });
+    const props = {
+      course,
+      channel,
+      onFetchQuiz: vi.fn(async () => makeQuiz()),
+      onFetchAttempts: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([
+        { id: 9, attemptNo: 1, earned: 2, max: 3, status: 'done' },
+      ]),
+      onFetchAttemptResult: vi.fn(async () => graded),
+      onSubmitQuiz,
+    };
+    const { rerender } = render(<QuizView {...props} attemptOutcome={null} />);
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Soumettre/ }));
+    });
+    await screen.findByRole('alertdialog');
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: true, media: query }) as MediaQueryList);
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Réessayer' }));
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(onSubmitQuiz).toHaveBeenCalledTimes(2);
+    rerender(<QuizView {...props} attemptOutcome={{ quizId: 55, attemptId: 9, ok: true }} />);
+    await waitFor(() => expect(screen.getByText('Quiz hebdo — terminé !')).toBeTruthy());
+    expect(document.activeElement).not.toBe(document.body);
+    // Bouton principal du pied du résumé.
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Refaire le quiz' }));
+  });
+
+  it('409 « déjà soumis » vers une tentative à revoir sans reprise : focus rendu au titre (pas de pied)', async () => {
+    // Le rechargement ouvre le message d'attente d'un quiz SANS reprise : aucun pied, donc aucun
+    // bouton principal ; le repli est le titre du quiz.
+    const props = {
+      course,
+      channel,
+      onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: false })),
+      onFetchAttempts: vi.fn().mockResolvedValueOnce([]).mockResolvedValue([
+        { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review' },
+      ]),
+      onSubmitQuiz: vi.fn(async () => {
+        // Perte du focus par `inert` pendant l'envoi (jsdom ne l'applique pas au focus).
+        (document.activeElement as HTMLElement | null)?.blur();
+        throw new SubmissionRejectedError('', 'alreadySubmitted');
+      }),
+    };
+    const { container } = render(<QuizView {...props} />);
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Soumettre/ }));
+    });
+    const dialog = await screen.findByRole('alertdialog');
+    await waitFor(() =>
+      expect(screen.getByText('Tentative transmise à votre enseignant')).toBeTruthy()
+    );
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: true, media: query }) as MediaQueryList);
+    try {
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(container.querySelector('footer')).toBeNull();
+    const active = document.activeElement as HTMLElement;
+    expect(active.textContent).toBe('Quiz hebdo');
+    expect(active.tabIndex).toBe(-1);
+  });
+
   it('échec ordinaire de l’envoi : libellé « soumission échouée » de la vue', async () => {
     const onSubmitQuiz = vi.fn(async () => {
       throw new Error('réseau');

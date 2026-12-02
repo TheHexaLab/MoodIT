@@ -873,6 +873,11 @@ public class QuizService {
         List<CodeVerificationTask> tasks = new ArrayList<>();
         for (Question question : sortedQuestions(quiz)) {
             if (!"coding".equals(slugFor(question))) continue;
+            // Question SANS Submission (ajoutée au quiz après l'envoi) : rien à corriger, et
+            // finalizeAttempt jetterait ses verdicts. Sur une relance (#116, S4), qui peut venir des
+            // jours plus tard, l'exécuter lancerait des conteneurs pour un code que l'étudiant n'a
+            // jamais écrit — et un échec de cette question renverrait la tentative à revoir.
+            if (!byQuestion.containsKey(question.getId())) continue;
             List<TestCase> harnesses = orderedTestCases(question);
             if (harnesses.isEmpty()) continue;
 

@@ -262,10 +262,11 @@ class RunnerSandboxIntegrationTest {
     @Test
     void shared_tmpfs_are_purged_between_cases() {
         require("C");
-        // Isolation entre les cas : /tmp et /dev/shm sont communs à tout le conteneur, et le
-        // dossier du cas sous /box (dont work/tmp, le TMPDIR de l'étudiant) survivrait s'il
-        // n'était pas libéré. Un fichier déposé au cas N (nonce exfiltré, relais) serait lisible
-        // au cas N+1. Le superviseur purge /tmp et /dev/shm à la fin de chaque exécution
+        // Isolation entre les cas : /tmp, /dev/shm et /dev/mqueue (files de messages POSIX)
+        // sont communs à tout le conteneur, et le dossier du cas sous /box (dont work/tmp, le
+        // TMPDIR de l'étudiant) survivrait s'il n'était pas libéré. Un fichier ou une file
+        // déposés au cas N (nonce exfiltré, relais) seraient lisibles au cas N+1. Le superviseur
+        // purge ces trois dossiers partagés (SHARED_DIRS) à la fin de chaque exécution
         // (run_proc, run_pair) et entre deux cas (after_case_cleanup), puis supprime
         // /box/cases/<N>.
         //
@@ -282,6 +283,7 @@ class RunnerSandboxIntegrationTest {
                 #include <stdlib.h>
                 #include <string.h>
                 #include <unistd.h>
+                #include <mqueue.h>
 
                 #define MARQUE "sonde-purge"
 
@@ -328,15 +330,24 @@ class RunnerSandboxIntegrationTest {
                     return 1;
                 }
 
+                /* File de messages POSIX : elle apparaît comme une entrée de /dev/mqueue. */
+                static int poser_file(void) {
+                    mqd_t q = mq_open("/" MARQUE, O_CREAT | O_RDWR, 0600, NULL);
+                    if (q == (mqd_t) -1) { return 0; }
+                    mq_close(q);
+                    return 1;
+                }
+
                 int sonde(int n) {
                     const char *tmpdir = getenv("TMPDIR");
                     int mien = -1;
                     if (!tmpdir || sscanf(tmpdir, "/box/cases/%d/", &mien) != 1) { return 0; }
                     int propre = !marque_dans("/tmp") && !marque_dans("/dev/shm")
-                            && !marque_dans_un_autre_cas(mien);
+                            && !marque_dans("/dev/mqueue") && !marque_dans_un_autre_cas(mien);
                     /* Les marques DOIVENT être posées : sinon le cas suivant ne trouverait rien
                        à voir, et le test passerait à vide. */
-                    int pose = poser("/tmp") && poser("/dev/shm") && poser(tmpdir);
+                    int pose = poser("/tmp") && poser("/dev/shm") && poser(tmpdir)
+                            && poser_file();
                     return propre && pose ? n * 2 : 0;
                 }
                 """;
@@ -346,7 +357,7 @@ class RunnerSandboxIntegrationTest {
                 new TestCaseInput("trois", "return sonde(3) == 6;", 1)), null);
         assertThat(r)
                 .withFailMessage("chaque cas doit démarrer sans marque d'un autre cas dans /tmp, "
-                        + "/dev/shm ni dans le TMPDIR d'un autre cas sous /box : %s", r)
+                        + "/dev/shm, /dev/mqueue ni dans le TMPDIR d'un autre cas sous /box : %s", r)
                 .extracting(TestResult::passed).containsExactly(true, true, true);
     }
 
@@ -804,6 +815,96 @@ class RunnerSandboxIntegrationTest {
                 """;
         List<TestResult> r = evaluator.evaluate("C", filler,
                 List.of(new TestCaseInput("t", "return doubler(5) == 10;", 1)), null);
+        assertThat(r.get(0).passed()).isFalse();
+        assertThat(r.get(0).detail()).contains("Espace de travail saturé");
+    }
+
+    @Test
+    void full_workspace_is_named_as_the_cause_in_csharp() {
+        require("C#");
+        // Même scénario pour le noteur C# : l'écriture de son jeton échoue (disque plein) ; elle
+        // ne doit pas être FATALE — le noteur sort en 0 sans jeton et le superviseur nomme la
+        // saturation. Fatale, l'exception sortait en code non nul : « Le harnais a renvoyé
+        // faux ». Le test pytest qui exécute ce noteur est ignoré sur l'hôte CI (pas de mono) :
+        // seule cette image réelle le vérifie.
+        String filler = """
+                using System;
+                using System.IO;
+
+                public class Solution {
+                    // Fichiers de 30 Mo : sous la borne de taille d'un fichier du processus soumis.
+                    static void Remplir(string dossier) {
+                        if (dossier == null) return;
+                        var bloc = new byte[1 << 20];
+                        for (int i = 0; i < 100000; i++) {
+                            try {
+                                using (var f = File.Create(Path.Combine(dossier, "plein" + i))) {
+                                    for (int k = 0; k < 30; k++) f.Write(bloc, 0, bloc.Length);
+                                }
+                            } catch (Exception) {
+                                break;
+                            }
+                        }
+                    }
+
+                    public static int Doubler(int n) {
+                        Remplir(Environment.GetEnvironmentVariable("TMPDIR"));
+                        Remplir("/tmp");
+                        Remplir("/dev/shm");
+                        return n * 2;
+                    }
+                }
+                """;
+        List<TestResult> r = evaluator.evaluate("C#", filler,
+                List.of(new TestCaseInput("t", "return Solution.Doubler(5) == 10;", 1)), null);
+        assertThat(r.get(0).passed()).isFalse();
+        assertThat(r.get(0).detail()).contains("Espace de travail saturé");
+    }
+
+    @Test
+    void full_workspace_is_named_as_the_cause_in_rust() {
+        require("Rust");
+        // Même scénario pour le noteur Rust : `eprintln!` PANIQUE quand l'écriture échoue, et le
+        // noteur sortait en code non nul (« Le harnais a renvoyé faux »). L'écriture du jeton
+        // ne doit pas être fatale. Comme en C#, seul ce test réel le vérifie en CI (pas de rustc
+        // sur l'hôte des tests du superviseur).
+        String filler = """
+                use std::io::Write;
+
+                // Fichiers de 30 Mo : sous la borne de taille d'un fichier du processus soumis.
+                fn remplir(dossier: Option<String>) {
+                    let d = match dossier {
+                        Some(d) => d,
+                        None => return,
+                    };
+                    let bloc = vec![b'x'; 1 << 20];
+                    for i in 0..100000 {
+                        let mut f = match std::fs::File::create(format!("{}/plein{}", d, i)) {
+                            Ok(f) => f,
+                            Err(_) => break,
+                        };
+                        let mut ok = true;
+                        for _ in 0..30 {
+                            if f.write_all(&bloc).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+
+                fn doubler(n: i32) -> i32 {
+                    remplir(std::env::var("TMPDIR").ok());
+                    remplir(Some("/tmp".to_string()));
+                    remplir(Some("/dev/shm".to_string()));
+                    n * 2
+                }
+                """;
+        List<TestResult> r = evaluator.evaluate("Rust", filler,
+                List.of(new TestCaseInput("t", "doubler(5) == 10", 1)), null);
         assertThat(r.get(0).passed()).isFalse();
         assertThat(r.get(0).detail()).contains("Espace de travail saturé");
     }

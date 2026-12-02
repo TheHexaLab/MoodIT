@@ -36,7 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Lance le CONTENEUR RUNNER jetable d'une exécution (#116) — notation compilée comme mode exec
  * des interprétés, SQL et vues ({@link RunnerExec}) — et en rapporte la sortie JSON du
  * superviseur. Un conteneur par évaluation : réseau coupé, écritures étudiantes confinées aux
- * trois tmpfs bornés {@code /box}, {@code /tmp} et {@code /dev/shm}, mémoire/PID/CPU bornés,
+ * trois tmpfs bornés {@code /box}, {@code /tmp} et {@code /dev/shm} (plus les files POSIX de
+ * {@code /dev/mqueue}, bornées par RLIMIT_MSGQUEUE et vidées entre deux cas), mémoire/PID/CPU bornés,
  * toutes les capacités retirées sauf le minimum du superviseur, {@code no-new-privileges}.
  * {@code SYS_PTRACE} n'est PLUS accordée : elle servait à tracer le code soumis pour détecter une
  * lecture du harnais, ce qui n'a plus d'objet depuis que le harnais n'entre dans aucun fichier ni
@@ -171,7 +172,8 @@ public class DockerSandbox {
      *
      * <p>Contrepartie : une mémoire qui ne serait JAMAIS rendue (objet qui survit à son créateur)
      * bloquerait l'OOM au lieu de tuer le conteneur, jusqu'au mur. Ces objets sont bornés
-     * ailleurs (tmpfs en taille et en inodes, IPC System V fermée) : ensemble, ils tiennent sous la
+     * ailleurs (tmpfs en taille et en inodes, IPC System V fermée, files POSIX de /dev/mqueue
+     * bornées par RLIMIT_MSGQUEUE — ~800 Ko par UID — et vidées entre deux cas) : ensemble, ils tiennent sous la
      * mémoire du conteneur, ce que vérifie {@code RunnerSandboxIntegrationTest}.
      */
     static final int SUPERVISOR_OOM_SCORE_ADJ = -1000;
@@ -610,7 +612,9 @@ public class DockerSandbox {
                     // Écritures de l'UID étudiant CONFINÉES aux trois tmpfs bornés ci-dessous
                     // (comptés dans la mémoire du conteneur) : les images verrouillent leurs
                     // répertoires monde-inscriptibles (/var/tmp, /go, cargo… — cf. Dockerfiles),
-                    // il ne reste donc que /box, /tmp et /dev/shm — le code étudiant ne peut pas
+                    // il ne reste donc que /box, /tmp et /dev/shm (plus /dev/mqueue, monté
+                    // d'office par Docker : files POSIX bornées par RLIMIT_MSGQUEUE, vidées par
+                    // le superviseur entre deux cas) — le code étudiant ne peut pas
                     // remplir le disque de l'hôte. (`ReadonlyRootfs` ferait pareil en plus strict, mais le
                     // démon refuse alors TOUT `docker cp`, même vers un tmpfs.) /box porte le job
                     // ET les artefacts de compilation (cible cargo, GOCACHE…) donc PAS de noexec ;

@@ -673,7 +673,7 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
     (muet ou illisible) après avoir pris en charge le code soumis compte aussi, comme une
     notation compilée « incomplète » (erreur interne du superviseur en traitant le code
     soumis). Des canaris
-    incohérents (falsification) l'emportent toujours : jamais de 502 dans ce cas. Cette variable est lue par execution-service **et**
+    incohérents (falsification) l'emportent toujours : jamais de 502 dans ce cas. `EXEC_INTERPRETED_BUDGET_MS` est lue par execution-service **et**
   par core-service (son miroir de délai de lecture, cf. #216) : elle vient du `.env` commun, et
   la changer pour un seul des deux ferait abandonner des corrections encore en cours.
   **Côté core, les quiz à harnais ont leur propre pool** (`AsyncConfig.quizCodeExecutor`) : autant

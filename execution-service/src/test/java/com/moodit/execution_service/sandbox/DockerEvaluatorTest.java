@@ -697,7 +697,7 @@ class DockerEvaluatorTest {
         return value;
     }
 
-    private static long supervisorSeconds(String source, String name) {
+    private static long supervisorLong(String source, String name) {
         return Long.parseLong(supervisorConstant(source, name).replace("_", ""));
     }
 
@@ -711,15 +711,15 @@ class DockerEvaluatorTest {
                 java.nio.file.Path.of("..", "docker", "runners", "common", "supervisor.py"));
         assertThat(supervisorConstant(supervisor, "SUBMITTED_CODE_STAGE"))
                 .isEqualTo("\"" + DockerEvaluator.SUBMITTED_CODE_STAGE + "\"");
-        assertThat(supervisorSeconds(supervisor, "COMPILE_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "COMPILE_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.COMPILE_BUDGET_MS);
-        assertThat(supervisorSeconds(supervisor, "LIST_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "LIST_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.LIST_BUDGET_MS);
         // Outils C/C++ par cas : délai TOTAL des sondes plus nm.
-        assertThat((supervisorSeconds(supervisor, "C_PROBE_BUDGET_S")
-                + supervisorSeconds(supervisor, "NM_TIMEOUT_S")) * 1000)
+        assertThat((supervisorLong(supervisor, "C_PROBE_BUDGET_S")
+                + supervisorLong(supervisor, "NM_TIMEOUT_S")) * 1000)
                 .isEqualTo(DockerEvaluator.C_TOOLS_BUDGET_MS);
-        assertThat(supervisorSeconds(supervisor, "C_PREPROCESS_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "C_PREPROCESS_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.C_PREPROCESS_BUDGET_MS);
         // Mode exec : le surcoût du mur (démarrage du conteneur + compilation ; le temps limite
         // d'exécution s'y AJOUTE dans RunnerExec) doit COUVRIR la compilation du superviseur,
@@ -727,29 +727,29 @@ class DockerEvaluatorTest {
         // que le mur n'ajoute pas) et le démarrage — sinon un rustc ou un mcs légitime finit
         // en 502.
         assertThat(RunnerExec.WALL_OVERHEAD_MS).isGreaterThanOrEqualTo(
-                supervisorSeconds(supervisor, "EXEC_COMPILE_TIMEOUT_S") * 1000 + 1_000
+                supervisorLong(supervisor, "EXEC_COMPILE_TIMEOUT_S") * 1000 + 1_000
                         + RunnerExec.STARTUP_MARGIN_MS);
         // Java en mode exec n'a pas d'étape de compilation (JEP 330 : elle vit dans la fenêtre
         // de run), mais son temps limite y est relevé au plancher VM, que le mur n'ajoute pas :
         // le surcoût doit le couvrir aussi.
         assertThat(RunnerExec.WALL_OVERHEAD_MS).isGreaterThanOrEqualTo(
-                supervisorSeconds(supervisor, "VM_FLOOR_S") * 1000 + RunnerExec.STARTUP_MARGIN_MS);
+                supervisorLong(supervisor, "VM_FLOOR_S") * 1000 + RunnerExec.STARTUP_MARGIN_MS);
         // Temps limites : défaut et plafond par cas (notation), défaut du mode exec, plancher VM
         // (Java, C#) — le mur se calcule sur ces valeurs, le superviseur les applique.
-        assertThat(supervisorSeconds(supervisor, "DEFAULT_RUN_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "DEFAULT_RUN_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.DEFAULT_RUN_TIMEOUT_MS);
-        assertThat(supervisorSeconds(supervisor, "MAX_RUN_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "MAX_RUN_TIMEOUT_S") * 1000)
                 .isEqualTo(RunnerExec.MAX_RUN_TIMEOUT_MS);
-        assertThat(supervisorSeconds(supervisor, "EXEC_DEFAULT_TIMEOUT_S") * 1000)
+        assertThat(supervisorLong(supervisor, "EXEC_DEFAULT_TIMEOUT_S") * 1000)
                 .isEqualTo(RunnerExec.DEFAULT_RUN_TIMEOUT_MS);
-        assertThat(supervisorSeconds(supervisor, "VM_FLOOR_S") * 1000)
+        assertThat(supervisorLong(supervisor, "VM_FLOOR_S") * 1000)
                 .isEqualTo(DockerEvaluator.VM_FLOOR_MS);
         // Seuil d'inodes libres de /box (box_exhausted) : une PETITE part du nr_inodes du tmpfs,
         // sinon un /box presque vide passerait pour saturé et des cas honnêtes seraient sautés.
-        assertThat(supervisorSeconds(supervisor, "BOX_MIN_FREE_INODES"))
+        assertThat(supervisorLong(supervisor, "BOX_MIN_FREE_INODES"))
                 .isLessThan(DockerSandbox.BOX_INODES / 8);
         // Fichiers d'un artefact gardé tout le job, sur le même /box.
-        assertThat(supervisorSeconds(supervisor, "STUDENT_ARTIFACT_MAX_FILES"))
+        assertThat(supervisorLong(supervisor, "STUDENT_ARTIFACT_MAX_FILES"))
                 .isLessThan(DockerSandbox.BOX_INODES / 8);
         // Libellé d'une sortie tronquée, cherché OCTET POUR OCTET dans le dump SQL par
         // ExecutionService (autre paquet : lu par réflexion, la constante reste privée au paquet).

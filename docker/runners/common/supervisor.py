@@ -650,7 +650,7 @@ def canary_verdict(cases, outcomes):
 # saturation plutôt que de laisser échouer les cas suivants avec un diagnostic trompeur.
 #
 # Ce qui occupe /box pendant la compilation du NOTEUR (tmpfs compté dans la mémoire du
-# conteneur) : entre deux cas, le dossier du cas est supprimé et /tmp et /dev/shm sont vidés
+# conteneur) : entre deux cas, le dossier du cas est supprimé et /tmp, /dev/shm et /dev/mqueue sont vidés
 # (after_case_cleanup) ; survivent les artefacts gardés (≤ STUDENT_ARTIFACT_CAP chacun) — UN
 # seul en général, mais en C# un par classe DISTINCTE que nomme un harnais, canaris compris
 # (le serveur porte cette classe, cf. STUDENT_BUILDS) — et, en Go, le cache de compilation de
@@ -8018,7 +8018,7 @@ def wait_for_files():
 def after_case_cleanup(language, case):
     """Isolation inter-cas : un processus étudiant qui a fait fork + setsid a quitté le groupe tué
     au timeout — il survivrait au cas et pourrait peser sur (voire tracer, même UID) les cas
-    suivants. Balayage de TOUT processus UID étudiant, puis /tmp et /dev/shm vidés."""
+    suivants. Balayage de TOUT processus UID étudiant, puis /tmp, /dev/shm et /dev/mqueue vidés."""
     kill_student_survivors()
     purge_shared_dirs()
     if language == "go":

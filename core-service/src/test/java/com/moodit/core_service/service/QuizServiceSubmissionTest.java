@@ -607,6 +607,25 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         }
 
         @Test
+        @DisplayName("Question Code ajoutée après l'envoi (relance) → non exécutée, la tentative est notée")
+        void codeQuestionAddedAfterSubmission_isNotExecuted() {
+            Question addedQ = question(23, CODE, 5.0, 3);
+            addedQ.setLanguage(language(3, "java"));
+            testCase(addedQ, 41, "cas ajouté", 1);
+            quiz.getQuestions().add(addedQ);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), any(), any()))
+                    .thenReturn(List.of(true, true));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            // Seule la question soumise part à l'exécution ; la question ajoutée n'en lance aucune.
+            verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
+            verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
+            assertThat(attempt.getStatus()).isEqualTo("done");
+        }
+
+        @Test
         @DisplayName("Tentative disparue → rien n'est exécuté ni poussé")
         void tentativeDisparue_rienAFaire() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.empty());

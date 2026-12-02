@@ -3029,12 +3029,23 @@ class GraderNonceWriteTest(unittest.TestCase):
     def test_csharp_nonce_write_is_guarded(self):
         source = supervisor.cs_grader_source([], "return true;", "NONCE42", "Compteur")
         verdict = source[source.index("if (ok) {"):]
-        self.assertLess(verdict.index("try {"), verdict.index("Console.Error.WriteLine(nonce);"))
-        self.assertLess(verdict.index("catch (Exception)"), verdict.index("return 0;"))
+        block = verdict[:verdict.index("return 0;") + len("return 0;")]
+        order = [block.index(part) for part in ("try {", "Console.Error.WriteLine(nonce);",
+                                                "Console.Error.Flush();", "catch (Exception)",
+                                                "return 0;")]
+        self.assertEqual(sorted(order), order)
+        # Dans le MÊME bloc : aucune accolade entre `try {` et `} catch` hormis celles du try,
+        # l'écriture du nonce et le flush à l'intérieur, `return 0;` juste après le catch.
+        self.assertRegex(block, r"try \{[^{}]*Console\.Error\.WriteLine\(nonce\);[^{}]*"
+                                r"Console\.Error\.Flush\(\);[^{}]*\} catch \(Exception\) \{\s*\}"
+                                r"\s*return 0;$")
 
     def test_graders_exit_zero_when_stderr_is_full(self):
-        # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Partie exécutée
-        # dans les conteneurs runner (rustc / mcs) ; ignorée sans compilateur.
+        # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Ne s'exécute que là
+        # où rustc ou mcs/mono sont présents (fichier monté dans un conteneur runner, à la main) :
+        # la CI lance ce fichier sur l'HÔTE, où ils manquent, et l'ignore. La vraie couverture
+        # en CI est le test d'intégration Java de RunnerSandboxIntegrationTest (noteurs réels,
+        # /box plein).
         checks = []
         if shutil.which("rustc"):
             checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),

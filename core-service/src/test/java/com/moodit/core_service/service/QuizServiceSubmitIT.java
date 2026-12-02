@@ -81,9 +81,10 @@ import org.springframework.test.context.transaction.TestTransaction;
       "spring.datasource.username=sa",
       "spring.datasource.password=",
       "spring.jpa.hibernate.ddl-auto=create-drop",
-      // Plafond figé quel que soit le .env local, et DIFFÉRENT du défaut du code (3) : les
-      // scénarios prouvent ainsi que le réglage est réellement lu par Spring.
-      "app.quiz.grading.max-no-verdict-failures=" + QuizServiceSubmitIT.CAP
+      // Plafond figé quel que soit le .env local, posé sous le nom de la VARIABLE
+      // d'environnement (résolue par le placeholder d'application.properties) et DIFFÉRENT du
+      // défaut du code (3) : les scénarios prouvent ainsi toute la chaîne variable → @Value.
+      "QUIZ_MAX_NO_VERDICT_FAILURES=" + QuizServiceSubmitIT.CAP
     })
 class QuizServiceSubmitIT {
 

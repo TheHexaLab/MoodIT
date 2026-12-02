@@ -59,7 +59,7 @@ public class RunnerExec {
     /**
      * Ce que le mur chronomètre hors compilation et hors exécution : démarrage du superviseur
      * (interpréteur Python), déplacement du job de la zone de transit vers /box et chown, puis
-     * après chaque processus le balayage des survivants, la purge de /tmp et /dev/shm, l'attente
+     * après chaque processus le balayage des survivants, la purge de /tmp, /dev/shm et /dev/mqueue, l'attente
      * des pompes, et l'impression du JSON — quelques secondes sur un hôte chargé, d'où 10 s. La
      * création du conteneur, la copie du job et la lecture des journaux sont HORS mur (bornées par
      * les délais du client Docker, et budgétées côté core dans CONTAINER_LIFECYCLE_MS).

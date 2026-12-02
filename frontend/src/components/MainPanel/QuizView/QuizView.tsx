@@ -155,16 +155,25 @@ const QuizView: React.FC<QuizViewProps> = ({
   // Popup d'erreur fermé : pendant l'envoi, `inert` a retiré le focus du contenu (il retombe sur
   // <body>), et le popup qui suit a mémorisé <body> comme déclencheur. À sa fermeture, l'étudiant
   // au clavier devait retraverser toute la page. Focus PERDU seulement (absent, sur <body> ou
-  // détaché, comme dans EditorShell) : on le replace sur le bouton principal du pied (le dernier,
-  // « Soumettre », « Suivant » ou « Refaire le quiz »), sinon sur le titre du quiz.
+  // détaché, comme dans EditorShell) : on le replace sur le bouton principal du pied (le dernier :
+  // « Soumettre » ou « Suivant » en passation, « Refaire le quiz » ou « Revoir mes réponses » au
+  // résumé), sinon sur le titre du quiz.
+  // Le popup peut se fermer pendant que la vue est OCCUPÉE (« Réessayer » relance l'envoi, un
+  // verdict tardif ou un 409 « déjà soumis » rechargent) : le contenu est alors inerte et le pied
+  // pas encore celui de la vue finale. La restitution est donc ARMÉE à la fermeture (erreur non
+  // nulle → nulle), désarmée si une nouvelle erreur s'affiche, et consommée seulement hors
+  // occupation.
   const contentRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLSpanElement>(null);
   const hadSubmitErrorRef = useRef(false);
+  const restorePendingRef = useRef(false);
   useEffect(() => {
     const hadSubmitError = hadSubmitErrorRef.current;
     hadSubmitErrorRef.current = attempt.submitError != null;
-    // « Réessayer » : le popup se ferme sur un nouvel envoi, le contenu est encore inerte.
-    if (!hadSubmitError || attempt.submitError != null || busy) return;
+    if (attempt.submitError != null) restorePendingRef.current = false;
+    else if (hadSubmitError) restorePendingRef.current = true;
+    if (!restorePendingRef.current || busy) return;
+    restorePendingRef.current = false;
     const active = document.activeElement;
     const orphaned = !active || active === document.body || !active.isConnected;
     if (!orphaned) return;

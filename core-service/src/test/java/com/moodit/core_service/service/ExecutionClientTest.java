@@ -82,7 +82,10 @@ class ExecutionClientTest {
         return "http://localhost:" + server.getAddress().getPort();
     }
 
-    /** Client sans attente d'une place : le délai par appel se réduit à {@code perTestMs}. */
+    /**
+     * Client sans attente de file ({@code queueWaitMs = 0}) ni nouvel essai de connexion ; le délai
+     * de lecture garde le mur du runner et le cycle de vie du conteneur (cf. {@code PER_UNIT}).
+     */
     private static ExecutionClient client(String url, long baseMs, long perTestMs) {
         return client(url, baseMs, perTestMs, 0);
     }

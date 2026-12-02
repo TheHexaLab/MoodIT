@@ -388,7 +388,7 @@
 }
 
 /* Diagnostic sous la ligne du harnais en échec (« Tester ») : texte du serveur, sur sa propre
-   ligne, retours à la ligne gardés (sortie du compilateur). */
+   ligne, retours à la ligne du serveur gardés tels quels (sortie du compilateur). */
 .testDetail {
     flex: 1 0 100%;
     margin: 0;
@@ -399,8 +399,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.75rem;
     color: var(--text-muted);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    /* Lignes jamais enroulées : un retour à la ligne automatique décalait les repères « ^~~ »
+       sous une longue ligne citée. Le bloc défile horizontalement à la place ; `min-width: 0`
+       l'empêche d'élargir la ligne du harnais à la largeur de son contenu (min-content). */
+    white-space: pre;
+    overflow-x: auto;
+    min-width: 0;
+    /* Base 100 % retrait compris : sinon le bloc défilant dépassait la ligne de son retrait. */
+    box-sizing: border-box;
 }
 
 .testName {
