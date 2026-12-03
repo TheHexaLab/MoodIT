@@ -4611,7 +4611,8 @@ class OomAndLockIsolationTest(unittest.TestCase):
         # de TEST lui-même (échec si sa limite dure vaut 0, et effet de bord sur les suivants).
         calls = []
         with unittest.mock.patch.object(supervisor, "mark_oom_victim",
-                                        lambda *a: calls.append(("mark",) + a)),                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
+                                        lambda *a: calls.append(("mark",) + a)), \
+                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
                                            lambda: calls.append(("core",))):
             supervisor.oom_victim_first(None)()
             supervisor.oom_victim_first(lambda: calls.append(("preexec",)))()
@@ -4639,7 +4640,8 @@ class OomAndLockIsolationTest(unittest.TestCase):
                                 os.path.join(d, "se"))
         self.assertEqual(len(captured), 2)
         with unittest.mock.patch.object(supervisor, "mark_oom_victim",
-                                        lambda *a: marks.append(a)),                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
+                                        lambda *a: marks.append(a)), \
+                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
                                            lambda: marks.append("core")):
             for preexec in captured:
                 preexec()

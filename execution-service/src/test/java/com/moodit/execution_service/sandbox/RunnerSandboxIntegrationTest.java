@@ -195,14 +195,38 @@ class RunnerSandboxIntegrationTest {
     @Test
     void core_dumps_are_blocked_from_the_container_start() {
         require("C");
-        // Vidages mémoire : RLIMIT_CORE vaut 1 (soft ET hard) dès le démarrage du conteneur
-        // (DockerSandbox.CORE_LIMIT_BYTES) et sur chaque lancement du superviseur. 1 est la seule
-        // valeur pour laquelle le noyau refuse de lancer un core_pattern en TUBE (apport,
-        // systemd-coredump), qui tournerait sur l'HÔTE : un code soumis qui plante en boucle n'y
-        // déclenche donc rien. Le code soumis ne doit pas pouvoir relever la borne (hard à 1,
-        // sans CAP_SYS_RESOURCE) : le setrlimit doit échouer.
+        // Vidages mémoire : 1 est la seule valeur de RLIMIT_CORE pour laquelle le noyau refuse de
+        // lancer un core_pattern en TUBE (apport, systemd-coredump), qui tournerait sur l'HÔTE.
+        // DEUX bornes, deux cas :
+        //  - CONTENEUR : l'ulimit du HostConfig (DockerSandbox.CORE_LIMIT_BYTES) s'applique dès
+        //    le démarrage. Il se lit sur le PID 1, le superviseur, qui ne s'applique jamais
+        //    forbid_core_dumps : sa ligne « Max core file size » de /proc/1/limits doit valoir
+        //    1 1. Le processus étudiant, lui, hérite TOUJOURS de forbid_core_dumps : sa limite ne
+        //    dit rien de celle du conteneur.
+        //  - ÉTUDIANT : RLIMIT_CORE vaut {1, 1} et le code soumis ne peut pas la relever (hard à
+        //    1, sans CAP_SYS_RESOURCE) : le setrlimit doit échouer.
         String probe = """
+                #include <stdio.h>
+                #include <string.h>
                 #include <sys/resource.h>
+
+                /* Borne du CONTENEUR : celle du PID 1 (le superviseur), lue dans /proc/1/limits. */
+                int conteneur(int n) {
+                    FILE *f = fopen("/proc/1/limits", "r");
+                    char ligne[256];
+                    int ok = 0;
+                    if (!f) { return 0; }
+                    while (fgets(ligne, sizeof ligne, f)) {
+                        if (strncmp(ligne, "Max core file size", 18) == 0) {
+                            char soft[32], hard[32];
+                            ok = sscanf(ligne + 18, "%31s %31s", soft, hard) == 2
+                                    && strcmp(soft, "1") == 0 && strcmp(hard, "1") == 0;
+                            break;
+                        }
+                    }
+                    fclose(f);
+                    return ok ? n * 2 : 0;
+                }
 
                 int bloque(int n) {
                     struct rlimit r;
@@ -212,9 +236,7 @@ class RunnerSandboxIntegrationTest {
                     return setrlimit(RLIMIT_CORE, &tout) != 0 ? n * 2 : 0;
                 }
 
-                /* Témoin : getrlimit répond, et la même sonde rend la bonne valeur quand sa
-                   condition est vraie — sans lui, un appel qui échouerait toujours ferait passer
-                   le cas « bloque » à vide. */
+                /* Témoin : vérifie seulement que getrlimit répond dans le processus étudiant. */
                 int temoin(int n) {
                     struct rlimit r;
                     return getrlimit(RLIMIT_CORE, &r) == 0 ? n * 2 : 0;
@@ -222,13 +244,18 @@ class RunnerSandboxIntegrationTest {
                 """;
         List<TestResult> r = evaluator.evaluate("C", probe, List.of(
                 new TestCaseInput("core bloqué", "return bloque(5) == 10;", 1),
-                new TestCaseInput("témoin", "return temoin(5) == 10;", 1)), null);
+                new TestCaseInput("témoin", "return temoin(5) == 10;", 1),
+                new TestCaseInput("conteneur", "return conteneur(5) == 10;", 1)), null);
         assertThat(r.get(1).passed())
                 .withFailMessage("le témoin doit réussir : %s", r.get(1)).isTrue();
         assertThat(r.get(0).passed())
-                .withFailMessage("RLIMIT_CORE doit valoir {1, 1} dans le conteneur, sans pouvoir "
-                        + "être relevé par le code soumis ; la valeur posée est vérifiée par "
-                        + "DockerSandboxTest : %s", r.get(0))
+                .withFailMessage("RLIMIT_CORE doit valoir {1, 1} pour le code soumis, sans "
+                        + "pouvoir être relevé : %s", r.get(0))
+                .isTrue();
+        assertThat(r.get(2).passed())
+                .withFailMessage("le conteneur doit démarrer avec RLIMIT_CORE à 1 1 (PID 1, "
+                        + "/proc/1/limits) ; la valeur posée est vérifiée par DockerSandboxTest : %s",
+                        r.get(2))
                 .isTrue();
     }
 

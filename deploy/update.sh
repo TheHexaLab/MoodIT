@@ -312,7 +312,8 @@ esac
 
 step "5/5 · Redémarrage des services"
 # --remove-orphans : retire les conteneurs des services disparus du compose (ex. piston,
-# piston-init après #116) — sinon ils tournent pour toujours (restart: unless-stopped).
+# piston-init après #116) — sinon ils restent (piston redémarre indéfiniment :
+# restart: unless-stopped ; piston-init, arrêté, reste conservé).
 if ! stream "Démarrage des services" $COMPOSE up -d --remove-orphans; then rollback; fi
 ok "Services démarrés."
 

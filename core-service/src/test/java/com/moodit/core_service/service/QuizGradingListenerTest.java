@@ -7,13 +7,19 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -147,6 +153,99 @@ class QuizGradingListenerTest {
 
     verify(quickExecutor).execute(any());
     verify(quizService).gradeAttempt(22);
+  }
+
+  @Test
+  @DisplayName("Même tentative renvoyée pendant sa correction (reprise au démarrage, relance) → jamais deux passes à la fois, puis UNE seule nouvelle passe à la fin de la première")
+  void duplicateDispatch_whileGrading_rerunsOnceAfter() throws Exception {
+    ExecutorService realPool = Executors.newFixedThreadPool(2);
+    AtomicInteger running = new AtomicInteger();
+    AtomicInteger maxRunning = new AtomicInteger();
+    try {
+      QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
+      CountDownLatch started = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      doAnswer(inv -> {
+            maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
+            try {
+              started.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+            } finally {
+              running.decrementAndGet();
+            }
+            return null;
+          })
+          .when(quizService)
+          .gradeAttempt(5);
+      when(quizService.pendingGradings()).thenReturn(List.of(new AttemptSubmittedEvent(5, false)));
+
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false));
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+      // Première passe bloquée : la reprise et un second évènement la relisent encore pending.
+      racing.resumePendingGradings();
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, true));
+      // Aucune passe concurrente n'est partie pendant le blocage.
+      verify(quizService, times(1)).gradeAttempt(5);
+      release.countDown();
+      // La passe refaite est planifiée par la première, depuis le pool : attendre qu'elle soit
+      // appelée avant d'arrêter le pool (un shutdown immédiat la ferait refuser).
+      verify(quizService, org.mockito.Mockito.timeout(10_000).times(2)).gradeAttempt(5);
+    } finally {
+      realPool.shutdown();
+      assertThat(realPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+
+    // Deux envois pendant la passe → UNE seule passe de plus, jamais en parallèle de la première.
+    verify(quizService, times(2)).gradeAttempt(5);
+    assertThat(maxRunning.get()).isEqualTo(1);
+    verify(quizService, never()).abandonGrading(any(), any());
+  }
+
+  @Test
+  @DisplayName("Correction terminée → la même tentative peut repartir (relance de l'enseignant)")
+  void dispatchAgain_afterCompletion_runs() {
+    listener.onAttemptSubmitted(new AttemptSubmittedEvent(6, false));
+    listener.onAttemptSubmitted(new AttemptSubmittedEvent(6, true));
+
+    verify(quizService, times(2)).gradeAttempt(6);
+  }
+
+  @Test
+  @DisplayName("Tâche refusée par l'executor → l'id est libéré, la tentative peut repartir")
+  void dispatchAgain_afterRejection_runs() {
+    TaskRejectedException rejected = new TaskRejectedException("file pleine");
+    doThrow(rejected)
+        .doAnswer(inv -> {
+          inv.<Runnable>getArgument(0).run();
+          return null;
+        })
+        .when(codeExecutor)
+        .execute(any());
+
+    listener.onAttemptSubmitted(new AttemptSubmittedEvent(7, true));
+    listener.onAttemptSubmitted(new AttemptSubmittedEvent(7, true));
+
+    verify(quizService).abandonGrading(org.mockito.ArgumentMatchers.eq(7), same(rejected));
+    verify(quizService, times(1)).gradeAttempt(7);
+  }
+
+  @Test
+  @DisplayName("Erreur inattendue de l'executor → l'id est libéré aussi")
+  void dispatchAgain_afterUnexpectedExecutorError_runs() {
+    doThrow(new IllegalStateException("executor arrêté"))
+        .doAnswer(inv -> {
+          inv.<Runnable>getArgument(0).run();
+          return null;
+        })
+        .when(quickExecutor)
+        .execute(any());
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> listener.onAttemptSubmitted(new AttemptSubmittedEvent(8, false)))
+        .isInstanceOf(IllegalStateException.class);
+    listener.onAttemptSubmitted(new AttemptSubmittedEvent(8, false));
+
+    verify(quizService, times(1)).gradeAttempt(8);
   }
 
   @Test

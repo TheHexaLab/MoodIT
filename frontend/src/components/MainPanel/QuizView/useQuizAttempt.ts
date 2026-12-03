@@ -422,14 +422,6 @@ export function useQuizAttempt({
   // Attente d'une correction en cours (reconcilePending) : `submit` refuse un second envoi, qui
   // lancerait une seconde boucle, écraserait le marqueur et pourrait consommer le verdict.
   const waitingRef = useRef(false);
-  // Génération de la vue : incrémentée à chaque conclusion d'une attente et à chaque changement de
-  // vue (résumé, tentative choisie, rechargement, « Refaire »…). `reloadKeepingAnswers` la relit
-  // après son `fetchQuiz` : une attente conclue entre-temps (résumé ouvert) ne doit pas être
-  // défaite par un retour forcé en passation.
-  const viewGenRef = useRef(0);
-  const bumpView = () => {
-    viewGenRef.current += 1;
-  };
   useEffect(() => {
     if (attemptOutcome && attemptOutcome.quizId === initialQuiz.id) {
       outcomeRef.current = attemptOutcome;
@@ -518,7 +510,6 @@ export function useQuizAttempt({
           // `attempts` n'est posé qu'une fois le résumé prêt : posé avant une lecture du résultat
           // en échec, il grisait « Soumettre » (« déjà soumis », quiz sans reprise) sans plus
           // rien qui mène au résultat — « Réessayer » doit pouvoir le relire.
-          bumpView();
           if (isAwaitingReview(history.find((a) => a.id === attemptId))) {
             setAttempts(history);
             setResult(null);
@@ -532,7 +523,6 @@ export function useQuizAttempt({
             ? await fetchAttemptResultRef.current(quizId, attemptId)
             : null;
           if (!mountedRef.current) return;
-          bumpView();
           if (lastResult) {
             setAttempts(history);
             setResult(lastResult);
@@ -552,7 +542,6 @@ export function useQuizAttempt({
             // l'étudiant peut renvoyer. On reste en passation.
             clearPending(quizId);
             if (!mountedRef.current) return;
-            bumpView();
             setReconciling(false);
             setSubmitError(codeVerificationUnavailableMessage);
           }
@@ -574,7 +563,6 @@ export function useQuizAttempt({
           if (status === 'gone') {
             // Brouillon gardé : l'étudiant renvoie ses réponses.
             clearPending(quizId);
-            bumpView();
             setReconciling(false);
             setSubmitError(codeVerificationUnavailableMessage);
             return true;
@@ -643,7 +631,6 @@ export function useQuizAttempt({
           if (expiredAtStart) clearPending(quizId);
           if (!mountedRef.current) return;
           lateRef.current = { pending, message: submissionNotConfirmedMessage };
-          bumpView();
           setReconciling(false);
           setSubmitError(submissionNotConfirmedMessage);
         } catch {
@@ -653,7 +640,6 @@ export function useQuizAttempt({
           clearPending(quizId);
           if (!mountedRef.current) return;
           lateRef.current = { pending, message: resultUnavailableMessage };
-          bumpView();
           setReconciling(false);
           setSubmitError(resultUnavailableMessage);
         }
@@ -674,7 +660,6 @@ export function useQuizAttempt({
       const fetched = await fetchQuiz(initialQuiz.id);
       const history = fetchAttemptsRef.current ? await fetchAttemptsRef.current(initialQuiz.id) : [];
       if (!mountedRef.current) return;
-      bumpView();
       setQuiz(fetched);
       setTouched(new Set());
       setCurrentIndex(0);
@@ -691,13 +676,16 @@ export function useQuizAttempt({
         // retoucher ses réponses depuis ; tant qu'il ne l'a pas fait, le brouillon est identique
         // aux réponses du marqueur (celles de l'envoi).
         const expired = (pending.submittedAt ?? 0) + RECONCILE_CEILING_MS <= Date.now();
-        const newerDraft = expired || pending.attemptId == null ? readDraft(initialQuiz.id) : null;
-        setAnswers(
-          mergeAnswers(
-            fetched,
-            newerDraft && !isPristineDraft(newerDraft) ? newerDraft.answers : pending.answers
-          )
-        );
+        const stored = expired || pending.attemptId == null ? readDraft(initialQuiz.id) : null;
+        const newerDraft = stored && !isPristineDraft(stored) ? stored : null;
+        setAnswers(mergeAnswers(fetched, newerDraft ? newerDraft.answers : pending.answers));
+        // Brouillon retenu : sa position et ses questions touchées aussi, comme la branche du
+        // brouillon plus bas (seules les réponses revenaient, la passation repartait de la 1re).
+        if (newerDraft) {
+          const ids = new Set((fetched.questions ?? []).map((q) => q.id));
+          setTouched(new Set(newerDraft.touched.filter((id) => ids.has(id))));
+          setCurrentIndex(clampIndex(newerDraft.currentIndex, fetched));
+        }
         setAttempts(history);
         setResult(null);
         setCurrentAttemptId(null);
@@ -860,7 +848,6 @@ export function useQuizAttempt({
           fetchResult(initialQuiz.id, attemptId),
         ]);
         if (!stillShown()) return;
-        bumpView();
         setAttempts(list);
         setResult(attemptResult);
         setCurrentAttemptId(attemptId);
@@ -901,36 +888,37 @@ export function useQuizAttempt({
   // qu'on est en train de répondre. Gardé par `hydratedRef` pour ne pas écraser un brouillon stocké
   // avec l'état pristine du montage (avant restauration). En dehors de `taking` (résumé/révision),
   // rien n'est écrit : le brouillon d'une tentative en cours reste intact jusqu'à sa soumission.
+  // Rien non plus pendant l'attente de la correction (`reconciling`, contenu inerte, aucune saisie
+  // possible) : un `reloadKeepingAnswers` qui aboutissait pendant `openSummary`, entre son
+  // `clearDraft` et l'ouverture du résumé, réécrivait le brouillon effacé — et le retour sur un
+  // quiz avec reprise rouvrait la passation avec les anciennes réponses au lieu du résumé.
   useEffect(() => {
-    if (!hydratedRef.current || phase !== 'taking') return;
+    if (!hydratedRef.current || phase !== 'taking' || reconciling) return;
     // Rien de saisi ni de parcouru : pas de brouillon (cf. isPristineDraft).
     if (touched.size === 0 && currentIndex === 0) return;
     // Clé = `initialQuiz.id` (l'id de la REQUÊTE, stable et identique à celui lu par `reload`).
     // NE PAS utiliser `quiz.id` (l'id du quiz FETCHÉ) : il peut différer (quiz du jour /
     // normalisation de canal), et on écrirait alors sous une clé que la restauration ne relit pas.
     writeDraft(initialQuiz.id, { answers, touched: [...touched], currentIndex });
-  }, [initialQuiz.id, phase, answers, touched, currentIndex]);
+  }, [initialQuiz.id, phase, reconciling, answers, touched, currentIndex]);
 
   /**
-   * Recharge le détail du quiz en CONSERVANT les réponses en cours (fusion). Reste en passation —
-   * sauf si la vue a changé pendant la lecture (génération, cf. viewGenRef) : une attente de
-   * correction conclue entre-temps a ouvert le résumé, que le retour en passation défaisait (avec
-   * « En attente de l'enseignant » au-dessus d'une passation, et un brouillon réécrit). Le quiz,
-   * les réponses et la position sont alors mis à jour, sans retour forcé en passation.
+   * Recharge le détail du quiz en CONSERVANT les réponses en cours (fusion) : quiz, réponses,
+   * questions touchées et position (bornée : un quiz rechargé avec une question de moins laissait
+   * l'index hors des bornes, et le rendu plantait). Réservé à la PASSATION (QuizView ne l'appelle
+   * qu'en phase `taking`, cf. `staleNotice`) ; il ne change JAMAIS de vue. Une attente de
+   * correction peut conclure pendant la lecture du quiz et ouvrir le résumé (ou le message « à
+   * revoir ») : un retour forcé en passation au retour de la lecture le défaisait. Hors passation,
+   * c'est `reload` qui recharge.
    */
   const reloadKeepingAnswers = useCallback(async () => {
     const fetchQuiz = fetchRef.current;
     if (!fetchQuiz) return;
-    const generation = viewGenRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const fetched = await fetchQuiz(initialQuiz.id);
       if (!mountedRef.current) return;
-      // Toujours, quelle que soit la vue : réponses, questions touchées et position doivent suivre
-      // le quiz rechargé. Une conclusion qui RESTE en passation (verdict d'échec, tentative
-      // supprimée, plafond) incrémente aussi la génération ; sans ce bornage, un quiz rechargé avec
-      // une question de moins laissait `currentIndex` hors des bornes (plantage du rendu).
       setQuiz(fetched);
       setAnswers((prev) => mergeAnswers(fetched, prev));
       setTouched((prev) => {
@@ -940,14 +928,6 @@ export function useQuizAttempt({
       setCurrentIndex((i) =>
         Math.max(0, Math.min(i, Math.max((fetched.questions?.length ?? 0) - 1, 0)))
       );
-      // Seul le retour FORCÉ en passation est sauté si la vue a changé pendant la lecture.
-      if (viewGenRef.current !== generation) return;
-      setResult(null);
-      setCurrentAttemptId(null);
-      // Défense : QuizView n'appelle ce rechargement qu'en passation, où `awaitingReview` est déjà
-      // faux. Repasser en passation ne doit jamais laisser le message « à revoir » au-dessus.
-      setAwaitingReview(false);
-      setPhase('taking');
     } catch {
       if (!mountedRef.current) return;
       setLoadError(loadErrorMessage);
@@ -1060,7 +1040,6 @@ export function useQuizAttempt({
         const graded = gradeQuiz(quiz, answers);
         clearDraft(initialQuiz.id);
         if (!mountedRef.current) return;
-        bumpView();
         setResult(graded);
         setCurrentAttemptId(graded.attemptId ?? null);
         setPhase('summary');
@@ -1165,7 +1144,6 @@ export function useQuizAttempt({
   const retry = useCallback(() => {
     // Jette le brouillon de la tentative précédente ; l'effet de persistance en réécrira un neuf.
     clearDraft(initialQuiz.id);
-    bumpView();
     setAnswers(initAnswers(quiz));
     setTouched(new Set());
     setCurrentIndex(0);
@@ -1180,7 +1158,6 @@ export function useQuizAttempt({
   const selectAttempt = useCallback(async (attemptId: number) => {
     // Tentative à revoir (#116) : aucun corrigé à charger, on affiche le message d'attente.
     if (isAwaitingReview(attempts.find((a) => a.id === attemptId))) {
-      bumpView();
       setResult(null);
       setCurrentAttemptId(attemptId);
       setAwaitingReview(true);
@@ -1193,7 +1170,6 @@ export function useQuizAttempt({
     try {
       const attemptResult = await fetchAttemptResult(quiz.id, attemptId);
       if (!mountedRef.current) return;
-      bumpView();
       setResult(attemptResult);
       setCurrentAttemptId(attemptId);
       setCurrentIndex(0);
@@ -1208,15 +1184,11 @@ export function useQuizAttempt({
   }, [quiz.id, loadErrorMessage, attempts]);
 
   const reviewQuestion = useCallback((index: number) => {
-    bumpView();
     setCurrentIndex(index);
     setPhase('review');
   }, []);
 
-  const backToSummary = useCallback(() => {
-    bumpView();
-    setPhase('summary');
-  }, []);
+  const backToSummary = useCallback(() => setPhase('summary'), []);
 
   const allowRetry = Boolean(quiz.allowRetry);
   const alreadySubmitted = !allowRetry && attempts.length > 0;

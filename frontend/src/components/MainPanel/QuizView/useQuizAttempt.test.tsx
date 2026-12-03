@@ -957,6 +957,38 @@ describe('réconciliation via polling de secours', () => {
     expect(result.current.answers[101]).toEqual({ kind: 'choice', answerIds: [2] });
   });
 
+  it('remontage avec un marqueur SANS id : le brouillon plus récent rend aussi sa position et ses questions touchées', async () => {
+    // Revue #246 : seules les réponses du brouillon revenaient ; la passation repartait de la 1re
+    // question, sans aucune marquée comme parcourue.
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({
+        answers: { 101: { kind: 'choice', answerIds: [2] } },
+        attemptsBefore: 0, knownAttemptIds: [], submittedAt: Date.now(),
+      })
+    );
+    localStorage.setItem(
+      `moodit:quiz-draft:${QUIZ_ID}`,
+      JSON.stringify({
+        answers: { 101: { kind: 'choice', answerIds: [1] } },
+        // 999 : question retirée du quiz depuis, écartée.
+        touched: [101, 103, 999],
+        currentIndex: 2,
+      })
+    );
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+      })
+    );
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    expect(result.current.answers[101]).toEqual({ kind: 'choice', answerIds: [1] });
+    expect(result.current.currentIndex).toBe(2);
+    expect([...result.current.touched].sort()).toEqual([101, 103]);
+  });
+
   it('409 « en_cours » dont l’id désigne une tentative CONNUE avant l’envoi : id ignoré, voie sans id', async () => {
     const { result } = renderHook(() =>
       useQuizAttempt({
@@ -1936,9 +1968,57 @@ describe('reloadKeepingAnswers', () => {
     expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
   });
 
+  it('rechargement abouti PENDANT l’ouverture du résumé : le brouillon effacé n’est pas réécrit', async () => {
+    // Revue #246 : entre le `clearDraft` d'`openSummary` et l'ouverture du résumé, la fusion des
+    // réponses (encore en passation) relançait la persistance ; au retour, un quiz avec reprise
+    // rouvrait la passation avec les anciennes réponses au lieu du résumé.
+    let resolveQuiz!: (q: Quiz) => void;
+    let resolveResult!: (r: QuizResult) => void;
+    const onFetchQuiz = vi
+      .fn<(quizId: number) => Promise<Quiz>>()
+      .mockResolvedValueOnce(makeQuiz({ allowRetry: true }))
+      .mockImplementationOnce(() => new Promise<Quiz>((resolve) => { resolveQuiz = resolve; }));
+    const onFetchAttemptResult = vi.fn(
+      () => new Promise<QuizResult>((resolve) => { resolveResult = resolve; })
+    );
+    let outcome: AttemptOutcome | null = null;
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz,
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onFetchAttemptResult,
+        onSubmitQuiz: vi.fn(async () => ({ attemptId: 9 })),
+        attemptOutcome: outcome,
+      })
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.setAnswer(101, { kind: 'choice', answerIds: [1] }));
+    act(() => result.current.goTo(2));
+    await act(async () => { result.current.submit(); await Promise.resolve(); });
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+
+    act(() => result.current.reloadKeepingAnswers());
+    outcome = { quizId: QUIZ_ID, attemptId: 9, ok: true };
+    rerender();
+    // `openSummary` a effacé le brouillon et attend le résultat corrigé.
+    await waitFor(() => expect(onFetchAttemptResult).toHaveBeenCalledTimes(1));
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
+
+    // Le rechargement aboutit à cet instant (vue encore en passation) : quiz modifié, réponses fusionnées.
+    await act(async () => { resolveQuiz(makeQuiz({ allowRetry: true, title: 'Modifié' })); });
+    expect(result.current.quiz.title).toBe('Modifié');
+    expect(result.current.phase).toBe('taking');
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
+
+    await act(async () => { resolveResult(makeResult(9)); });
+    await waitFor(() => expect(result.current.phase).toBe('summary'));
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
+  });
+
   it('verdict d’échec PENDANT la lecture, quiz rechargé avec une question de moins : position bornée', async () => {
-    // Revue #246 : la conclusion (restée en passation) changeait la génération, et le rechargement
-    // sortait sans borner `currentIndex` : hors des bornes, le rendu de la question plantait.
+    // Revue #246 : une conclusion restée en passation pendant la lecture faisait sortir le
+    // rechargement sans borner `currentIndex` : hors des bornes, le rendu de la question plantait.
     let resolveQuiz!: (q: Quiz) => void;
     const onFetchQuiz = vi
       .fn<(quizId: number) => Promise<Quiz>>()

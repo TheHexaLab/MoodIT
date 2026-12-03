@@ -159,7 +159,7 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
   et sur chaque lancement du superviseur (`forbid_core_dumps`, filet si la borne du conteneur
   régresse) : 1 est la seule valeur pour laquelle le noyau refuse de lancer un `core_pattern` en
   tube (apport, systemd-coredump), qui tournerait sur l'hôte hors du cgroup.
-  L'IPC System V, comptée dans la mémoire mais hors de ces tmpfs, est fermée par trois réglages du
+- **IPC et journaux** : l'IPC System V, comptée dans la mémoire mais hors des tmpfs ci-dessus, est fermée par trois réglages du
   conteneur (`DockerSandbox.IPC_SYSCTLS`) : `kernel.shm_rmid_forced=1` (un segment de mémoire
   partagée disparaît dès qu'il n'est plus attaché, donc avec le processus soumis),
   `kernel.msgmni=0` (aucune file de messages) et `kernel.sem` avec semmni à 0 (aucun jeu de

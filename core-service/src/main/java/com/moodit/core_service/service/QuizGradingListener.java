@@ -1,6 +1,7 @@
 package com.moodit.core_service.service;
 
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import lombok.extern.slf4j.Slf4j;
@@ -32,6 +33,21 @@ import org.springframework.transaction.event.TransactionalEventListener;
  * <p>Les files des executors vivent en mémoire : un arrêt de core perd les corrections en attente
  * ou en cours. Au démarrage, les tentatives restées {@code "pending"} en BD sont donc remises en
  * correction, par le même aiguillage qu'une soumission.
+ *
+ * <p>Course au démarrage : Tomcat accepte des requêtes AVANT {@link ApplicationReadyEvent}. Une
+ * tentative soumise dans cet intervalle part en correction après son commit, puis la reprise la
+ * relit encore {@code "pending"} et la renvoie. Deux passes concurrentes : si l'une échoue (503,
+ * 502) avant que l'autre finalise, failGrading supprime la tentative ou la met « à revoir » (en
+ * comptant parfois un échec sans verdict à tort), et la correction valide de l'autre est perdue.
+ * Les ids en cours de correction sont donc dédupliqués ({@code inFlight}) : un second envoi de la
+ * même tentative ne lance pas de passe concurrente, mais il n'est pas perdu non plus. Il est noté
+ * « à refaire », et une seule nouvelle passe part quand la première se termine. Sans cela, une
+ * relance de l'enseignant arrivée entre le commit « à revoir » de failGrading et la fin de la
+ * tâche serait ignorée, et la tentative resterait {@code "pending"} jusqu'au redémarrage suivant.
+ * Une passe refaite sur une tentative déjà finalisée est sans effet : la correction ne reprend
+ * qu'une tentative {@code "pending"}. Toute correction passe par {@code dispatch} (soumission,
+ * relance de l'enseignant par le même évènement, reprise), donc toutes sont couvertes. La
+ * déduplication est locale à l'instance, comme les files des executors.
  */
 @Slf4j
 @Component
@@ -40,6 +56,20 @@ public class QuizGradingListener {
   private final QuizService quizService;
   private final Executor quizExecutor;
   private final Executor quizCodeExecutor;
+
+  /**
+   * Tentatives en cours de correction (planifiées ou en exécution), pour n'en lancer qu'UNE passe
+   * à la fois par tentative. Voir la course au démarrage dans la javadoc de la classe. L'état « en
+   * cours » et la demande « à refaire » vivent dans la MÊME entrée, modifiée par {@code compute} :
+   * une demande ne peut pas être enregistrée après la libération de l'id sans être vue.
+   */
+  private final ConcurrentHashMap<Integer, InFlight> inFlight = new ConcurrentHashMap<>();
+
+  /**
+   * Entrée d'une tentative en cours de correction. {@code rerun} est le dernier envoi reçu pendant
+   * la passe (son aiguillage peut différer), {@code null} si aucun.
+   */
+  private record InFlight(AttemptSubmittedEvent rerun) {}
 
   public QuizGradingListener(
       QuizService quizService,
@@ -85,12 +115,72 @@ public class QuizGradingListener {
     }
   }
 
+  /**
+   * Envoie la tentative en correction. Si elle y est déjà (cf. {@link #inFlight}), aucune passe
+   * concurrente ne part : l'envoi est noté « à refaire » et repartira à la fin de la passe en
+   * cours (cf. {@link #finish}).
+   */
   private void dispatch(AttemptSubmittedEvent event) {
+    Integer attemptId = event.attemptId();
+    boolean[] first = {false};
+    inFlight.compute(attemptId, (id, current) -> {
+      if (current == null) {
+        first[0] = true;
+        return new InFlight(null);
+      }
+      return new InFlight(event);
+    });
+    if (!first[0]) {
+      log.info("Tentative {} déjà en correction : nouvelle passe à sa fin", attemptId);
+      return;
+    }
+    run(event);
+  }
+
+  /**
+   * Planifie une passe pour une tentative déjà marquée en cours. {@link #finish} est appelé à la fin
+   * de la tâche, quelle qu'en soit l'issue, ou ici si la tâche n'a jamais été planifiée (refusée,
+   * après l'abandon, ou erreur inattendue de l'executor).
+   */
+  private void run(AttemptSubmittedEvent event) {
+    Integer attemptId = event.attemptId();
     Executor executor = event.needsSandbox() ? quizCodeExecutor : quizExecutor;
+    boolean scheduled = false;
     try {
-      executor.execute(() -> quizService.gradeAttempt(event.attemptId()));
+      executor.execute(() -> {
+        try {
+          quizService.gradeAttempt(attemptId);
+        } finally {
+          finish(attemptId);
+        }
+      });
+      scheduled = true;
     } catch (RejectedExecutionException e) {
-      quizService.abandonGrading(event.attemptId(), e);
+      quizService.abandonGrading(attemptId, e);
+    } finally {
+      if (!scheduled) {
+        finish(attemptId);
+      }
+    }
+  }
+
+  /**
+   * Fin d'une passe : libère l'id, ou, si un envoi est arrivé pendant la passe, le garde en cours et
+   * relance une passe (une seule, quel que soit le nombre d'envois reçus). La décision se prend
+   * dans le même {@code compute} que l'enregistrement d'une demande : aucune ne peut se perdre.
+   */
+  private void finish(Integer attemptId) {
+    AttemptSubmittedEvent[] rerun = {null};
+    inFlight.compute(attemptId, (id, current) -> {
+      if (current == null || current.rerun() == null) {
+        return null;
+      }
+      rerun[0] = current.rerun();
+      return new InFlight(null);
+    });
+    if (rerun[0] != null) {
+      log.info("Tentative {} renvoyée pendant sa correction : nouvelle passe", attemptId);
+      run(rerun[0]);
     }
   }
 }
