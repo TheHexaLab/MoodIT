@@ -388,7 +388,8 @@
 }
 
 /* Diagnostic sous la ligne du harnais en échec (« Tester ») : texte du serveur, sur sa propre
-   ligne, retours à la ligne du serveur gardés tels quels (sortie du compilateur). */
+   ligne, retours à la ligne du serveur gardés. Une phrase d'une ligne (refus d'un harnais, nom
+   réservé) s'enroule aux espaces ; une sortie de plusieurs lignes, cf. .testDetailOutput. */
 .testDetail {
     flex: 1 0 100%;
     margin: 0;
@@ -399,14 +400,21 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.75rem;
     color: var(--text-muted);
-    /* Lignes jamais enroulées : un retour à la ligne automatique décalait les repères « ^~~ »
-       sous une longue ligne citée. Le bloc défile horizontalement à la place ; `min-width: 0`
-       l'empêche d'élargir la ligne du harnais à la largeur de son contenu (min-content). */
-    white-space: pre;
-    overflow-x: auto;
+    white-space: pre-wrap;
+    /* Coupe un mot seulement s'il ne tient pas seul sur la ligne (chemin, identifiant long). */
+    overflow-wrap: break-word;
+    /* `min-width: 0` empêche le bloc d'élargir la ligne du harnais à la largeur de son contenu. */
     min-width: 0;
-    /* Base 100 % retrait compris : sinon le bloc défilant dépassait la ligne de son retrait. */
+    /* Base 100 % retrait compris : sinon le bloc dépassait la ligne de son retrait. */
     box-sizing: border-box;
+}
+
+/* Sortie de plusieurs lignes (compilateur) : lignes jamais enroulées, un retour automatique
+   décalait les repères « ^~~ » sous une longue ligne citée. Le bloc défile horizontalement. */
+.testDetailOutput {
+    white-space: pre;
+    overflow-wrap: normal;
+    overflow-x: auto;
 }
 
 .testName {

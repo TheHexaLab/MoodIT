@@ -117,6 +117,9 @@ class RunnerSandboxIntegrationTest {
                 new DockerSandbox("", 512, 512, 2.0), "moodit-runner-",
                 System.getenv().getOrDefault("MOODIT_RUNNER_TAG", "latest"));
         String probe = """
+                #include <fcntl.h>
+                #include <mqueue.h>
+                #include <stdio.h>
                 #include <string.h>
                 #include <sys/ipc.h>
                 #include <sys/msg.h>
@@ -168,13 +171,36 @@ class RunnerSandboxIntegrationTest {
                 }
 
                 int temoin(int n) { return n * 2; }
+
+                /* Files de messages POSIX (/dev/mqueue) : hors tmpfs et comptées dans le cgroup,
+                   elles ne sont bornées que par RLIMIT_MSGQUEUE (ulimit FIXÉ par DockerSandbox).
+                   Rend le nombre de files créées avant le refus (au plus 4096 tentatives). */
+                static int files_posix(void) {
+                    char nom[64];
+                    int crees = 0;
+                    for (int i = 0; i < 4096; i++) {
+                        snprintf(nom, sizeof nom, "/sonde-rlimit-%d", i);
+                        mqd_t q = mq_open(nom, O_CREAT | O_RDWR, 0600, NULL);
+                        if (q == (mqd_t) -1) { break; }
+                        crees++;
+                    }
+                    return crees;
+                }
+
+                /* Le refus vient TÔT (moins de 64 files) ET au moins une passe : sans le témoin,
+                   un mq_open toujours refusé ferait passer le test à vide. */
+                int files_bornees(int n) {
+                    int crees = files_posix();
+                    return crees >= 1 && crees < 64 ? n * 2 : 0;
+                }
                 """;
         List<TestResult> r = small.evaluate("C", probe, List.of(
                 new TestCaseInput("segments détachés", "return doubler(5) == 10;", 1),
                 new TestCaseInput("segments gardés", "return garder(5) == 10;", 1),
                 new TestCaseInput("file de messages", "return file(5) == 10;", 1),
                 new TestCaseInput("sémaphores", "return semaphores(5) == 10;", 1),
-                new TestCaseInput("témoin", "return temoin(5) == 10;", 1)), null);
+                new TestCaseInput("témoin", "return temoin(5) == 10;", 1),
+                new TestCaseInput("files POSIX", "return files_bornees(5) == 10;", 1)), null);
         assertThat(r.get(0).passed())
                 .withFailMessage("les segments détachés doivent être rendus au fur et à mesure "
                         + "(kernel.shm_rmid_forced) : %s", r.get(0))
@@ -189,6 +215,10 @@ class RunnerSandboxIntegrationTest {
         assertThat(r.get(4).passed())
                 .withFailMessage("le témoin doit réussir : le programme compile et tourne : %s",
                         r.get(4))
+                .isTrue();
+        assertThat(r.get(5).passed())
+                .withFailMessage("les files POSIX doivent être refusées tôt (RLIMIT_MSGQUEUE "
+                        + "fixé par DockerSandbox), après au moins une : %s", r.get(5))
                 .isTrue();
     }
 
@@ -866,8 +896,8 @@ class RunnerSandboxIntegrationTest {
         require("Rust");
         // Même scénario pour le noteur Rust : `eprintln!` PANIQUE quand l'écriture échoue, et le
         // noteur sortait en code non nul (« Le harnais a renvoyé faux »). L'écriture du jeton
-        // ne doit pas être fatale. Comme en C#, seul ce test réel le vérifie en CI (pas de rustc
-        // sur l'hôte des tests du superviseur).
+        // ne doit pas être fatale. Ce test le vérifie de bout en bout contre l'image réelle ; le
+        // test du superviseur (GraderNonceWriteTest) l'exécute aussi avec le rustc de l'hôte de CI.
         String filler = """
                 use std::io::Write;
 

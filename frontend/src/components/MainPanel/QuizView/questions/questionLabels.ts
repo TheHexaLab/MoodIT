@@ -23,6 +23,8 @@ export interface QuestionLabels {
    * cours — le résultat n'est lu qu'une fois la tentative corrigée.
    */
   notEvaluated: string;
+  /** aria-label du diagnostic de plusieurs lignes d'un harnais en échec (bloc défilant). */
+  testDetailAria: (testName: string) => string;
   /** aria-label de l'éditeur de code (nom du langage). */
   codeAria: (language: string) => string;
   /** Libellé du bouton d'exécution (« play ») de l'éditeur de code. */
@@ -40,6 +42,7 @@ export const defaultQuestionLabels: QuestionLabels = {
   serverNote:
     "Les harnais de test sont exécutés côté serveur ; le détail n'est pas disponible ici.",
   notEvaluated: 'Non évalué : aucun verdict de test n’est disponible pour cette question.',
+  testDetailAria: (testName) => `Diagnostic du harnais « ${testName} »`,
   codeAria: (language) => `Éditeur de code (${language})`,
   runCode: 'Exécuter',
 };

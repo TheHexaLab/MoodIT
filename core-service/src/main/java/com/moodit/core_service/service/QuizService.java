@@ -485,7 +485,16 @@ public class QuizService {
     private record CodeVerificationTask(
             Integer questionId, String language, String code,
             List<Integer> testCaseIds, List<ExecutionClient.Harness> harnesses, Integer timeoutMs,
-            String startCode) {}
+            String startCode) {
+
+        /**
+         * Vrai si l'étudiant a écrit du code. Sinon (réponse absente, nulle ou blanche), rien
+         * n'est exécuté : ses harnais sont directement non réussis (cf. runCodeVerification).
+         */
+        boolean hasCode() {
+            return code != null && !code.isBlank();
+        }
+    }
 
     /** Contexte détaché d'une correction async : à qui pousser + quoi exécuter. */
     private record GradingContext(Integer userId, Integer quizId, List<CodeVerificationTask> tasks) {}
@@ -574,22 +583,35 @@ public class QuizService {
         }
 
         // Correction lancée APRÈS commit (l'entité pending doit être visible du job) : évènement
-        // transactionnel @AfterCommit, puis pool selon la présence de harnais (cf. QuizGradingListener).
-        eventPublisher.publishEvent(new AttemptSubmittedEvent(saved.getId(), needsSandbox(quiz)));
+        // transactionnel @AfterCommit, puis pool selon le code à exécuter (cf. QuizGradingListener).
+        eventPublisher.publishEvent(new AttemptSubmittedEvent(saved.getId(), needsSandbox(quiz, byQuestion)));
         return saved.getId();
     }
 
     /**
-     * Vrai si la correction passera par execution-service : au moins une question Code avec des
-     * harnais (même règle que {@link #buildCodeTasks}, qui ignore une question Code sans harnais).
+     * Vrai si la correction passera par execution-service : au moins une des tâches que
+     * {@link #buildCodeTasks} construira porte du code soumis. Une question Code sans harnais,
+     * sans réponse ou à la réponse vide n'est pas exécutée : elle ne justifie pas le pool du code.
      */
-    private boolean needsSandbox(Quiz quiz) {
-        for (Question question : sortedQuestions(quiz)) {
-            if ("coding".equals(slugFor(question)) && !orderedTestCases(question).isEmpty()) {
-                return true;
-            }
+    private boolean needsSandbox(Quiz quiz, Map<Integer, SubmittedAnswerDTO> byQuestion) {
+        return buildCodeTasks(quiz, byQuestion).stream().anyMatch(CodeVerificationTask::hasCode);
+    }
+
+    /** Même règle, depuis les réponses PERSISTÉES d'une tentative (relance, reprise au démarrage). */
+    private boolean needsSandbox(Attempt attempt) {
+        return needsSandbox(attempt.getQuiz(), submittedAnswers(attempt));
+    }
+
+    /** Réponses persistées d'une tentative, par id de question ({@link Submission#getContent()}). */
+    private Map<Integer, SubmittedAnswerDTO> submittedAnswers(Attempt attempt) {
+        Map<Integer, SubmittedAnswerDTO> byQuestion = new HashMap<>();
+        // Collection absente sur une entité neuve, pas encore relue (même garde que computeAttemptResult).
+        if (attempt.getSubmissions() == null) return byQuestion;
+        for (Submission s : attempt.getSubmissions()) {
+            byQuestion.put(s.getQuestion().getId(),
+                    deserializeAnswer(s.getContent(), s.getQuestion().getId()));
         }
-        return false;
+        return byQuestion;
     }
 
     /**
@@ -605,7 +627,7 @@ public class QuizService {
         readOnlyTx.setReadOnly(true);
         List<AttemptSubmittedEvent> pending = readOnlyTx.execute(status ->
                 attemptRepository.findByStatusOrderByIdAsc("pending").stream()
-                        .map(a -> new AttemptSubmittedEvent(a.getId(), needsSandbox(a.getQuiz())))
+                        .map(a -> new AttemptSubmittedEvent(a.getId(), needsSandbox(a)))
                         .toList());
         return pending == null ? List.of() : pending;
     }
@@ -844,7 +866,7 @@ public class QuizService {
                             + attempt.getUser().getFirstName() + " " + attempt.getUser().getLastName()
                             + " au quiz « " + quiz.getTitle() + " »",
                     AuditContext.ofChildOfCourse(quiz.getCourse()));
-            eventPublisher.publishEvent(new AttemptSubmittedEvent(attempt.getId(), needsSandbox(quiz)));
+            eventPublisher.publishEvent(new AttemptSubmittedEvent(attempt.getId(), needsSandbox(attempt)));
         });
     }
 
@@ -857,12 +879,8 @@ public class QuizService {
         // Plus en "pending" : une autre passe l'a déjà corrigée (cf. finalizeAttempt).
         if (attempt == null || !"pending".equals(attempt.getStatus())) return null;
         Quiz quiz = attempt.getQuiz();
-        Map<Integer, SubmittedAnswerDTO> byQuestion = new HashMap<>();
-        for (Submission s : attempt.getSubmissions()) {
-            byQuestion.put(s.getQuestion().getId(),
-                    deserializeAnswer(s.getContent(), s.getQuestion().getId()));
-        }
-        return new GradingContext(attempt.getUser().getId(), quiz.getId(), buildCodeTasks(quiz, byQuestion));
+        return new GradingContext(attempt.getUser().getId(), quiz.getId(),
+                buildCodeTasks(quiz, submittedAnswers(attempt)));
     }
 
     /**
@@ -910,6 +928,17 @@ public class QuizService {
     private Map<Integer, Map<Integer, Boolean>> runCodeVerification(List<CodeVerificationTask> tasks) {
         Map<Integer, Map<Integer, Boolean>> verdictsByQuestion = new HashMap<>();
         for (CodeVerificationTask task : tasks) {
+            if (!task.hasCode()) {
+                // Aucun code soumis (question laissée vide, ou passée en type Code après l'envoi) :
+                // pas de conteneur pour un code jamais écrit, et une panne d'execution-service ne
+                // peut pas renvoyer la tentative à revoir pour cette question. Tous ses harnais
+                // sont non réussis, verdicts persistés comme les autres par finalizeAttempt : la
+                // question s'affiche notée (0), et non « en cours ».
+                Map<Integer, Boolean> allFailed = new HashMap<>();
+                task.testCaseIds().forEach(id -> allFailed.put(id, false));
+                verdictsByQuestion.put(task.questionId(), allFailed);
+                continue;
+            }
             List<Boolean> verdicts =
                     executionClient.evaluate(task.language(), task.code(), task.harnesses(), task.timeoutMs(),
                             task.startCode());

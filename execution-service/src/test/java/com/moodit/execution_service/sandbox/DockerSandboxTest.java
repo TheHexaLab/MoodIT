@@ -814,8 +814,10 @@ class DockerSandboxTest {
         assertThat(hostConfig.getPidsLimit()).isEqualTo(512L);
         assertThat(hostConfig.getNanoCPUs()).isEqualTo(2_000_000_000L);
 
-        // Les trois SEULS points d'écriture de l'UID étudiant : bornés, nosuid, et noexec
-        // partout sauf /box (qui porte les binaires de test compilés).
+        // Les trois tmpfs, points d'écriture de l'UID étudiant : bornés, nosuid, et noexec
+        // partout sauf /box (qui porte les binaires de test compilés). Le quatrième point,
+        // /dev/mqueue (files POSIX), est monté par Docker : borné par l'ulimit msgqueue
+        // ci-dessous et vidé entre deux cas par le superviseur.
         assertThat(hostConfig.getTmpFs())
                 .containsOnlyKeys("/box", "/tmp", "/dev/shm")
                 // nr_inodes : `size=` ne borne que les octets, pas le NOMBRE de fichiers, dont
@@ -823,6 +825,13 @@ class DockerSandboxTest {
                 .containsEntry("/box", "rw,nosuid,exec,size=614m,nr_inodes=32768")
                 .containsEntry("/tmp", "rw,nosuid,noexec,size=61m,nr_inodes=4096")
                 .containsEntry("/dev/shm", "rw,nosuid,noexec,size=20m,nr_inodes=1024");
+
+        // Files de messages POSIX : RLIMIT_MSGQUEUE FIXÉ (soft = hard), pas hérité du démon.
+        assertThat(hostConfig.getUlimits()).singleElement().satisfies(u -> {
+            assertThat(u.getName()).isEqualTo("msgqueue");
+            assertThat(u.getSoftLong()).isEqualTo(819_200L);
+            assertThat(u.getHardLong()).isEqualTo(819_200L);
+        });
 
         // IPC System V : mémoire du cgroup HORS des tmpfs, qui survit à son créateur. Segments
         // détruits dès qu'ils ne sont plus attachés, aucune file de messages, aucun jeu de
@@ -863,7 +872,7 @@ class DockerSandboxTest {
                 .hasMessageContaining("au-delà de 6 octets");
         // Conteneur détruit dans les deux cas.
         org.mockito.Mockito.verify(remove, org.mockito.Mockito.times(2)).exec();
-        assertThat(DockerSandbox.LOG_CAP_BYTES).isEqualTo(16 * 1024 * 1024);
+        assertThat(DockerSandbox.LOG_CAP_BYTES).isEqualTo(32 * 1024 * 1024);
     }
 
     @Test

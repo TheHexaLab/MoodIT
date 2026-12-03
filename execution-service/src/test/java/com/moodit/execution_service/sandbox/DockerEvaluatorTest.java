@@ -761,6 +761,30 @@ class DockerEvaluatorTest {
     }
 
     @Test
+    void log_cap_covers_the_worst_legitimate_exec_output() throws java.io.IOException {
+        // Le JSON du mode exec porte QUATRE sorties (compile/run × stdout/stderr). Chacune : au
+        // plus B octets lus (read_capped, EXEC_OUTPUT_CAP), puis au plus J caractères une fois
+        // échappée (bound_json, EXEC_JSON_CAP). Un octet lu devient au plus un caractère : de
+        // contrôle (6 caractères et 6 octets échappés) ou U+FFFD (1 caractère, 3 octets). Pire
+        // mélange sous les deux bornes : a contrôles et B − a U+FFFD avec 6a + (B − a) = J, soit
+        // a = (J − B) / 5, et 6a + 3(B − a) octets. (Au-delà de J, bound_json ne garde que
+        // 2 × (J/12 − 64) caractères, au plus 6 octets chacun : moins.)
+        String supervisor = java.nio.file.Files.readString(
+                java.nio.file.Path.of("..", "docker", "runners", "common", "supervisor.py"));
+        long b = supervisorLong(supervisor, "EXEC_OUTPUT_CAP");
+        assertThat(supervisor).as("EXEC_JSON_CAP suit encore la forme attendue")
+                .containsPattern("(?m)^EXEC_JSON_CAP = 2 \\* EXEC_OUTPUT_CAP \\+ 1024\\s*$");
+        long j = 2 * b + 1024;
+        long a = (j - b) / 5;
+        long perOutput = 6 * a + 3 * (b - a);
+        // Marges : marqueurs de troncature et enveloppe du JSON (clés, codes), 64 Kio.
+        long worstJson = 4 * perOutput + 64 * 1024;
+        assertThat((long) DockerSandbox.LOG_CAP_BYTES)
+                .as("pire JSON exec légitime : %d octets", worstJson)
+                .isGreaterThanOrEqualTo(worstJson);
+    }
+
+    @Test
     void no_dockerfile_leaves_a_dangling_continuation() throws java.io.IOException {
         // Un `\` en fin de ligne suivi d'une ligne VIDE fait avaler l'instruction suivante par
         // le RUN en cours. L'image ne se construit plus, et le message d'erreur accuse la

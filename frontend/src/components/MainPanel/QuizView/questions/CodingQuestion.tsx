@@ -115,7 +115,21 @@ function TestResults({
             </span>
             {/* Diagnostic du serveur (« Tester » seulement) : sans lui, un harnais refusé ne
                 montrait qu'une croix, sans dire quelle forme écrire. */}
-            {!t.passed && t.detail && <pre className={styles.testDetail}>{t.detail}</pre>}
+            {!t.passed && t.detail && (t.detail.includes('\n') ? (
+              // Sortie de plusieurs lignes (compilateur) : jamais enroulée, pour garder les repères
+              // « ^~~ » sous leurs colonnes ; le bloc défile, donc il est focalisable au clavier.
+              <pre
+                className={[styles.testDetail, styles.testDetailOutput].join(' ')}
+                tabIndex={0}
+                role="region"
+                aria-label={labels.testDetailAria(t.name)}
+              >
+                {t.detail}
+              </pre>
+            ) : (
+              // Phrase d'une ligne (refus d'un harnais, nom réservé) : enroulée aux espaces.
+              <pre className={styles.testDetail}>{t.detail}</pre>
+            ))}
           </div>
         ))}
       </div>

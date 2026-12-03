@@ -3041,11 +3041,11 @@ class GraderNonceWriteTest(unittest.TestCase):
                                 r"\s*return 0;$")
 
     def test_graders_exit_zero_when_stderr_is_full(self):
-        # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Ne s'exécute que là
-        # où rustc ou mcs/mono sont présents (fichier monté dans un conteneur runner, à la main) :
-        # la CI lance ce fichier sur l'HÔTE, où ils manquent, et l'ignore. La vraie couverture
-        # en CI est le test d'intégration Java de RunnerSandboxIntegrationTest (noteurs réels,
-        # /box plein).
+        # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Chaque partie ne
+        # s'exécute que si son compilateur est présent : la CI lance ce fichier sur l'HÔTE, qui a
+        # rustc (partie Rust exécutée) mais pas mcs/mono (partie C# ignorée). La partie C# est
+        # couverte en CI par RunnerSandboxIntegrationTest.full_workspace_is_named_as_the_cause_in_csharp
+        # (noteur réel, /box plein), comme la Rust par son pendant _in_rust.
         checks = []
         if shutil.which("rustc"):
             checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),

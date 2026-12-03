@@ -355,7 +355,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         }
 
         @Test
-        @DisplayName("Question Code avec harnais → évènement marqué needsSandbox (pool du code)")
+        @DisplayName("Question Code avec harnais et code soumis → évènement marqué needsSandbox (pool du code)")
         void codeQuestionWithHarness_needsSandbox() {
             testCase(codeQ, 90, "cas", 1);
             when(quizRepository.findById(4)).thenReturn(Optional.of(quiz));
@@ -366,11 +366,32 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
                 return a;
             });
 
-            service.submitQuiz(4, body(), EMAIL);
+            // Du code est soumis : il faudra l'exécuter. Ce test envoyait auparavant une réponse
+            // vide, qui ne passe plus par execution-service (cf. le test suivant).
+            service.submitQuiz(4, body(SubmittedAnswerDTO.builder().questionId(11).code("print(1)").build()),
+                    EMAIL);
 
             ArgumentCaptor<AttemptSubmittedEvent> event = ArgumentCaptor.forClass(AttemptSubmittedEvent.class);
             verify(eventPublisher).publishEvent(event.capture());
             assertThat(event.getValue()).isEqualTo(new AttemptSubmittedEvent(57, true));
+        }
+
+        @Test
+        @DisplayName("Question Code avec harnais laissée vide → pas de sandbox (rien à exécuter)")
+        void emptyCodeQuestion_noSandbox() {
+            testCase(codeQ, 90, "cas", 1);
+            when(quizRepository.findById(4)).thenReturn(Optional.of(quiz));
+            when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(eva));
+            when(attemptRepository.saveAndFlush(any(Attempt.class))).thenAnswer(inv -> inv.getArgument(0));
+
+            // Code blanc : ses harnais seront non réussis sans conteneur, la correction reste
+            // sur le pool rapide au lieu d'attendre derrière les corrections compilées.
+            service.submitQuiz(4, body(SubmittedAnswerDTO.builder().questionId(11).code("  \n").build()),
+                    EMAIL);
+
+            ArgumentCaptor<AttemptSubmittedEvent> event = ArgumentCaptor.forClass(AttemptSubmittedEvent.class);
+            verify(eventPublisher).publishEvent(event.capture());
+            assertThat(event.getValue().needsSandbox()).isFalse();
         }
 
         @Test
@@ -613,6 +634,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             addedQ.setLanguage(language(3, "java"));
             testCase(addedQ, 41, "cas ajouté", 1);
             quiz.getQuestions().add(addedQ);
+            attempt.setRegrade(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), any(), any()))
                     .thenReturn(List.of(true, true));
@@ -623,6 +645,69 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
             verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
             assertThat(attempt.getStatus()).isEqualTo("done");
+            assertThat(attempt.isRegrade()).isFalse();
+        }
+
+        @Test
+        @DisplayName("Question à choix passée en Code après l'envoi (relance) → non exécutée, harnais non réussis persistés, tentative notée")
+        void questionTurnedIntoCodeAfterSubmission_failsWithoutExecution() {
+            // La question 21 a reçu une réponse à choix (Submission sans code) ; l'enseignant l'a
+            // passée en type Code, avec des harnais, avant de relancer la correction.
+            Question turnedQ = quiz.getQuestions().get(1);
+            turnedQ.setQType(type(2100, CODE));
+            turnedQ.setLanguage(language(3, "java"));
+            TestCase tcTurned = testCase(turnedQ, 41, "cas ajouté", 1);
+            attempt.setRegrade(true);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), any(), any()))
+                    .thenReturn(List.of(true, true));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            // Aucun conteneur pour un code jamais écrit : seule la question 20 est exécutée.
+            verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
+            verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
+            ArgumentCaptor<SubmissionTestCase> verdicts = ArgumentCaptor.forClass(SubmissionTestCase.class);
+            verify(submissionTestCaseRepository, times(3)).save(verdicts.capture());
+            SubmissionTestCase turnedVerdict = verdicts.getAllValues().stream()
+                    .filter(v -> v.getTestCase() == tcTurned).findFirst().orElseThrow();
+            assertThat(turnedVerdict.getPassed()).isFalse();
+            assertThat(turnedVerdict.getSubmission().getQuestion()).isSameAs(turnedQ);
+            assertThat(attempt.getStatus()).isEqualTo("done");
+            assertThat(attempt.isRegrade()).isFalse();
+            verify(realtimePublisher).quizAttemptGraded(3L, 4L, ATTEMPT_ID);
+        }
+
+        @Test
+        @DisplayName("Question Code laissée vide à la soumission → aucun conteneur, harnais non réussis, résultat noté et non « en cours »")
+        void emptyCodeAnswer_failsWithoutExecution() {
+            Submission emptyCode = submission(codeQ, null);
+            Attempt emptyAttempt = attempt(ATTEMPT_ID, quiz, eva, 1, "pending", emptyCode);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(emptyAttempt));
+            // Comme en base : le verdict enregistré est relu avec sa soumission.
+            when(submissionTestCaseRepository.save(any(SubmissionTestCase.class))).thenAnswer(inv -> {
+                SubmissionTestCase v = inv.getArgument(0);
+                v.getSubmission().getTestCaseResults().add(v);
+                return v;
+            });
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            verifyNoInteractions(executionClient);
+            ArgumentCaptor<SubmissionTestCase> verdicts = ArgumentCaptor.forClass(SubmissionTestCase.class);
+            verify(submissionTestCaseRepository, times(2)).save(verdicts.capture());
+            assertThat(verdicts.getAllValues()).extracting(SubmissionTestCase::getTestCase)
+                    .containsExactly(tcA, tcB);
+            assertThat(verdicts.getAllValues()).extracting(SubmissionTestCase::getPassed)
+                    .containsExactly(false, false);
+            assertThat(emptyAttempt.getStatus()).isEqualTo("done");
+
+            // Lecture du résultat : la question Code est notée 0 avec ses harnais, pas « en cours ».
+            when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(eva));
+            when(attemptRepository.findByIdAndUser_Id(ATTEMPT_ID, 3)).thenReturn(Optional.of(emptyAttempt));
+            var codeResult = service.getAttemptResult(ATTEMPT_ID, EMAIL).getQuestions().get(0);
+            assertThat(codeResult.getTests()).hasSize(2);
+            assertThat(codeResult.getEarned()).isZero();
         }
 
         @Test
@@ -1186,6 +1271,22 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             ArgumentCaptor<String> summary = ArgumentCaptor.forClass(String.class);
             verify(auditLogService).record(eq("QUIZ_REGRADE"), eq("QUIZ"), eq(4), summary.capture(), any());
             assertThat(summary.getValue()).contains("tentative 2").contains("Éva Test").contains("Quiz 4");
+        }
+
+        @Test
+        @DisplayName("Relance sans aucun code à exécuter → pool rapide, pas l'executor sandbox")
+        void regrade_withoutSubmittedCode_noSandbox() {
+            // Même quiz (question Code avec harnais), mais la réponse Code de la tentative est
+            // vide : rien ne partira vers execution-service.
+            Question q = quiz.getQuestions().get(0);
+            Question codeQ = quiz.getQuestions().get(1);
+            Attempt noCode = attempt(81, quiz, eva, 2, QuizService.REVIEW, submission(q, choice(10, 1)),
+                    submission(codeQ, SubmittedAnswerDTO.builder().questionId(11).code("").build()));
+            when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(noCode));
+
+            service.regradeAttempt(4, 81);
+
+            verify(eventPublisher).publishEvent(new AttemptSubmittedEvent(81, false));
         }
 
         @Test

@@ -12,6 +12,7 @@ import com.github.dockerjava.api.model.Frame;
 import com.github.dockerjava.api.model.HostConfig;
 import com.github.dockerjava.api.model.LogConfig;
 import com.github.dockerjava.api.model.StreamType;
+import com.github.dockerjava.api.model.Ulimit;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
 import com.github.dockerjava.zerodep.ZerodepDockerHttpClient;
@@ -173,29 +174,46 @@ public class DockerSandbox {
      * <p>Contrepartie : une mémoire qui ne serait JAMAIS rendue (objet qui survit à son créateur)
      * bloquerait l'OOM au lieu de tuer le conteneur, jusqu'au mur. Ces objets sont bornés
      * ailleurs (tmpfs en taille et en inodes, IPC System V fermée, files POSIX de /dev/mqueue
-     * bornées par RLIMIT_MSGQUEUE — ~800 Ko par UID — et vidées entre deux cas) : ensemble, ils tiennent sous la
-     * mémoire du conteneur, ce que vérifie {@code RunnerSandboxIntegrationTest}.
+     * bornées par RLIMIT_MSGQUEUE — {@link #MSGQUEUE_BYTES}, fixé ici dans le HostConfig — et
+     * vidées entre deux cas) : ensemble, ils tiennent sous la mémoire du conteneur, ce que
+     * vérifie {@code RunnerSandboxIntegrationTest}.
      */
     static final int SUPERVISOR_OOM_SCORE_ADJ = -1000;
 
     /**
-     * Plafond de CHAQUE flux des journaux relus (stdout = JSON du superviseur, stderr). Le
-     * superviseur borne déjà ses sorties bien en dessous ; ce plafond empêche qu'une régression
-     * de son côté ne devienne un épuisement du tas du service, qui lit ces journaux en mémoire.
+     * RLIMIT_MSGQUEUE du conteneur (octets de files de messages POSIX par UID réel, soft = hard) :
+     * la valeur par défaut du noyau, 800 Kio, mais FIXÉE ici plutôt qu'héritée du démon — une
+     * configuration d'hôte qui la relèverait rendait à nouveau les files de /dev/mqueue (hors
+     * tmpfs, comptées dans le cgroup) assez grosses pour pousser l'OOM vers le superviseur. Avec
+     * les attributs par défaut (10 messages de 8 Kio), une dizaine de files par UID.
      */
-    static final int LOG_CAP_BYTES = 16 * 1024 * 1024;
+    static final long MSGQUEUE_BYTES = 819_200;
+
+    /**
+     * Plafond de CHAQUE flux des journaux relus (stdout = JSON du superviseur, stderr) ; il
+     * empêche qu'une régression du superviseur ne devienne un épuisement du tas du service, qui
+     * lit ces journaux en mémoire. Il doit couvrir le pire cas LÉGITIME : le JSON du mode exec
+     * porte QUATRE sorties (compile et run, stdout et stderr). Chacune est lue à 1,2 Mo au plus
+     * ({@code EXEC_OUTPUT_CAP}) puis bornée à 2,4 M caractères échappés ({@code bound_json}) ; le
+     * pire mélange — caractères de contrôle (1 octet lu, 6 écrits) et U+FFFD (1 octet lu, 3
+     * écrits) — donne 4,32 Mo par sortie, 17,3 Mo pour le JSON. À 16 Mio, un « Exécuter » à la
+     * compilation bavarde dépassait le plafond : 502 « sans verdict ». 32 Mio laissent la marge
+     * (vérifié contre supervisor.py par DockerEvaluatorTest) ; en mémoire, le pire cas légitime
+     * reste ~17 Mo d'octets par exécution.
+     */
+    static final int LOG_CAP_BYTES = 32 * 1024 * 1024;
 
     /**
      * Options du pilote json-file, FIXÉES par conteneur : elles priment sur les log-opts du démon,
      * qui ne complète que les clés absentes. Un seul fichier (rien n'est perdu par rotation) de
      * 128 Mo au plus, et l'écriture BLOQUANTE : en {@code non-blocking}, réglage courant d'un
      * démon, Docker jette des messages quand son tampon est plein et le verdict relu est troué.
-     * Taille : le superviseur borne ce qu'il émet (1,2 Mo d'octets LUS par flux en mode exec,
-     * jusqu'à ~4,3 Mo une fois décodés et échappés — mélange de caractères de contrôle, 6 octets,
-     * et de U+FFFD, 3 octets, sous le plafond en caractères de bound_json ; 64 Kio par cas
-     * en notation, cas plafonnés à 100 : quelques Mio), et l'enveloppe du pilote multiplie au
-     * pire par 6 (un caractère de contrôle ou {@code <} devient un échappement Unicode de six
-     * caractères) ; 128 Mo laisse
+     * Taille : le superviseur borne ce qu'il émet (en mode exec, QUATRE sorties de 1,2 Mo
+     * d'octets LUS, jusqu'à 4,32 Mo chacune une fois décodées et échappées — mélange de
+     * caractères de contrôle, 6 octets, et de U+FFFD, 3 octets, sous le plafond en caractères de
+     * bound_json —, soit 17,3 Mo ; 64 Kio par cas en notation, cas plafonnés à 100 : quelques
+     * Mio), et l'enveloppe du pilote multiplie au pire par 6 (un caractère de contrôle ou
+     * {@code <} devient un échappement Unicode de six caractères) ; 128 Mo laisse
      * la marge. Une régression du superviseur au-delà de {@link #LOG_CAP_BYTES} par flux reste
      * vue par le plafond de lecture.
      */
@@ -638,6 +656,9 @@ public class DockerSandbox {
                     // IPC System V : mémoire comptée dans le cgroup mais HORS des tmpfs bornés,
                     // et qui survit au processus qui l'a créée (cf. IPC_SYSCTLS).
                     .withSysctls(IPC_SYSCTLS)
+                    // Files de messages POSIX (/dev/mqueue, montée par Docker) : borne FIXÉE,
+                    // pas héritée du démon (cf. MSGQUEUE_BYTES).
+                    .withUlimits(List.of(new Ulimit("msgqueue", MSGQUEUE_BYTES, MSGQUEUE_BYTES)))
                     // Capacités : on retire TOUT puis on rend le strict nécessaire au superviseur
                     // root — chown/droits sur les fichiers du job (CHOWN, FOWNER, DAC_OVERRIDE),
                     // bascule vers les UID du couple noteur/étudiant (SETUID, SETGID) et

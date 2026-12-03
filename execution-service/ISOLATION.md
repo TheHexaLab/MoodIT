@@ -149,7 +149,7 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
   614/61/20 Mo avec le 1 Go de la prod) et comptés dedans, et bornés aussi en nombre de fichiers
   (`nr_inodes` : 32 768 / 4 096 / 1 024, cf. `DockerSandbox.BOX_INODES` — un fichier vide coûte de
   la mémoire noyau que la taille du tmpfs ne compte pas), plus les files POSIX de `/dev/mqueue`
-  (montée d'office par Docker, bornée par `RLIMIT_MSGQUEUE`, vidée entre deux cas) — les
+  (montée d'office par Docker, bornée par `RLIMIT_MSGQUEUE` — 800 Kio par UID, fixés par `DockerSandbox` dans le HostConfig plutôt qu'hérités du démon —, vidée entre deux cas) — les
   images verrouillent leurs répertoires monde-inscriptibles (`/var/tmp`, `/go`, cargo…), le disque
   de l'hôte est donc hors d'atteinte du code étudiant — toutes les capacités retirées sauf le
   minimum du superviseur (chown/droits, setuid étudiant, kill, et `SYS_RESOURCE` pour l'ordre
