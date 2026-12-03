@@ -3,11 +3,13 @@ package com.moodit.core_service.service;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
@@ -29,6 +31,8 @@ import org.springframework.transaction.event.TransactionalEventListener;
  * (QuizService#abandonGrading : supprimée, ou gardée « à revoir » selon les règles de failGrading —
  * relance par l'enseignant, ou plafond atteint sur un échec sans verdict ou sur un quiz sans reprise ;
  * {@code quiz:attempt-failed} poussé) : sans cela elle resterait {@code "pending"} pour toujours et l'index {@code uq_attempt_pending} bloquerait toute resoumission.
+ * Un refus d'executor ARRÊTÉ (arrêt de core) n'abandonne rien : la tentative reste pending, et la
+ * reprise au démarrage la corrige.
  *
  * <p>Les files des executors vivent en mémoire : un arrêt de core perd les corrections en attente
  * ou en cours. Au démarrage, les tentatives restées {@code "pending"} en BD sont donc remises en
@@ -156,7 +160,14 @@ public class QuizGradingListener {
       });
       scheduled = true;
     } catch (RejectedExecutionException e) {
-      quizService.abandonGrading(attemptId, e);
+      if (isShutDown(executor)) {
+        // Refus d'un executor ARRÊTÉ (arrêt de core), pas d'une file pleine : rien n'a été corrigé,
+        // la tentative reste pending et la reprise au démarrage la corrigera. L'abandonner la
+        // supprimerait, ou la mettrait « à revoir », sans correction.
+        log.warn("Tentative {} non planifiée, executor arrêté : reprise au démarrage", attemptId);
+      } else {
+        quizService.abandonGrading(attemptId, e);
+      }
     } finally {
       if (!scheduled) {
         finish(attemptId);
@@ -165,14 +176,35 @@ public class QuizGradingListener {
   }
 
   /**
+   * L'executor est-il arrêté ? Les deux beans de {@code AsyncConfig} sont des
+   * {@link ThreadPoolTaskExecutor} ; un {@link ExecutorService} est aussi reconnu. Tout autre
+   * executor est supposé actif : son refus reste traité comme une file pleine.
+   */
+  private static boolean isShutDown(Executor executor) {
+    if (executor instanceof ThreadPoolTaskExecutor taskExecutor) {
+      try {
+        return taskExecutor.getThreadPoolExecutor().isShutdown();
+      } catch (IllegalStateException notInitialized) {
+        return false;
+      }
+    }
+    return executor instanceof ExecutorService service && service.isShutdown();
+  }
+
+  /**
    * Fin d'une passe : libère l'id, ou, si un envoi est arrivé pendant la passe, le garde en cours et
    * relance une passe (une seule, quel que soit le nombre d'envois reçus). La décision se prend
    * dans le même {@code compute} que l'enregistrement d'une demande : aucune ne peut se perdre.
+   *
+   * <p>Exception : un fil INTERROMPU (arrêt de core, {@code shutdownNow} ; la passe s'est terminée
+   * sur {@code GradingInterruptedException}) ne relance rien. L'id est libéré et la tentative reste
+   * pending pour la reprise au démarrage : l'executor arrêté refuserait la nouvelle passe.
    */
   private void finish(Integer attemptId) {
+    boolean stopping = Thread.currentThread().isInterrupted();
     AttemptSubmittedEvent[] rerun = {null};
     inFlight.compute(attemptId, (id, current) -> {
-      if (current == null || current.rerun() == null) {
+      if (current == null || current.rerun() == null || stopping) {
         return null;
       }
       rerun[0] = current.rerun();

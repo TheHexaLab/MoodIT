@@ -158,14 +158,19 @@ class QuizGradingListenerTest {
   @Test
   @DisplayName("Même tentative renvoyée pendant sa correction (reprise au démarrage, relance) → jamais deux passes à la fois, puis UNE seule nouvelle passe à la fin de la première")
   void duplicateDispatch_whileGrading_rerunsOnceAfter() throws Exception {
-    ExecutorService realPool = Executors.newFixedThreadPool(2);
+    // Deux pools réels distincts, reconnus au nom de leur fil : la passe refaite doit partir sur
+    // le pool du DERNIER envoi reçu pendant la première passe.
+    ExecutorService quickPool = Executors.newSingleThreadExecutor(r -> new Thread(r, "rapide"));
+    ExecutorService codePool = Executors.newSingleThreadExecutor(r -> new Thread(r, "code"));
+    List<String> pools = java.util.Collections.synchronizedList(new ArrayList<>());
     AtomicInteger running = new AtomicInteger();
     AtomicInteger maxRunning = new AtomicInteger();
     try {
-      QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
+      QuizGradingListener racing = new QuizGradingListener(quizService, quickPool, codePool);
       CountDownLatch started = new CountDownLatch(1);
       CountDownLatch release = new CountDownLatch(1);
       doAnswer(inv -> {
+            pools.add(Thread.currentThread().getName());
             maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
             try {
               started.countDown();
@@ -191,14 +196,116 @@ class QuizGradingListenerTest {
       // appelée avant d'arrêter le pool (un shutdown immédiat la ferait refuser).
       verify(quizService, org.mockito.Mockito.timeout(10_000).times(2)).gradeAttempt(5);
     } finally {
-      realPool.shutdown();
-      assertThat(realPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+      quickPool.shutdown();
+      codePool.shutdown();
+      assertThat(quickPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+      assertThat(codePool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
 
     // Deux envois pendant la passe → UNE seule passe de plus, jamais en parallèle de la première.
     verify(quizService, times(2)).gradeAttempt(5);
     assertThat(maxRunning.get()).isEqualTo(1);
+    // Première passe : (5, false) → pool rapide. Passe refaite : dernier envoi (5, true) → code.
+    assertThat(pools).containsExactly("rapide", "code");
     verify(quizService, never()).abandonGrading(any(), any());
+  }
+
+  @Test
+  @DisplayName("Passe interrompue (arrêt de core) avec un envoi « à refaire » → aucune nouvelle passe, aucun abandon, id libéré")
+  void interruptedPass_withRerun_doesNotRerunNorAbandon() throws Exception {
+    ExecutorService realPool = Executors.newSingleThreadExecutor();
+    try {
+      QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
+      CountDownLatch started = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      AtomicInteger calls = new AtomicInteger();
+      doAnswer(inv -> {
+            if (calls.incrementAndGet() == 1) {
+              started.countDown();
+              assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+              // Comme gradeAttempt sur GradingInterruptedException : la passe se termine
+              // normalement, le fil reste marqué interrompu (ExecutionClient le remet).
+              Thread.currentThread().interrupt();
+            }
+            return null;
+          })
+          .when(quizService)
+          .gradeAttempt(5);
+
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false));
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false)); // noté « à refaire »
+      release.countDown();
+      // Fil unique : cette tâche ne passe qu'une fois la première (et son finish) terminée.
+      realPool.submit(() -> {}).get(10, TimeUnit.SECONDS);
+
+      verify(quizService, times(1)).gradeAttempt(5);
+      verify(quizService, never()).abandonGrading(any(), any());
+
+      // Id libéré : un nouvel envoi repart.
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false));
+      verify(quizService, org.mockito.Mockito.timeout(10_000).times(2)).gradeAttempt(5);
+    } finally {
+      realPool.shutdownNow();
+      assertThat(realPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  @DisplayName("Arrêt réel (shutdownNow) pendant une passe avec un envoi « à refaire » → aucun abandon")
+  void shutdownNowDuringPass_withRerun_noAbandon() throws Exception {
+    ExecutorService realPool = Executors.newSingleThreadExecutor();
+    QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
+    CountDownLatch started = new CountDownLatch(1);
+    doAnswer(inv -> {
+          started.countDown();
+          try {
+            new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+          } catch (InterruptedException e) {
+            // Comme ExecutionClient : le marqueur est remis, la passe se termine.
+            Thread.currentThread().interrupt();
+          }
+          return null;
+        })
+        .when(quizService)
+        .gradeAttempt(5);
+
+    racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false));
+    assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+    racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false));
+    realPool.shutdownNow();
+    assertThat(realPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+
+    verify(quizService, times(1)).gradeAttempt(5);
+    verify(quizService, never()).abandonGrading(any(), any());
+  }
+
+  @Test
+  @DisplayName("Executor arrêté (shutdown réel) qui refuse un envoi → aucun abandon, la tentative reste pending")
+  void shutDownExecutorService_rejects_noAbandon() {
+    ExecutorService stopped = Executors.newSingleThreadExecutor();
+    stopped.shutdown();
+    QuizGradingListener stopping = new QuizGradingListener(quizService, stopped, stopped);
+
+    stopping.onAttemptSubmitted(new AttemptSubmittedEvent(9, false));
+
+    verify(quizService, never()).abandonGrading(any(), any());
+    verify(quizService, never()).gradeAttempt(any());
+  }
+
+  @Test
+  @DisplayName("ThreadPoolTaskExecutor arrêté (beans d'AsyncConfig) qui refuse un envoi → aucun abandon")
+  void shutDownTaskExecutor_rejects_noAbandon() {
+    org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor stopped =
+        new org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor();
+    stopped.initialize();
+    stopped.shutdown();
+    QuizGradingListener stopping = new QuizGradingListener(quizService, stopped, stopped);
+
+    stopping.onAttemptSubmitted(new AttemptSubmittedEvent(10, true));
+
+    verify(quizService, never()).abandonGrading(any(), any());
+    verify(quizService, never()).gradeAttempt(any());
   }
 
   @Test

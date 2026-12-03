@@ -25,7 +25,8 @@ Modèle de confiance :
 
 Deux MODES (job.json) :
   - « evaluate » (défaut) : notation des langages COMPILÉS décrite ci-dessus
-    (/box/cases/<i>/src/… ; résultats alignés sur l'ordre des cas + événements).
+    (/box/cases/<i>/src/…, renommés aussitôt sous un nom aléatoire, cf. hide_case_dirs ;
+    résultats alignés sur l'ordre des cas + événements).
   - « exec » : exécution GÉNÉRIQUE d'un programme assemblé (/box/src/…) — reprend le rôle de
     Piston pour les interprétés/SQL/vues (programmes RPC 2-processus à nonce, inchangés) et pour
     le bouton « Exécuter » de tous les langages. Tout y tourne sous l'UID étudiant (le noteur
@@ -48,6 +49,7 @@ import hashlib
 import json
 import os
 import random
+import secrets
 import re
 # `resource` est POSIX : absent sous Windows, l environnement de dev du projet. Les
 # fonctions qui posent des rlimits ne tournent que DANS le conteneur (Linux) ; proteger
@@ -609,7 +611,9 @@ def canary_verdict(cases, outcomes):
          d'accusation et le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
          hôte chargé, il expire (limite d'une seconde possible) ou meurt de l'OOM du cgroup
          pendant qu'un cas réel passe, et la soumission honnête était accusée. Le code soumis
-         ne distinguant pas le canari « pass » du canari « fail », un gel VOLONTAIRE les gèle
+         ne distinguant pas le canari « pass » du canari « fail » (ordre d'exécution mélangé,
+         dossiers de cas aux noms aléatoires dans un cases/ non listable : hide_case_dirs),
+         un gel VOLONTAIRE les gèle
          tous les deux — et un canari « fail » gelé ne confirme rien : la détection du gel
          sélectif (les deux canaris gelés, un cas réel vert) est conservée. Si l'autre n'a
          pas été JUGÉ (sauté faute de budget ou d'espace, avant ou après avoir tourné — sortie
@@ -1937,11 +1941,14 @@ TOKENS = {}
 def redact_tokens(detail):
     """Retire TOUT jeton du détail renvoyé à l'appelant. FONCTION PURE (testée).
 
-    Le détail est construit à partir des premières lignes de la sortie du cas : quand le
-    verdict échoue tôt, la ligne `[MOODIT] jeton=… code=…` s'y retrouvait telle quelle et
-    repartait vers core (journaux, détail affiché au prof). Un jeton ne vaut que pour SON cas
-    et SON conteneur, donc l'exposition est bornée — mais un secret de notation n'a rien à
-    faire dans un message, et les détails pourraient un jour être montrés à l'étudiant."""
+    Le nonce n'est écrit QUE dans la source du noteur et sur son stderr (grader.err), que le
+    verdict lit sans le recopier dans le détail. Le seul chemin réel par lequel il atteint un
+    détail est le diagnostic de COMPILATION du noteur (harness_build_failure, relu sur cc.err ou
+    nc.err) : javac, rustc ou gcc citent la ligne fautive, et c'est parfois celle qui imprime le
+    nonce. Ce détail repart vers core (journaux, détail affiché au prof). Un nonce ne vaut que
+    pour SON cas et SON conteneur, donc l'exposition est bornée — mais un secret de notation
+    n'a rien à faire dans un message, et les détails pourraient un jour être montrés à
+    l'étudiant."""
     if not detail:
         return detail
     cleaned = detail
@@ -1949,6 +1956,37 @@ def redact_tokens(detail):
         if token:
             cleaned = cleaned.replace(token, "…")
     return cleaned
+
+
+# Dossier de chaque cas, par INDEX : un nom ALÉATOIRE (hide_case_dirs). Déposés par
+# execution-service sous cases/<index>, les dossiers révélaient l'index au code soumis — son
+# cwd, et `ls /box/cases` —, or HarnessProjects place toujours le canari « pass » en N et le
+# « fail » en N+1 : au premier cas, le code soumis savait quel dossier était le canari « pass »
+# et pouvait le geler SEUL (verdict « indetermines », jamais « incoherents »), rendant inutile
+# le mélange de l'ordre d'exécution.
+CASE_DIRS = {}
+CASES_ROOT_MODE = 0o711     # traversable, NON listable par l'UID étudiant
+
+
+def case_dir_of(index):
+    """Dossier du cas `index` : son nom aléatoire une fois hide_case_dirs passé (repli sur
+    cases/<index> pour les appels hors job complet, tests unitaires)."""
+    return CASE_DIRS.get(index) or os.path.join(BOX, "cases", str(index))
+
+
+def hide_case_dirs(cases):
+    """Renomme chaque cases/<index> déposé par execution-service en cases/<jeton aléatoire>,
+    garde la correspondance dans CASE_DIRS (superviseur seulement), et rend cases/ non listable
+    (0711, root). Le cwd d'un cas ne révèle donc plus son index, et la liste des dossiers n'est
+    plus lisible. Testée."""
+    root = os.path.join(BOX, "cases")
+    for case in cases:
+        index = case["index"]
+        hidden = os.path.join(root, secrets.token_hex(16))
+        os.rename(os.path.join(root, str(index)), hidden)
+        CASE_DIRS[index] = hidden
+    os.chown(root, 0, 0)
+    os.chmod(root, CASES_ROOT_MODE)
 
 
 def prep_run(case_dir, src):
@@ -1965,7 +2003,8 @@ def prep_run(case_dir, src):
         if os.path.isdir(cache) and not os.path.islink(cache):
             lock_sources(cache)
     os.chmod(case_dir, 0o755)
-    os.chmod(os.path.join(BOX, "cases"), 0o755)
+    # Traversable seulement : listable, il révélait les dossiers des autres cas (cf. CASE_DIRS).
+    os.chmod(os.path.join(BOX, "cases"), CASES_ROOT_MODE)
     student_dir(case_dir, "work")
 
 
@@ -7799,7 +7838,7 @@ def execute_case(language, case, timeout_s):
     # précédent ne doit pas désarmer la détection ici).
     global EXIT_STATE
     EXIT_STATE = ExitState(case["index"])
-    case_dir = os.path.join(BOX, "cases", str(case["index"]))
+    case_dir = case_dir_of(case["index"])
     runner = RUNNERS[language]
     env = base_env(case_dir)
     os.makedirs(env["HOME"], exist_ok=True)
@@ -8090,7 +8129,7 @@ def after_case_cleanup(language, case):
     # suivants ne compilaient plus, canaris inclus, et la soumission — honnête mais boguée —
     # était étiquetée « falsification probable ». Seule exception : le GOCACHE étudiant (Go
     # seulement, hors cases/), gardé d'un cas à l'autre (voir reset_go_student_dirs).
-    remove_tree(os.path.join(BOX, "cases", str(case["index"])))
+    remove_tree(case_dir_of(case["index"]))
 
 
 def main():
@@ -8148,8 +8187,10 @@ def main():
     # compile dans SON programme — celui où aucun code soumis ne tourne. Un code soumis ne peut
     # donc pas le lire, et ne peut pas produire la seule chose qui vaut réussite.
     rng = random.SystemRandom()
+    # Noms de dossiers IMPRÉVISIBLES avant tout le reste (cf. CASE_DIRS).
+    hide_case_dirs(cases)
     for case in cases:
-        case_dir = os.path.join(BOX, "cases", str(case["index"]))
+        case_dir = case_dir_of(case["index"])
         TOKENS[case["index"]] = str(rng.randrange(10**12, 10**13))
         subst = {}
         if case.get("canary") == "pass":
@@ -8165,7 +8206,7 @@ def main():
     # compris. root lit toujours a travers (il construit chaque noteur), le processus etudiant
     # recoit EACCES. Le verrou par cas reste, en defense en profondeur.
     for case in cases:
-        lock_src_dir(os.path.join(BOX, "cases", str(case["index"])))
+        lock_src_dir(case_dir_of(case["index"]))
     order = list(cases)
     rng.shuffle(order)
 

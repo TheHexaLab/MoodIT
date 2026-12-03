@@ -422,6 +422,12 @@ export function useQuizAttempt({
   // Attente d'une correction en cours (reconcilePending) : `submit` refuse un second envoi, qui
   // lancerait une seconde boucle, écraserait le marqueur et pourrait consommer le verdict.
   const waitingRef = useRef(false);
+  // Tentative ENREGISTRÉE côté serveur (attente conclue : `openSummary`), dont la vue n'a peut-être
+  // pas pu ouvrir le résumé (lecture du résultat en échec : on reste en passation). Son brouillon,
+  // effacé, ne doit pas être réécrit : au remontage, un quiz avec reprise rouvrait la passation
+  // avec les anciennes réponses, et un nouvel envoi créait une seconde tentative. Levée par
+  // `retry`, `reload` et un vrai renvoi.
+  const attemptRecordedRef = useRef(false);
   useEffect(() => {
     if (attemptOutcome && attemptOutcome.quizId === initialQuiz.id) {
       outcomeRef.current = attemptOutcome;
@@ -503,6 +509,7 @@ export function useQuizAttempt({
         // Charge le résultat corrigé d'une tentative et ouvre le résumé — ou, si elle attend
         // l'enseignant (#116), le message « à revoir » : elle n'a ni note ni corrigé.
         const openSummary = async (attemptId: number) => {
+          attemptRecordedRef.current = true;
           clearPending(quizId);
           clearDraft(quizId);
           const history = refresh ? await refresh(quizId) : [];
@@ -660,6 +667,8 @@ export function useQuizAttempt({
       const fetched = await fetchQuiz(initialQuiz.id);
       const history = fetchAttemptsRef.current ? await fetchAttemptsRef.current(initialQuiz.id) : [];
       if (!mountedRef.current) return;
+      // État relu du serveur (marqueur, historique, brouillon) : il fait foi.
+      attemptRecordedRef.current = false;
       setQuiz(fetched);
       setTouched(new Set());
       setCurrentIndex(0);
@@ -676,15 +685,19 @@ export function useQuizAttempt({
         // retoucher ses réponses depuis ; tant qu'il ne l'a pas fait, le brouillon est identique
         // aux réponses du marqueur (celles de l'envoi).
         const expired = (pending.submittedAt ?? 0) + RECONCILE_CEILING_MS <= Date.now();
-        const stored = expired || pending.attemptId == null ? readDraft(initialQuiz.id) : null;
-        const newerDraft = stored && !isPristineDraft(stored) ? stored : null;
-        setAnswers(mergeAnswers(fetched, newerDraft ? newerDraft.answers : pending.answers));
-        // Brouillon retenu : sa position et ses questions touchées aussi, comme la branche du
-        // brouillon plus bas (seules les réponses revenaient, la passation repartait de la 1re).
-        if (newerDraft) {
+        const stored = readDraft(initialQuiz.id);
+        const draft = stored && !isPristineDraft(stored) ? stored : null;
+        const draftAnswersWin = expired || pending.attemptId == null;
+        setAnswers(
+          mergeAnswers(fetched, draft && draftAnswersWin ? draft.answers : pending.answers)
+        );
+        // Brouillon non vierge, quel que soit le marqueur : sa position et ses questions touchées,
+        // comme la branche du brouillon plus bas (sinon la passation repartait de la 1re question,
+        // aucune marquée comme parcourue). Seules ses RÉPONSES dépendent du marqueur.
+        if (draft) {
           const ids = new Set((fetched.questions ?? []).map((q) => q.id));
-          setTouched(new Set(newerDraft.touched.filter((id) => ids.has(id))));
-          setCurrentIndex(clampIndex(newerDraft.currentIndex, fetched));
+          setTouched(new Set(draft.touched.filter((id) => ids.has(id))));
+          setCurrentIndex(clampIndex(draft.currentIndex, fetched));
         }
         setAttempts(history);
         setResult(null);
@@ -893,7 +906,9 @@ export function useQuizAttempt({
   // `clearDraft` et l'ouverture du résumé, réécrivait le brouillon effacé — et le retour sur un
   // quiz avec reprise rouvrait la passation avec les anciennes réponses au lieu du résumé.
   useEffect(() => {
-    if (!hydratedRef.current || phase !== 'taking' || reconciling) return;
+    if (!hydratedRef.current || phase !== 'taking' || reconciling || attemptRecordedRef.current) {
+      return;
+    }
     // Rien de saisi ni de parcouru : pas de brouillon (cf. isPristineDraft).
     if (touched.size === 0 && currentIndex === 0) return;
     // Clé = `initialQuiz.id` (l'id de la REQUÊTE, stable et identique à celui lu par `reload`).
@@ -1019,6 +1034,8 @@ export function useQuizAttempt({
       if (usingServer) {
         writePending(initialQuiz.id, { answers, attemptsBefore, knownAttemptIds, submittedAt });
       }
+      // Vrai (re)envoi : une nouvelle tentative est en jeu.
+      attemptRecordedRef.current = false;
       if (onSubmitQuiz) {
         // Mode serveur ASYNCHRONE : le POST enregistre la tentative (202 + id) et rend la main ;
         // la correction (sandbox) tourne en tâche de fond. On attend le résultat via le push WS
@@ -1144,6 +1161,7 @@ export function useQuizAttempt({
   const retry = useCallback(() => {
     // Jette le brouillon de la tentative précédente ; l'effet de persistance en réécrira un neuf.
     clearDraft(initialQuiz.id);
+    attemptRecordedRef.current = false;
     setAnswers(initAnswers(quiz));
     setTouched(new Set());
     setCurrentIndex(0);

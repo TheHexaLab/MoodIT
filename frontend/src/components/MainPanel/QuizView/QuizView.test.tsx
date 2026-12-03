@@ -351,6 +351,8 @@ describe('QuizView — pied de navigation', () => {
     // Titre propre au cas (pas « Soumission impossible » : ce n'est pas un échec de l'envoi).
     expect(screen.getByText('Résultat indisponible')).toBeTruthy();
     expect(screen.queryByText('Soumission impossible')).toBeNull();
+    // Tentative enregistrée : son brouillon (position sur la 3e question) n'est pas réécrit.
+    expect(localStorage.getItem('moodit:quiz-draft:55')).toBeNull();
   });
 
   it('statut de la tentative attendue transmis au hook : tentative supprimée → « vérification impossible »', async () => {

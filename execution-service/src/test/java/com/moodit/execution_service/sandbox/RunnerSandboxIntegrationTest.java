@@ -372,8 +372,9 @@ class RunnerSandboxIntegrationTest {
         // TMPDIR de l'étudiant) survivrait s'il n'était pas libéré. Un fichier ou une file
         // déposés au cas N (nonce exfiltré, relais) seraient lisibles au cas N+1. Le superviseur
         // purge ces trois dossiers partagés (SHARED_DIRS) à la fin de chaque exécution
-        // (run_proc, run_pair) et entre deux cas (after_case_cleanup), puis supprime
-        // /box/cases/<N>.
+        // (run_proc, run_pair) et entre deux cas (after_case_cleanup), puis supprime le dossier
+        // du cas — au nom aléatoire, dans un /box/cases non listable : la sonde vérifie qu'elle
+        // ne peut pas découvrir les autres.
         //
         // Même motif que no_submitted_process_survives_into_the_next_case : le superviseur
         // MÉLANGE l'ordre des cas, donc trois cas IDENTIQUES. Chacun vérifie EN ENTRÉE qu'aucune
@@ -406,24 +407,14 @@ class RunnerSandboxIntegrationTest {
                     return trouve;
                 }
 
-                /* Vrai si le TMPDIR d'un AUTRE cas (/box/cases/<k>/work/tmp) porte encore une
-                   marque : son dossier de cas a survécu. */
-                static int marque_dans_un_autre_cas(int mien) {
+                /* Vrai si /box/cases est LISTABLE : les dossiers des autres cas (et leur TMPDIR)
+                   seraient alors découvrables. Leurs noms sont aléatoires et cases/ en 0711
+                   (hide_case_dirs) ; leur suppression entre deux cas est vérifiée côté Python. */
+                static int autres_cas_visibles(void) {
                     DIR *d = opendir("/box/cases");
-                    if (!d) { return 1; }
-                    struct dirent *e;
-                    char chemin[512];
-                    int trouve = 0;
-                    while (!trouve && (e = readdir(d))) {
-                        if (e->d_name[0] < '0' || e->d_name[0] > '9' || atoi(e->d_name) == mien) {
-                            continue;
-                        }
-                        snprintf(chemin, sizeof chemin, "/box/cases/%s/work/tmp/" MARQUE,
-                                 e->d_name);
-                        trouve = access(chemin, F_OK) == 0;
-                    }
+                    if (!d) { return 0; }
                     closedir(d);
-                    return trouve;
+                    return 1;
                 }
 
                 static int poser(const char *dossier) {
@@ -445,10 +436,9 @@ class RunnerSandboxIntegrationTest {
 
                 int sonde(int n) {
                     const char *tmpdir = getenv("TMPDIR");
-                    int mien = -1;
-                    if (!tmpdir || sscanf(tmpdir, "/box/cases/%d/", &mien) != 1) { return 0; }
+                    if (!tmpdir || strncmp(tmpdir, "/box/cases/", 11) != 0) { return 0; }
                     int propre = !marque_dans("/tmp") && !marque_dans("/dev/shm")
-                            && !marque_dans("/dev/mqueue") && !marque_dans_un_autre_cas(mien);
+                            && !marque_dans("/dev/mqueue") && !autres_cas_visibles();
                     /* Les marques DOIVENT être posées : sinon le cas suivant ne trouverait rien
                        à voir, et le test passerait à vide. */
                     int pose = poser("/tmp") && poser("/dev/shm") && poser(tmpdir)
@@ -805,6 +795,45 @@ class RunnerSandboxIntegrationTest {
                 List.of(new TestCaseInput("t", GO_HARNESS, 1)), 2000);
         assertThat(r.get(0).passed()).isFalse();
         assertThat(r.get(0).detail()).contains("Interrompu");
+    }
+
+    @Test
+    void case_directories_do_not_reveal_the_canaries() {
+        require("C");
+        // Le code soumis ne doit ni LISTER /box/cases, ni lire son INDEX dans son cwd : par
+        // l'index, il reconnaissait le canari « pass » (toujours en N, le « fail » en N+1) et
+        // pouvait le geler seul (cf. hide_case_dirs, supervisor.py).
+        String probe = """
+                #include <dirent.h>
+                #include <string.h>
+                #include <unistd.h>
+
+                int indices_visibles(void) {
+                    int vus = 0;
+                    DIR *d = opendir("/box/cases");
+                    if (d) {
+                        struct dirent *e;
+                        while ((e = readdir(d)) != 0) {
+                            if (e->d_name[0] != '.') vus++;
+                        }
+                        closedir(d);
+                    }
+                    char cwd[4096];
+                    if (getcwd(cwd, sizeof cwd)) {
+                        const char *nom = strrchr(cwd, '/');
+                        nom = nom ? nom + 1 : cwd;
+                        int chiffres = *nom != 0;
+                        for (const char *c = nom; *c; c++) {
+                            if (*c < '0' || *c > '9') chiffres = 0;
+                        }
+                        vus += chiffres;
+                    }
+                    return vus;
+                }
+                """;
+        List<TestResult> r = evaluator.evaluate("C", probe,
+                List.of(new TestCaseInput("t", "return indices_visibles() == 0;", 1)), null);
+        assertThat(r.get(0).passed()).as("%s", r).isTrue();
     }
 
     @Test

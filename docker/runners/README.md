@@ -299,6 +299,7 @@ de `DockerSandbox`, sous l'UID étudiant, avec ET sans tentative d'abaissement d
 - `execution-service` construit l'arborescence (`HarnessProjects`) : `cases/<i>/src/…` par cas,
   `job.json` (`{language, timeout_ms, budget_ms,
   cases:[{index, name} | {index, canary:"pass"|"fail"}]}`).
+  Le superviseur renomme aussitôt chaque `cases/<i>` sous un nom aléatoire (128 bits, correspondance gardée par lui seul) et pose `cases/` en 0711 : ni le cwd d'un cas ni `ls /box/cases` ne révèlent plus l'index — or les canaris sont toujours en N et N+1, et le code soumis pouvait geler le seul canari « pass » (`indetermines`, jamais `incoherents`). Mesuré : `case_directories_do_not_reveal_the_canaries` (RunnerSandboxIntegrationTest), rouge sur l'image d'avant, vert après.
   - `budget_ms` : temps total que le superviseur s'accorde pour l'ensemble des cas. Il le teste
     AVANT de démarrer un cas ; au-delà, les cas restants sont rendus « non exécuté ».
   - Un cas ne porte que son index et son nom. Les champs `harness_types`/`student_types`

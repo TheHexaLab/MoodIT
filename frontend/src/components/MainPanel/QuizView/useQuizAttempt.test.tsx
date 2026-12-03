@@ -989,6 +989,89 @@ describe('réconciliation via polling de secours', () => {
     expect([...result.current.touched].sort()).toEqual([101, 103]);
   });
 
+  it('remontage avec un marqueur EN COURS avec id : position et questions touchées du brouillon, réponses du marqueur', async () => {
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({
+        answers: { 101: { kind: 'choice', answerIds: [2] } },
+        attemptsBefore: 0, attemptId: 9, submittedAt: Date.now(),
+      })
+    );
+    localStorage.setItem(
+      `moodit:quiz-draft:${QUIZ_ID}`,
+      JSON.stringify({
+        answers: { 101: { kind: 'choice', answerIds: [1] } },
+        touched: [101, 103, 999],
+        currentIndex: 2,
+      })
+    );
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+      })
+    );
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    // Marqueur en cours : ses réponses (celles envoyées) priment…
+    expect(result.current.answers[101]).toEqual({ kind: 'choice', answerIds: [2] });
+    // … mais la position et les questions parcourues viennent du brouillon.
+    expect(result.current.currentIndex).toBe(2);
+    expect([...result.current.touched].sort()).toEqual([101, 103]);
+  });
+
+  it.each([
+    ['lecture du résultat en échec', async () => {
+      throw new Error('503');
+    }],
+    ['résultat absent (null)', async () => null],
+  ])('correction aboutie, %s : brouillon non réécrit, le remontage ouvre le résumé', async (_case, failingResult) => {
+    // Revue #246 : `reconciling` repassé à faux en passation relançait la persistance, qui
+    // réécrivait le brouillon d'une tentative pourtant enregistrée ; au retour, un quiz avec reprise
+    // rouvrait la passation avec les anciennes réponses (et un envoi créait une seconde tentative).
+    let history: AttemptSummary[] = [];
+    let outcome: AttemptOutcome | null = null;
+    const common = {
+      initialQuiz,
+      onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+      onFetchAttempts: vi.fn(async () => history),
+    };
+    const first = renderHook(() =>
+      useQuizAttempt({
+        ...common,
+        onFetchAttemptResult: vi.fn(failingResult) as unknown as (q: number, id: number) => Promise<QuizResult>,
+        onSubmitQuiz: vi.fn(async () => {
+          history = [summary(9)];
+          return { attemptId: 9 };
+        }),
+        attemptOutcome: outcome,
+        resultUnavailableMessage: 'ILLISIBLE',
+      })
+    );
+    await waitFor(() => expect(first.result.current.loading).toBe(false));
+    act(() => first.result.current.setAnswer(101, { kind: 'choice', answerIds: [1] }));
+    act(() => first.result.current.goTo(2));
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).not.toBeNull();
+    await act(async () => { first.result.current.submit(); await Promise.resolve(); });
+    await waitFor(() => expect(first.result.current.reconciling).toBe(true));
+    outcome = { quizId: QUIZ_ID, attemptId: 9, ok: true };
+    first.rerender();
+    // L'attente conclut sans ouvrir le résumé : la vue reste en passation.
+    await waitFor(() => expect(first.result.current.reconciling).toBe(false));
+    expect(first.result.current.phase).toBe('taking');
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
+    first.unmount();
+
+    const again = renderHook(() =>
+      useQuizAttempt({
+        ...common,
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+      })
+    );
+    await waitFor(() => expect(again.result.current.phase).toBe('summary'));
+    expect(again.result.current.result?.attemptId).toBe(9);
+  });
+
   it('409 « en_cours » dont l’id désigne une tentative CONNUE avant l’envoi : id ignoré, voie sans id', async () => {
     const { result } = renderHook(() =>
       useQuizAttempt({

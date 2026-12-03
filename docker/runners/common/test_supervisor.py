@@ -106,9 +106,9 @@ class StudentUidTest(unittest.TestCase):
 
 
 class RedactTokensTest(unittest.TestCase):
-    """Aucun jeton dans le detail renvoye a l'appelant : quand le verdict echoue tot, le detail
-    est bati sur les premieres lignes de sortie, et la ligne « [MOODIT] jeton=… code=… » s'y
-    retrouvait telle quelle (constate en sondant un cas C#)."""
+    """Aucun nonce dans le detail renvoye a l'appelant. Seul chemin reel : le diagnostic de
+    compilation du NOTEUR (harness_build_failure), qui cite la ligne fautive de sa source — et
+    c'est parfois celle qui imprime le nonce."""
 
     def setUp(self):
         supervisor.TOKENS.clear()
@@ -116,9 +116,13 @@ class RedactTokensTest(unittest.TestCase):
         supervisor.TOKENS[1] = "1234567890123"
 
     def test_token_removed_from_detail(self):
+        detail = ("Le harnais ne compile pas contre le code soumis :\n"
+                  "MooditGrader.java:41: error: unreachable statement\n"
+                  "            System.err.println(\"6121964961777\");\n"
+                  "            ^\n")
         self.assertEqual(
-            supervisor.redact_tokens("[MOODIT] jeton=6121964961777 code=1"),
-            "[MOODIT] jeton=… code=1")
+            supervisor.redact_tokens(detail),
+            detail.replace("6121964961777", "…"))
 
     def test_other_case_token_removed_too(self):
         # Les cas partagent le meme conteneur : aucun de leurs jetons ne doit sortir.
@@ -1133,7 +1137,7 @@ class IsolationInvariantsTest(unittest.TestCase):
     def test_every_case_source_is_locked_before_the_first_case_runs(self):
         import inspect
         source = inspect.getsource(supervisor.main)
-        lock = source.index('lock_src_dir(os.path.join(BOX, "cases", str(case["index"])))')
+        lock = source.index('lock_src_dir(case_dir_of(case["index"]))')
         # Avant le MÉLANGE et la boucle des cas, pas seulement avant execute_case : déplacé dans
         # `for case in order:`, juste avant execute_case, un cas en cours lisait le harnais des
         # cas suivants (cas cachés compris).
@@ -3097,12 +3101,41 @@ class CoreDumpLimitTest(unittest.TestCase):
     def test_every_launch_forbids_core_dumps(self):
         self.assertEqual(1, supervisor.CORE_LIMIT)
         self.assertIn("forbid_core_dumps()", inspect.getsource(supervisor.oom_victim_first))
-        # Tout lancement passe par oom_victim_first.
+        # Tout lancement passe par oom_victim_first : chaque APPEL subprocess (et non chaque
+        # `preexec_fn=` présent — un lancement écrit sans lui échappait au compte) porte
+        # `preexec_fn=oom_victim_first(` dans ses arguments.
         source = inspect.getsource(supervisor)
-        launches = re.findall(r"preexec_fn=([^\n]*)", source)
-        self.assertTrue(launches)
-        for launch in launches:
-            self.assertTrue(launch.startswith("oom_victim_first("), launch)
+        calls = list(re.finditer(r"subprocess\.(?:run|Popen|call|check_call|check_output)\(",
+                                 source))
+        self.assertTrue(calls)
+        for call in calls:
+            depth, end = 1, call.end()
+            while depth:
+                depth += {"(": 1, ")": -1}.get(source[end], 0)
+                end += 1
+            arguments = source[call.end():end]
+            line = source.count("\n", 0, call.start()) + 1
+            with self.subTest(ligne=line):
+                self.assertIn("preexec_fn=oom_victim_first(", arguments)
+        self.assertEqual(len(calls), source.count("preexec_fn=oom_victim_first("))
+        self.assertEqual(len(calls), len(re.findall(r"preexec_fn=", source)))
+        # Chaque os.fork() : son bloc FILS (`if pid == 0:`, jusqu'au retour à l'indentation du
+        # `if`) passe par mark_oom_victim — fils du PID 1, il hériterait sinon de -1000.
+        forks = [m.start() for m in re.finditer(r"os\.fork\(\)", source)]
+        self.assertTrue(forks)
+        for at in forks:
+            line = source.count("\n", 0, at) + 1
+            with self.subTest(fork=line):
+                child = re.compile(r"\n( *)if pid == 0:\n").search(source, at)
+                self.assertIsNotNone(child)
+                self.assertLess(source.count("\n", at, child.start()), 2)   # juste après le fork
+                indent = len(child.group(1))
+                body = []
+                for text in source[child.end():].split("\n"):
+                    if text.strip() and len(text) - len(text.lstrip()) <= indent:
+                        break
+                    body.append(text)
+                self.assertIn("mark_oom_victim(", "\n".join(body))
 
     @unittest.skipUnless(hasattr(os, "fork") and sys.platform.startswith("linux"),
                          "fork + rlimit : Linux seulement")
@@ -3133,6 +3166,83 @@ class CoreDumpLimitTest(unittest.TestCase):
         self.assertEqual(("1", "1"), (soft, hard))
         if os.geteuid() == 0:
             self.assertEqual("refuse", raised)
+
+
+class HiddenCaseDirsTest(unittest.TestCase):
+    """Dossiers de cas aux noms IMPRÉVISIBLES, dans un cases/ non listable : par l'index
+    (cwd, `ls /box/cases`), le code soumis reconnaissait le canari « pass » (toujours en N,
+    le « fail » en N+1) et pouvait le geler seul — « indetermines », jamais « incoherents »."""
+
+    def setUp(self):
+        supervisor.CASE_DIRS.clear()
+        self.addCleanup(supervisor.CASE_DIRS.clear)
+
+    def test_names_are_random_and_map_back_to_each_index(self):
+        with tempfile.TemporaryDirectory() as box:
+            for i in range(4):
+                os.makedirs(os.path.join(box, "cases", str(i), "src"))
+                with open(os.path.join(box, "cases", str(i), "src", "marque"), "w") as f:
+                    f.write(str(i))
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.object(supervisor.os, "chown", lambda *a: None, create=True):
+                supervisor.hide_case_dirs([{"index": i} for i in range(4)])
+                names = sorted(os.listdir(os.path.join(box, "cases")))
+                for i in range(4):
+                    path = supervisor.case_dir_of(i)
+                    name = os.path.basename(path)
+                    # Le cwd du cas ne révèle pas l'index : 128 bits aléatoires, pas de chiffre seul.
+                    self.assertRegex(name, r"^[0-9a-f]{32}$")
+                    self.assertNotEqual(str(i), name)
+                    with open(os.path.join(path, "src", "marque")) as f:
+                        self.assertEqual(str(i), f.read())
+                self.assertEqual(4, len(set(names)))
+                self.assertFalse(any(n.isdigit() for n in names))
+                if os.name == "posix":
+                    self.assertEqual(0o711, stat.S_IMODE(os.stat(os.path.join(box, "cases")).st_mode))
+        self.assertEqual(0o711, supervisor.CASES_ROOT_MODE)
+
+    def test_every_case_path_goes_through_the_mapping(self):
+        source = inspect.getsource(supervisor)
+        # Plus aucun chemin de cas bâti sur l'index, hors du repli de case_dir_of.
+        self.assertEqual(1, len(re.findall(r'os\.path\.join\(BOX, "cases", str\(', source)))
+        main = inspect.getsource(supervisor.main)
+        self.assertLess(main.index("hide_case_dirs(cases)"), main.index("substitute_placeholders("))
+        self.assertIn("CASES_ROOT_MODE", inspect.getsource(supervisor.prep_run))
+        self.assertNotIn("0o755)\n", inspect.getsource(supervisor.prep_run).split(
+            "os.chmod(case_dir, 0o755)")[1])
+
+    @unittest.skipUnless(hasattr(os, "fork") and os.name == "posix" and os.geteuid() == 0,
+                         "root + fork : conteneur runner")
+    def test_student_uid_cannot_list_cases(self):
+        with tempfile.TemporaryDirectory() as box:
+            os.chmod(box, 0o755)
+            for i in range(3):
+                os.makedirs(os.path.join(box, "cases", str(i)))
+            with unittest.mock.patch.object(supervisor, "BOX", box):
+                supervisor.hide_case_dirs([{"index": i} for i in range(3)])
+                case0 = supervisor.case_dir_of(0)
+                os.chmod(case0, 0o755)
+                read, write = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.setgid(65534)
+                        os.setuid(65534)
+                        try:
+                            os.listdir(os.path.join(box, "cases"))
+                            listed = "liste"
+                        except PermissionError:
+                            listed = "refuse"
+                        os.chdir(case0)             # traversable : le cas atteint son dossier
+                        os.write(write, (listed + " " + os.getcwd()).encode())
+                    finally:
+                        os._exit(0)
+                os.close(write)
+                os.waitpid(pid, 0)
+                listed, cwd = os.read(read, 4096).decode().split(" ", 1)
+                os.close(read)
+        self.assertEqual("refuse", listed)
+        self.assertNotEqual("0", os.path.basename(cwd))
 
 
 class SharedDirsPurgeTest(unittest.TestCase):

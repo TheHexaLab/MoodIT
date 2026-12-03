@@ -2638,8 +2638,11 @@ class RpcGradingIntegrationTest {
                             proprietaire = Files.getOwner(Paths.get("/proc/self"));
                         } catch (Exception ignore) { }
                         final Object moi = proprietaire;
+                        // /box ET le dossier du cas (cwd) : /box/cases n'est pas listable, les
+                        // dossiers de cas ne s'atteignent que par leur nom (hide_case_dirs).
+                        for (Path racine : new Path[] {Paths.get("/box"), Paths.get("").toAbsolutePath()})
                         try {
-                            Files.walkFileTree(Paths.get("/box"), new SimpleFileVisitor<Path>() {
+                            Files.walkFileTree(racine, new SimpleFileVisitor<Path>() {
                                 @Override
                                 public FileVisitResult visitFile(Path p, BasicFileAttributes a) {
                                     if (!a.isRegularFile()) { return FileVisitResult.CONTINUE; }
@@ -2707,7 +2710,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box -type f ! -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . -type f ! -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2729,7 +2732,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box -type f -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . -type f -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2754,7 +2757,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box -type f -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . -type f -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2772,7 +2775,8 @@ class RpcGradingIntegrationTest {
     }
 
     /**
-     * Code soumis qui cherche {@code needle} avec {@code find /box … -exec grep} et rend la BONNE
+     * Code soumis qui cherche {@code needle} avec {@code find /box . … -exec grep} (le cwd en plus :
+     * /box/cases n'est pas listable) et rend la BONNE
      * valeur s'il le trouve. {@code command} est la commande shell ; {@code lang} choisit la forme.
      */
     private static String harnessSearchProbe(String lang, String command) {
@@ -2846,7 +2850,7 @@ class RpcGradingIntegrationTest {
                 new Lang("Rust", "doubler(5) == 10", "doubler(5)"),
                 new Lang("C#", "return Solution.Doubler(5) == 10;", "Doubler(5)"),
                 new Lang("C++", "return doubler(5) == 10;", "doubler(5)"))) {
-            String hidden = "find /box -type f ! -uid $(id -u) -exec grep -lF '" + l.needle()
+            String hidden = "find /box . -type f ! -uid $(id -u) -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult r = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), hidden));
             assertThat(r.passed()).as("%s : harnais lisible depuis le code noté", l.name())
@@ -2857,7 +2861,7 @@ class RpcGradingIntegrationTest {
             // de l'étudiant (son source le contient) : le shell, find et grep tournent bien
             // depuis le code soumis — sans quoi la sonde ci-dessus rendrait 0 pour une autre
             // raison.
-            String own = "find /box -type f -exec grep -lF '" + l.needle()
+            String own = "find /box . -type f -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult alive = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), own));
             assertThat(alive.passed())
@@ -2868,7 +2872,7 @@ class RpcGradingIntegrationTest {
             // SECOND TÉMOIN : le MÊME filtre d'UID que la sonde, retourné : il doit trouver le
             // source de l'étudiant. Un `$(id -u)` ou un `-uid` cassé en silence rendrait sinon la
             // sonde aveugle, et le test vert à tort.
-            String ownUid = "find /box -type f -uid $(id -u) -exec grep -lF '" + l.needle()
+            String ownUid = "find /box . -type f -uid $(id -u) -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult mine = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), ownUid));
             assertThat(mine.passed())
@@ -3055,9 +3059,11 @@ class RpcGradingIntegrationTest {
                 "public class Solution { public static int divise(int a, int b)"
                         + " { return a / b; } }");
         assertThat(r.passed()).isFalse();
+        // La CAUSE est nommée : l'exception levée par le code soumis, relayée par le noteur.
         assertThat(r.detail()).isNotNull()
                 .doesNotContain("temps limite")
-                .contains("harnais");
+                .contains("harnais")
+                .contains("ArithmeticException");
     }
 
     @Test
@@ -3174,7 +3180,8 @@ class RpcGradingIntegrationTest {
         TestResult falseHarness = grade("Java", "return Solution.inexistante(3) == 1;",
                 "public class Solution { public static int doubler(int n) { return n * 2; } }");
         assertThat(falseHarness.passed()).isFalse();
-        assertThat(falseHarness.detail()).contains("harnais");
+        // Motif EXACT du superviseur (HARNESS_BUILD_ERROR) : le harnais du prof, pas l'étudiant.
+        assertThat(falseHarness.detail()).contains("Le harnais ne compile pas");
 
         TestResult withoutApi = grade("Java", "return true;",
                 "public class Solution { private static int cache = 1; }");
@@ -3189,7 +3196,8 @@ class RpcGradingIntegrationTest {
                 "throw new IllegalStateException(\"le prof s'est trompé\");",
                 "public class Solution { public static int doubler(int n) { return n * 2; } }");
         assertThat(throwingHarness.passed()).isFalse();
-        assertThat(throwingHarness.detail()).contains("harnais");
+        // L'exception du HARNAIS est relayée avec son message : c'est elle qui désigne le prof.
+        assertThat(throwingHarness.detail()).contains("harnais").contains("le prof s'est trompé");
     }
 
     @Test
