@@ -611,9 +611,10 @@ def canary_verdict(cases, outcomes):
          d'accusation et le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
          hôte chargé, il expire (limite d'une seconde possible) ou meurt de l'OOM du cgroup
          pendant qu'un cas réel passe, et la soumission honnête était accusée. Le code soumis
-         ne distinguant pas le canari « pass » du canari « fail » (ordre d'exécution mélangé,
-         dossiers de cas aux noms aléatoires dans un cases/ non listable : hide_case_dirs),
-         un gel VOLONTAIRE les gèle
+         ne distinguant pas le canari « pass » du canari « fail » (ordre d'exécution mélangé ;
+         dossiers de cas recopiés sous un nom aléatoire, dans un ordre tiré au sort — inodes
+         sans rapport avec l'index —, dans un cases/ non listable : hide_case_dirs ; fichiers
+         du noteur hors de son cwd : GRADER_PRIVATE), un gel VOLONTAIRE les gèle
          tous les deux — et un canari « fail » gelé ne confirme rien : la détection du gel
          sélectif (les deux canaris gelés, un cas réel vert) est conservée. Si l'autre n'a
          pas été JUGÉ (sauté faute de budget ou d'espace, avant ou après avoir tourné — sortie
@@ -1643,12 +1644,42 @@ def student_dir(case_dir, name):
     return path
 
 
-def grader_dir(case_dir, name):
-    """Dossier privé du NOTEUR (HOME, TMP) : 700 à son UID, sous case_dir (root, 755).
+# Sous-dossier de case_dir qui porte TOUT ce qui dépend du harnais ou du noteur : sources et
+# binaire du noteur, sondes des noms réservés, sorties de sa compilation, `grader.err`, ses
+# HOME/TMP. Le code soumis tourne avec case_dir pour cwd (run_pair), en 0755 : posés là, ces
+# fichiers restaient visibles par `ls`/`stat` même en 0600, et leur TAILLE (source du noteur,
+# binaire) ou leur PRÉSENCE (sonde, posée seulement quand le harnais nomme une fonction soumise
+# — jamais pour un canari) distinguait un canari d'un cas réel. Ce dossier est root:<gid du
+# noteur> en 0710 au lancement (grader_private_ready) : le noteur le traverse sans le lister ni le
+# modifier, l'UID étudiant ne le traverse pas. Son propre `stat` (taille = nombre d'entrées sur
+# tmpfs, liens) est le même pour tous les cas : on y retire les sondes après usage.
+GRADER_PRIVATE = "noteur_prive"
+
+
+def grader_private_dir(case_dir):
+    """Dossier privé du noteur dans case_dir (cf. GRADER_PRIVATE), créé root 0700 : fermé à
+    tous dès sa naissance, ouvert au seul noteur par grader_private_ready avant le lancement."""
+    path = os.path.join(case_dir, GRADER_PRIVATE)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def grader_private_ready(case_dir):
+    """Juste avant le couple noteur/étudiant : root:<gid du noteur>, 0710 — traversable par le
+    noteur (son binaire, son HOME/TMP), ni listable ni modifiable par lui, fermé à l'étudiant.
+    Par descripteur, sans suivre de lien (set_owner_mode)."""
+    path = grader_private_dir(case_dir)
+    set_owner_mode(path, 0, grader_uid(), 0o710, 0o710)
+    return path
+
+
+def grader_dir(parent, name):
+    """Dossier privé du NOTEUR (HOME, TMP) : 700 à son UID, sous `parent` — le dossier privé du
+    noteur (GRADER_PRIVATE), hors de la vue du code soumis.
 
     Jamais sous work/ : ce dossier appartient à l'étudiant, qui pouvait y renommer le dossier
     du noteur pendant l'exécution et poser le sien à la place."""
-    path = os.path.join(case_dir, name)
+    path = os.path.join(parent, name)
     os.makedirs(path, exist_ok=True)
     os.chown(path, grader_uid(), grader_uid())
     os.chmod(path, 0o700)
@@ -1958,12 +1989,16 @@ def redact_tokens(detail):
     return cleaned
 
 
-# Dossier de chaque cas, par INDEX : un nom ALÉATOIRE (hide_case_dirs). Déposés par
+# Dossier de chaque cas, par INDEX : une COPIE au nom ALÉATOIRE (hide_case_dirs). Déposés par
 # execution-service sous cases/<index>, les dossiers révélaient l'index au code soumis — son
 # cwd, et `ls /box/cases` —, or HarnessProjects place toujours le canari « pass » en N et le
 # « fail » en N+1 : au premier cas, le code soumis savait quel dossier était le canari « pass »
 # et pouvait le geler SEUL (verdict « indetermines », jamais « incoherents »), rendant inutile
-# le mélange de l'ordre d'exécution.
+# le mélange de l'ordre d'exécution. Le NUMÉRO D'INODE du dossier le révélait aussi : copiés
+# sur le tmpfs /box dans l'ordre du dossier déposé (wait_for_files), les cas y recevaient des
+# inodes croissants, quatre par cas, et `(ino(".") - ino("/box/cases") - 1) / 4` donnait le
+# rang de copie — l'index même sur xfs/btrfs. Un renommage garde l'inode ; la copie, faite dans
+# un ordre TIRÉ AU SORT, en donne de nouveaux, dans un ordre sans rapport avec l'index.
 CASE_DIRS = {}
 CASES_ROOT_MODE = 0o711     # traversable, NON listable par l'UID étudiant
 
@@ -1974,16 +2009,48 @@ def case_dir_of(index):
     return CASE_DIRS.get(index) or os.path.join(BOX, "cases", str(index))
 
 
+def copy_case_tree(source, target):
+    """Copie l'arbre d'un cas (déposé par execution-service : dossiers et fichiers ordinaires)
+    vers `target`, NEUF : nouveaux inodes, mêmes modes et propriétaires. Aucun lien n'est suivi
+    — il n'y en a pas dans un job, et root ne doit pas en suivre un."""
+    info = os.lstat(source)
+    os.mkdir(target, 0o700)
+    for entry in sorted(os.listdir(source)):
+        path = os.path.join(source, entry)
+        copy = os.path.join(target, entry)
+        if os.path.islink(path):
+            continue
+        if os.path.isdir(path):
+            copy_case_tree(path, copy)
+        else:
+            shutil.copy2(path, copy, follow_symlinks=False)
+            entry_info = os.lstat(path)
+            os.chown(copy, entry_info.st_uid, entry_info.st_gid, follow_symlinks=False)
+    os.chown(target, info.st_uid, info.st_gid)
+    os.chmod(target, stat.S_IMODE(info.st_mode))
+
+
 def hide_case_dirs(cases):
-    """Renomme chaque cases/<index> déposé par execution-service en cases/<jeton aléatoire>,
-    garde la correspondance dans CASE_DIRS (superviseur seulement), et rend cases/ non listable
-    (0711, root). Le cwd d'un cas ne révèle donc plus son index, et la liste des dossiers n'est
-    plus lisible. Testée."""
+    """Recrée chaque cases/<index> déposé par execution-service en cases/<jeton aléatoire>, par
+    COPIE et dans un ordre TIRÉ AU SORT (random.SystemRandom), puis supprime l'original : les
+    numéros d'inode des dossiers sont une permutation aléatoire des cas (cf. CASE_DIRS), là où un
+    renommage gardait ceux de la copie d'arrivée, dans l'ordre des index. Garde la correspondance
+    dans CASE_DIRS (superviseur seulement), et rend cases/ non listable (0711, root). Le cwd d'un
+    cas ne révèle donc plus son index, ni par son nom, ni par son inode, et la liste des dossiers
+    n'est plus lisible. Testée."""
     root = os.path.join(BOX, "cases")
-    for case in cases:
+    order = list(cases)
+    random.SystemRandom().shuffle(order)
+    for case in order:
         index = case["index"]
         hidden = os.path.join(root, secrets.token_hex(16))
-        os.rename(os.path.join(root, str(index)), hidden)
+        original = os.path.join(root, str(index))
+        copy_case_tree(original, hidden)
+        remove_tree(original)
+        if os.path.lexists(original):
+            # remove_tree ne lève jamais : un original resté en place (harnais non verrouillé,
+            # nom = index) défairait tout ce qui précède. Panne de plateforme, sans verdict.
+            raise OSError("dossier de cas d'origine non supprimé : %s" % original)
         CASE_DIRS[index] = hidden
     os.chown(root, 0, 0)
     os.chmod(root, CASES_ROOT_MODE)
@@ -4889,7 +4956,14 @@ def c_reserved_names(names, compiler, std, case_dir, env):
     names = list(dict.fromkeys(names))
     impl = c_implementation_reserved(names, cpp=compiler != "gcc")
     names = [n for n in names if n not in impl]
-    probe = os.path.join(case_dir, "sonde.c" if compiler == "gcc" else "sonde.cpp")
+    if not names:
+        return impl
+    # Dans le dossier PRIVÉ du noteur, et retirées après usage : la sonde n'existe que si le
+    # harnais nomme une fonction soumise — jamais pour un canari —, et posée dans le cwd du code
+    # soumis, sa seule présence désignait un cas réel (cf. GRADER_PRIVATE).
+    private = grader_private_dir(case_dir)
+    probe = os.path.join(private, "sonde.c" if compiler == "gcc" else "sonde.cpp")
+    probe_out, probe_err = os.path.join(private, "sonde.out"), os.path.join(private, "sonde.err")
     # Délai TOTAL des sondes du cas (une, ou jusqu'à C_PROBE_MAX + 2) : chacune avait le délai
     # d'une compilation (90 s), que le mur du conteneur ne budgétait pas. Une sonde EXPIRÉE ne
     # dit rien du nom : la compter comme un refus accusait un nom innocent ; le cas est
@@ -4902,25 +4976,31 @@ def c_reserved_names(names, compiler, std, case_dir, env):
         if remaining > 0:
             write_private(probe, c_probe_source(subset, cpp=compiler != "gcc"))
             code, expired = run_proc([compiler, std, "-fno-builtin", "-fsyntax-only", probe],
-                                     case_dir, env, remaining,
-                                     os.path.join(case_dir, "sonde.out"),
-                                     os.path.join(case_dir, "sonde.err"), preexec_compile)
+                                     case_dir, env, remaining, probe_out, probe_err,
+                                     preexec_compile)
         # Expirée OU TUÉE (OOM du cgroup ou de l'hôte : les outils sont à oom_score_adj 500)
         # — par un signal, ou cc1/cc1plus tué sous le pilote gcc/g++, qui sort alors en 1 comme
         # pour un vrai refus (tool_killed) : une sonde morte ne dit rien du nom, et la lire
         # comme « ne compile pas » refusait un nom innocent. Non provocable par le code soumis,
         # et la signature n'y est pas forgeable : la sonde ne porte que des en-têtes et les
         # identifiants (\w+) que le HARNAIS emploie (0,2 s et 50 Mo mesurés, 1 CPU, 1 Go).
-        if expired or tool_killed(code, read_capped(os.path.join(case_dir, "sonde.err"))):
+        if expired or tool_killed(code, read_capped(probe_err)):
             raise ToolAborted(
                 TOOL_ABORTED + " : la vérification des noms réservés (compilateur) a dépassé "
                 "%d s ou a été arrêtée (machine de correction chargée). Le code soumis n'est pas "
                 "en cause : la correction est à rejouer." % C_PROBE_BUDGET_S)
         return code == 0
 
-    if not names or compiles(names):
-        return impl
-    return impl + [n for group in c_probe_plan(names) if not compiles(group) for n in group]
+    try:
+        if compiles(names):
+            return impl
+        return impl + [n for group in c_probe_plan(names) if not compiles(group) for n in group]
+    finally:
+        for leftover in (probe, probe_out, probe_err):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
 
 
 # Sondes INDIVIDUELLES au plus, apres l'echec de la sonde groupee.
@@ -7018,8 +7098,12 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     src = os.path.join(case_dir, "src")
     student_src = os.path.join(case_dir, "etu_src")
     student_classes = os.path.join(case_dir, "etu_classes")
-    grader_src = os.path.join(case_dir, "not_src")
-    grader_classes = os.path.join(case_dir, "not_classes")
+    # Côté NOTEUR, tout dans son dossier privé (cf. GRADER_PRIVATE) : not_classes compte une
+    # entrée par classe du harnais (anonymes, lambdas), et sa taille — visible dans le cwd du
+    # code soumis — distinguait un canari d'un cas réel, comme nc.err ou grader.err.
+    private = grader_private_dir(case_dir)
+    grader_src = os.path.join(private, "not_src")
+    grader_classes = os.path.join(private, "not_classes")
     for d in (student_src, student_classes, grader_src, grader_classes):
         os.makedirs(d, exist_ok=True)
     # Le dossier du NOTEUR est ferme des sa naissance, et la compilation ETUDIANTE tourne sous
@@ -7160,11 +7244,11 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                              os.path.join(grader_src, klass + ".java"),
                              os.path.join(grader_src, "MooditGrader.java")],
                             case_dir, env, COMPILE_TIMEOUT_S,
-                            os.path.join(case_dir, "nc.out"), os.path.join(case_dir, "nc.err"),
+                            os.path.join(private, "nc.out"), os.path.join(private, "nc.err"),
                             preexec_compile)
     if expired or code != 0:
         return None, harness_build_failure(expired, code, "contre la signature du code soumis",
-                                           read_capped(os.path.join(case_dir, "nc.err")))
+                                           read_capped(os.path.join(private, "nc.err")))
 
     # 4. Le serveur de l'étudiant, compilé AVEC ses classes.
     with open(os.path.join(student_src, "MooditServer.java"), "w", encoding="utf-8") as f:
@@ -7202,8 +7286,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     os.chmod(work, 0o755)
     student_tmp = student_dir(work, "tmp")
     student_home = student_dir(work, "home")
-    grader_tmp = grader_dir(case_dir, "noteur_tmp")
-    grader_home = grader_dir(case_dir, "noteur_home")
+    grader_private_ready(case_dir)
+    grader_tmp = grader_dir(private, "noteur_tmp")
+    grader_home = grader_dir(private, "noteur_home")
     g_env = dict(env, HOME=grader_home, TMPDIR=grader_tmp)
     s_env = dict(env, HOME=student_home, TMPDIR=student_tmp)
 
@@ -7216,7 +7301,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
          "--sun-misc-unsafe-memory-access=deny", "-Djava.io.tmpdir=" + student_tmp,
          "-cp", student_classes, "MooditServer"],
         case_dir, g_env, s_env, timeout_s,
-        os.path.join(case_dir, "grader.err"), os.path.join(case_dir, "student.err"))
+        os.path.join(private, "grader.err"), os.path.join(case_dir, "student.err"))
     if expired:
         return CaseOutcome(False, "Interrompu (temps limite dépassé)", ran=True, timed_out=True), None
 
@@ -7269,7 +7354,8 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     student_src = os.path.join(build_area, "serveur.cs")
-    grader_src = os.path.join(case_dir, "noteur.cs")
+    private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
+    grader_src = os.path.join(private, "noteur.cs")
     student_copy = os.path.join(build_area, "solution_etu.cs")
     with open(student_copy, "w", encoding="utf-8") as f:
         f.write(student_source)
@@ -7281,7 +7367,7 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     write_private(grader_src, cs_grader_source(method_list, harness, TOKENS.get(case_index) or "",
                                            klass, ctors, instance))
     student_bin = os.path.join(build_area, "etu.exe")
-    grader_bin = os.path.join(case_dir, "noteur.exe")
+    grader_bin = os.path.join(private, "noteur.exe")
     # C# n'a pas d'inclusion textuelle a la compilation, mais le serveur est compile AVEC le
     # code soumis : meme regime que les autres — sous l'UID etudiant, dans son chantier.
     for cmd, label, cwd_c, env_c, preexec_c in (
@@ -7289,7 +7375,10 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
              "code soumis", build_area, student_build_env(build_area), None),
             (["mcs", "-main:MooditGrader", "-out:" + grader_bin, grader_src],
              "harnais", case_dir, env, preexec_compile)):
-        outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        # Sorties de la compilation du NOTEUR dans son dossier privé : leur taille dépend du
+        # harnais (avertissements), et le cwd du code soumis les montrait.
+        out_dir = case_dir if label == "code soumis" else private
+        outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
         if label == "harnais":
             require_box_room()  # la compilation soumise a pu remplir /box
         if label == "code soumis":
@@ -7298,8 +7387,7 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
         else:
             code, expired = run_proc(cmd, cwd_c, env_c, COMPILE_TIMEOUT_S, *outputs, preexec_c)
         if expired or code != 0:
-            stderr_text = (read_capped(os.path.join(case_dir, "cc.err"))
-                           or read_capped(os.path.join(case_dir, "cc.out")))
+            stderr_text = (read_capped(outputs[1]) or read_capped(outputs[0]))
             if label == "harnais":
                 return None, harness_build_failure(expired, code, "contre le code soumis",
                                                    stderr_text)
@@ -7337,14 +7425,15 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     student_src = os.path.join(build_area, "etu.rs")
-    grader_src = os.path.join(case_dir, "noteur.rs")
+    private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
+    grader_src = os.path.join(private, "noteur.rs")
     with open(student_src, "w", encoding="utf-8") as f:
         f.write(rust_server_source(method_list, student_source, obj_list, field_list))
     set_owner_mode(student_src, STUDENT_UID, STUDENT_GID, 0o600)
     write_private(grader_src,
                  rust_grader_source(method_list, harness, TOKENS.get(case_index) or "", obj_list, field_list))
     student_bin = os.path.join(build_area, "etu_bin")
-    grader_bin = os.path.join(case_dir, "noteur_bin")
+    grader_bin = os.path.join(private, "noteur_bin")
     # Compilation etudiante sous SON UID, dans SON chantier : `include_str!("noteur.rs")`
     # embarquait harnais et nonce quand rustc tournait en root a cote du noteur.
     for source, out_value, label, cwd_c, env_c, preexec_c in (
@@ -7352,7 +7441,9 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
              None),
             (grader_src, grader_bin, "harnais", case_dir, env, preexec_compile)):
         cmd = ["rustc", "-O", "--edition", "2021", source, "-o", out_value]
-        outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        # Sorties du NOTEUR dans son dossier privé (cf. GRADER_PRIVATE).
+        out_dir = case_dir if label == "code soumis" else private
+        outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
         if label == "harnais":
             require_box_room()  # la compilation soumise a pu remplir /box
         if label == "code soumis":
@@ -7361,7 +7452,7 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
         else:
             code, expired = run_proc(cmd, cwd_c, env_c, COMPILE_TIMEOUT_S, *outputs, preexec_c)
         if expired or code != 0:
-            stderr_text = read_capped(os.path.join(case_dir, "cc.err"))
+            stderr_text = read_capped(outputs[1])
             if label == "harnais":
                 return None, harness_build_failure(expired, code, "contre le code soumis",
                                                    stderr_text)
@@ -7414,11 +7505,14 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
     os.makedirs(work, exist_ok=True)
     os.chmod(work, 0o755)
     student_tmp = student_dir(work, "tmp")
-    grader_tmp = grader_dir(case_dir, "noteur_tmp")
+    # Binaire, source, TMP et stderr du noteur : dans son dossier privé, que le code soumis ne
+    # traverse pas (cf. GRADER_PRIVATE). Son cwd (case_dir) est le même pour tous les cas.
+    private = grader_private_ready(case_dir)
+    grader_tmp = grader_dir(private, "noteur_tmp")
     code, expired, g_err, s_err = run_pair(
         grader_cmd or [grader_bin], student_cmd or [student_bin], case_dir,
         dict(env, HOME=grader_tmp, TMPDIR=grader_tmp), dict(env, HOME=student_tmp, TMPDIR=student_tmp),
-        timeout_s, os.path.join(case_dir, "grader.err"), os.path.join(case_dir, "student.err"))
+        timeout_s, os.path.join(private, "grader.err"), os.path.join(case_dir, "student.err"))
     if expired:
         return CaseOutcome(False, "Interrompu (temps limite dépassé)", ran=True, timed_out=True), None
     passed, detail = rpc_verdict(TOKENS.get(case_index) or "", g_err, s_err)
@@ -7609,14 +7703,15 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     student_src = os.path.join(build_area, "etu." + ext)
-    grader_src = os.path.join(case_dir, "noteur." + ext)
+    private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
+    grader_src = os.path.join(private, "noteur." + ext)
     with open(student_src, "w", encoding="utf-8") as f:
         f.write(c_server_source(method_list, student_source, cpp=(ext == "cpp"), obj_list=obj_list))
     set_owner_mode(student_src, STUDENT_UID, STUDENT_GID, 0o600)
     write_private(grader_src, c_grader_source(grader_methods, harness, TOKENS.get(case_index) or "",
                                           cpp=(ext == "cpp"), obj_list=grader_objects))
     student_bin = os.path.join(build_area, "etu_bin")
-    grader_bin = os.path.join(case_dir, "noteur_bin")
+    grader_bin = os.path.join(private, "noteur_bin")
     # Le code soumis est compile SOUS L'UID ETUDIANT, dans un chantier qui ne contient que
     # lui : compile par root a cote du noteur, un `.incbin`/`#include` embarquait harnais et
     # nonce dans le binaire note. Le noteur, lui, reste compile par root — aucune ligne
@@ -7629,7 +7724,9 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         # compilation (abs(-5) devient 5) sans appeler la fonction notee du meme nom — une
         # reponse fausse passait. Les deux programmes, pour que chacun appelle la vraie.
         cmd = [compiler, std, "-O1", "-fno-builtin", source, "-o", out_value, "-lm"]
-        outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        # Sorties du NOTEUR dans son dossier privé (cf. GRADER_PRIVATE).
+        out_dir = case_dir if label == "code soumis" else private
+        outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
         if label == "harnais":
             require_box_room()  # la compilation soumise (et nm) a pu remplir /box
         if label == "code soumis":
@@ -7638,7 +7735,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         else:
             code, expired = run_proc(cmd, cwd_c, env_c, COMPILE_TIMEOUT_S, *outputs, preexec_c)
         if expired or code != 0:
-            stderr_text = read_capped(os.path.join(case_dir, "cc.err"))
+            stderr_text = read_capped(outputs[1])
             if label == "harnais":
                 return None, harness_build_failure(expired, code, "contre le code soumis",
                                                    stderr_text)
@@ -7698,7 +7795,10 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     """Notation NON FALSIFIABLE d'un cas Go : harnais booléen, deux binaires, deux UID."""
     src = os.path.join(case_dir, "src")
     student_mod = os.path.join(case_dir, "etu")
-    grader_src_dir = os.path.join(case_dir, "noteur")
+    # Module, binaire et sorties de compilation du noteur : dans son dossier privé, hors de la
+    # vue du code soumis (cf. GRADER_PRIVATE).
+    private = grader_private_dir(case_dir)
+    grader_src_dir = os.path.join(private, "noteur")
     for d in (student_mod, grader_src_dir):
         os.makedirs(d, exist_ok=True)
 
@@ -7763,12 +7863,13 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     chown_tree(student_mod, STUDENT_UID, STUDENT_GID)
     os.chmod(student_mod, 0o700)
     student_bin = os.path.join(student_mod, "etu_bin")
-    grader_bin = os.path.join(case_dir, "noteur_bin")
+    grader_bin = os.path.join(private, "noteur_bin")
     for directory, out_value, label, env_c, preexec_c in (
             (student_mod, student_bin, "code soumis", student_build_env(build_area), None),
             (grader_src_dir, grader_bin, "harnais", env, preexec_compile)):
         cmd = ["go", "build", "-o", out_value, "."]
-        outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+        out_dir = case_dir if label == "code soumis" else private
+        outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
         if label == "harnais":
             require_box_room()  # la compilation soumise (binaire, cache) a pu remplir /box
         if label == "code soumis":
@@ -7791,7 +7892,7 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
             elif grader_cache and grader_cache_warm_after(code, expired):
                 GO_GRADER_CACHE_WARM[grader_cache] = True
         if expired or code != 0:
-            stderr_text = read_capped(os.path.join(case_dir, "cc.err"))
+            stderr_text = read_capped(outputs[1])
             if label == "harnais":
                 return None, harness_build_failure(expired, code, "contre le code soumis",
                                                    stderr_text)

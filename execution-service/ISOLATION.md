@@ -98,7 +98,10 @@ n'est plus accordée au conteneur et `strace` a quitté les images — elles ne 
 une lecture du harnais, nécessaire quand il vivait dans un fichier ouvrable. Les événements
 restants portent sur l'infrastructure (`budget_depasse`, `espace_sature`, `erreur_superviseur`) et
 sur les canaris (`canari_incoherent`). Deux canaris, au résultat connu du seul superviseur (l'un
-doit réussir, l'autre échouer) et à une position mélangée, vérifient que la chaîne tranche encore
+doit réussir, l'autre échouer) et indiscernables des cas réels par le code soumis — ordre
+d'exécution mélangé, dossiers de cas recopiés sous un nom aléatoire dans un ordre tiré au sort
+(ni le nom ni l'inode ne trahissent l'index), `cases/` en 0711, fichiers du noteur dans un dossier
+privé que l'UID étudiant ne traverse pas —, vérifient que la chaîne tranche encore
 dans les deux sens et attrapent un forgeage AVEUGLE, qui finit par rendre vert le canari qui doit
 échouer, ou un gel sélectif (les deux canaris gelés pendant qu'un cas réel passe) : un canari
 contredit, ou les deux gelés, avec un cas réel vert donnent le verdict `incoherents` —

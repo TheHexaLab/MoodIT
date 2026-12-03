@@ -1023,9 +1023,11 @@ describe('réconciliation via polling de secours', () => {
   it.each([
     ['lecture du résultat en échec', async () => {
       throw new Error('503');
-    }],
-    ['résultat absent (null)', async () => null],
-  ])('correction aboutie, %s : brouillon non réécrit, le remontage ouvre le résumé', async (_case, failingResult) => {
+    }, 'ILLISIBLE'],
+    // Résultat `null` : atteignable seulement en forçant les types (le fetcher est typé
+    // `Promise<QuizResult>`). Le hook ne pose alors AUCUN message : c'est le comportement épinglé.
+    ['résultat absent (null)', async () => null, null],
+  ])('correction aboutie, %s : brouillon non réécrit, le remontage ouvre le résumé', async (_case, failingResult, expectedError) => {
     // Revue #246 : `reconciling` repassé à faux en passation relançait la persistance, qui
     // réécrivait le brouillon d'une tentative pourtant enregistrée ; au retour, un quiz avec reprise
     // rouvrait la passation avec les anciennes réponses (et un envoi créait une seconde tentative).
@@ -1059,6 +1061,7 @@ describe('réconciliation via polling de secours', () => {
     // L'attente conclut sans ouvrir le résumé : la vue reste en passation.
     await waitFor(() => expect(first.result.current.reconciling).toBe(false));
     expect(first.result.current.phase).toBe('taking');
+    expect(first.result.current.submitError).toBe(expectedError);
     expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
     first.unmount();
 
@@ -1908,6 +1911,109 @@ describe('retry (allow_retry)', () => {
     expect(result.current.currentAttemptId).toBeNull();
     expect(result.current.currentIndex).toBe(0);
     expect(result.current.submitError).toBeNull();
+  });
+});
+
+// ─────────────── Brouillon après une tentative enregistrée (attemptRecordedRef) ───────────────
+
+describe('brouillon de nouveau persisté après une tentative enregistrée', () => {
+  // `openSummary` marque la tentative enregistrée : le brouillon n'est plus écrit. `retry`,
+  // `reload` et un vrai renvoi lèvent ce marquage ; sans quoi la passation suivante n'était plus
+  // jamais sauvegardée (perdue au moindre rechargement).
+  const DRAFT = `moodit:quiz-draft:${QUIZ_ID}`;
+
+  /** Saisit une réponse et va à la 3e question, puis rend le brouillon stocké (ou null). */
+  function answerAndMove(result: { current: ReturnType<typeof useQuizAttempt> }) {
+    act(() => result.current.setAnswer(102, { kind: 'choice', answerIds: [4] }));
+    act(() => result.current.goTo(2));
+    const raw = localStorage.getItem(DRAFT);
+    return raw ? (JSON.parse(raw) as { currentIndex: number; touched: number[] }) : null;
+  }
+
+  it('retry après un résumé ouvert par openSummary : le brouillon est réécrit', async () => {
+    const quiz = makeQuiz({ allowRetry: true });
+    const outcome: AttemptOutcome = { quizId: QUIZ_ID, attemptId: 55, ok: true };
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz: quiz,
+        onFetchQuiz: vi.fn(async () => quiz),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onFetchAttemptResult: vi.fn(async () => makeResult(55)),
+        onSubmitQuiz: vi.fn(async () => ({ attemptId: 55 })),
+        attemptOutcome: outcome,
+      })
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { result.current.submit(); await Promise.resolve(); });
+    // Résumé ouvert par l'attente (openSummary), pas par un rechargement.
+    await waitFor(() => expect(result.current.phase).toBe('summary'));
+    expect(result.current.result?.attemptId).toBe(55);
+
+    act(() => result.current.retry());
+    expect(result.current.phase).toBe('taking');
+
+    const draft = answerAndMove(result);
+    expect(draft?.currentIndex).toBe(2);
+    expect(draft?.touched).toEqual([102]);
+  });
+
+  /**
+   * Attente conclue par openSummary, mais résultat absent : la vue reste en passation avec la
+   * tentative marquée enregistrée (le brouillon n'est plus écrit).
+   */
+  async function recordedButStillTaking(overrides: Partial<Parameters<typeof useQuizAttempt>[0]>) {
+    const quiz = makeQuiz({ allowRetry: true });
+    const outcome: AttemptOutcome = { quizId: QUIZ_ID, attemptId: 9, ok: true };
+    const h = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz: quiz,
+        onFetchQuiz: vi.fn(async () => quiz),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onFetchAttemptResult: vi.fn(async () => null) as unknown as (q: number, id: number) => Promise<QuizResult>,
+        attemptOutcome: outcome,
+        ...overrides,
+      })
+    );
+    await waitFor(() => expect(h.result.current.loading).toBe(false));
+    await act(async () => { h.result.current.submit(); await Promise.resolve(); });
+    await waitFor(() => expect(h.result.current.reconciling).toBe(false));
+    expect(h.result.current.phase).toBe('taking');
+    // Garde active : une saisie n'écrit pas de brouillon.
+    expect(answerAndMove(h.result)).toBeNull();
+    return h;
+  }
+
+  it('reload après une tentative enregistrée : le brouillon est réécrit', async () => {
+    const { result } = await recordedButStillTaking({
+      onSubmitQuiz: vi.fn(async () => ({ attemptId: 9 })),
+    });
+
+    // Rechargement (« Réessayer » d'une erreur de chargement, verdict tardif) : historique vide
+    // ici, la vue repart en passation, état relu du serveur.
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.phase).toBe('taking');
+
+    const draft = answerAndMove(result);
+    expect(draft?.currentIndex).toBe(2);
+  });
+
+  it('vrai renvoi après une tentative enregistrée (POST en échec) : le brouillon est réécrit', async () => {
+    const onSubmitQuiz = vi
+      .fn<() => Promise<{ attemptId: number }>>()
+      .mockResolvedValueOnce({ attemptId: 9 })
+      .mockRejectedValue(new Error('réseau'));
+    const { result } = await recordedButStillTaking({ onSubmitQuiz, submitErrorMessage: 'POST_KO' });
+
+    // Renvoi effectif (aucune soumission en attente de conclusion) : le POST échoue, la vue reste
+    // en passation, mais une nouvelle tentative était en jeu.
+    await act(async () => { await result.current.submit(); });
+    expect(onSubmitQuiz).toHaveBeenCalledTimes(2);
+    expect(result.current.submitError).toBe('POST_KO');
+    expect(result.current.phase).toBe('taking');
+
+    act(() => result.current.goTo(0));
+    const draft = answerAndMove(result);
+    expect(draft?.currentIndex).toBe(2);
   });
 });
 

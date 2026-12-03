@@ -18,7 +18,9 @@ execution-service (DockerEvaluator)
        │                                 TOUTES les capacités retirées sauf le minimum root,
        │                                 oom_score_adj -1000 (le PID 1 n'est jamais tué par l'OOM)
        └─ supervisor.py (root)           ← processus de CONFIANCE
-            pour chaque cas (ordre mélangé, 2 canaris insérés) :
+            dossiers de cas recopiés sous un nom aléatoire, dans un ordre tiré au sort ;
+            cases/ en 0711 (traversable, non listable) ; 2 canaris indiscernables
+            pour chaque cas (ordre mélangé) :
               1. compile                 le HARNAIS + le nonce dans un programme (le noteur,
                                          compilé par root), le CODE SOUMIS seul dans un autre
                                          (le serveur, compilé sous l'UID étudiant — sauf le
@@ -299,7 +301,7 @@ de `DockerSandbox`, sous l'UID étudiant, avec ET sans tentative d'abaissement d
 - `execution-service` construit l'arborescence (`HarnessProjects`) : `cases/<i>/src/…` par cas,
   `job.json` (`{language, timeout_ms, budget_ms,
   cases:[{index, name} | {index, canary:"pass"|"fail"}]}`).
-  Le superviseur renomme aussitôt chaque `cases/<i>` sous un nom aléatoire (128 bits, correspondance gardée par lui seul) et pose `cases/` en 0711 : ni le cwd d'un cas ni `ls /box/cases` ne révèlent plus l'index — or les canaris sont toujours en N et N+1, et le code soumis pouvait geler le seul canari « pass » (`indetermines`, jamais `incoherents`). Mesuré : `case_directories_do_not_reveal_the_canaries` (RunnerSandboxIntegrationTest), rouge sur l'image d'avant, vert après.
+  Le superviseur recrée aussitôt chaque `cases/<i>` sous un nom aléatoire (128 bits, correspondance gardée par lui seul), par COPIE et dans un ordre tiré au sort, supprime l'original, et pose `cases/` en 0711 : ni le cwd d'un cas, ni `ls /box/cases`, ni le numéro d'inode du dossier (un renommage gardait celui de la copie d'arrivée, croissant avec l'index) ne révèlent plus l'index — or les canaris sont toujours en N et N+1, et le code soumis pouvait geler le seul canari « pass » (`indetermines`, jamais `incoherents`). Tout ce qui dépend du harnais (source, binaire et sorties de compilation du noteur, sondes des noms réservés, `grader.err`, HOME/TMP du noteur) vit dans `noteur_prive/`, root:<gid du noteur> en 0710, que l'UID étudiant ne traverse pas : la vue du cwd (noms, tailles, modes, types) est la même pour un canari et un cas réel. Mesuré (RunnerSandboxIntegrationTest) : `case_directories_do_not_reveal_the_canaries` (nom et liste), `case_directory_view_is_the_same_for_canaries_and_real_cases` (C, C++, Rust, Go, Java, C# : vue du cwd identique quel que soit le harnais, canari imité compris) et `case_directory_inodes_do_not_follow_the_index`, rouges sur l'image d'avant (fichiers du noteur dans le cwd ; renommage au lieu de la copie), verts après.
   - `budget_ms` : temps total que le superviseur s'accorde pour l'ensemble des cas. Il le teste
     AVANT de démarrer un cas ; au-delà, les cas restants sont rendus « non exécuté ».
   - Un cas ne porte que son index et son nom. Les champs `harness_types`/`student_types`

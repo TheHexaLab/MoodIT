@@ -236,7 +236,11 @@ class QuizGradingListenerTest {
       assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
       racing.onAttemptSubmitted(new AttemptSubmittedEvent(5, false)); // noté « à refaire »
       release.countDown();
-      // Fil unique : cette tâche ne passe qu'une fois la première (et son finish) terminée.
+      // Fil unique : la première barrière ne passe qu'une fois la première passe ET son finish
+      // terminés ; une passe refaite que finish aurait planifiée est donc déjà en file, mais elle
+      // a pu y entrer APRÈS la première barrière. La seconde barrière, soumise ensuite, passe
+      // forcément après elle : la vérification qui suit verrait toute passe refaite.
+      realPool.submit(() -> {}).get(10, TimeUnit.SECONDS);
       realPool.submit(() -> {}).get(10, TimeUnit.SECONDS);
 
       verify(quizService, times(1)).gradeAttempt(5);
@@ -252,9 +256,14 @@ class QuizGradingListenerTest {
   }
 
   @Test
-  @DisplayName("Arrêt réel (shutdownNow) pendant une passe avec un envoi « à refaire » → aucun abandon")
+  @DisplayName("Arrêt réel (shutdownNow) pendant une passe avec un envoi « à refaire » → aucune nouvelle planification, aucun abandon")
   void shutdownNowDuringPass_withRerun_noAbandon() throws Exception {
-    ExecutorService realPool = Executors.newSingleThreadExecutor();
+    // Pool réel enveloppé pour compter les execute : le garde « fil interrompu » de finish doit
+    // empêcher toute tentative de planification après l'interruption. Sans lui, la passe refaite
+    // serait refusée par le pool arrêté puis absorbée par le garde isShutDown de run (aucun
+    // abandon) : seul ce compte le révèle. Le garde isShutDown, lui, est épinglé seul par les
+    // tests shutDown*_rejects_noAbandon (pool arrêté sans interruption).
+    CountingExecutorService realPool = new CountingExecutorService(Executors.newSingleThreadExecutor());
     QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
     CountDownLatch started = new CountDownLatch(1);
     doAnswer(inv -> {
@@ -276,8 +285,55 @@ class QuizGradingListenerTest {
     realPool.shutdownNow();
     assertThat(realPool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
 
+    // Un seul execute : la première passe. finish (sur le fil interrompu) n'a rien replanifié.
+    assertThat(realPool.executeCalls.get()).isEqualTo(1);
     verify(quizService, times(1)).gradeAttempt(5);
     verify(quizService, never()).abandonGrading(any(), any());
+  }
+
+  /**
+   * ExecutorService qui délègue tout au pool réel en comptant les appels à {@code execute} (y
+   * compris ceux que le pool refuse). Reste un ExecutorService : isShutDown le reconnaît.
+   */
+  private static final class CountingExecutorService
+      extends java.util.concurrent.AbstractExecutorService {
+    private final ExecutorService delegate;
+    final AtomicInteger executeCalls = new AtomicInteger();
+
+    CountingExecutorService(ExecutorService delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public void execute(Runnable command) {
+      executeCalls.incrementAndGet();
+      delegate.execute(command);
+    }
+
+    @Override
+    public void shutdown() {
+      delegate.shutdown();
+    }
+
+    @Override
+    public List<Runnable> shutdownNow() {
+      return delegate.shutdownNow();
+    }
+
+    @Override
+    public boolean isShutdown() {
+      return delegate.isShutdown();
+    }
+
+    @Override
+    public boolean isTerminated() {
+      return delegate.isTerminated();
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+      return delegate.awaitTermination(timeout, unit);
+    }
   }
 
   @Test

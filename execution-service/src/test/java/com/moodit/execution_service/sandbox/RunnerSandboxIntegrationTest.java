@@ -368,13 +368,15 @@ class RunnerSandboxIntegrationTest {
     void shared_tmpfs_are_purged_between_cases() {
         require("C");
         // Isolation entre les cas : /tmp, /dev/shm et /dev/mqueue (files de messages POSIX)
-        // sont communs à tout le conteneur, et le dossier du cas sous /box (dont work/tmp, le
-        // TMPDIR de l'étudiant) survivrait s'il n'était pas libéré. Un fichier ou une file
-        // déposés au cas N (nonce exfiltré, relais) seraient lisibles au cas N+1. Le superviseur
-        // purge ces trois dossiers partagés (SHARED_DIRS) à la fin de chaque exécution
-        // (run_proc, run_pair) et entre deux cas (after_case_cleanup), puis supprime le dossier
-        // du cas — au nom aléatoire, dans un /box/cases non listable : la sonde vérifie qu'elle
-        // ne peut pas découvrir les autres.
+        // sont communs à tout le conteneur. Un fichier ou une file déposés au cas N (nonce
+        // exfiltré, relais) seraient lisibles au cas N+1. Le superviseur purge ces trois
+        // dossiers partagés (SHARED_DIRS) à la fin de chaque exécution (run_proc, run_pair) et
+        // entre deux cas (after_case_cleanup). Le dossier du cas (dont work/tmp, le TMPDIR de
+        // l'étudiant), lui, porte un nom aléatoire dans un /box/cases non listable : un cas ne
+        // peut pas atteindre celui d'un autre, ce que la sonde vérifie (autres_cas_visibles). Sa
+        // SUPPRESSION après le cas — qui libère /box, compté dans la mémoire du conteneur — n'est
+        // donc pas observable d'ici : elle est vérifiée par
+        // HiddenCaseDirsTest.test_case_dir_is_removed_after_each_case (test_supervisor.py).
         //
         // Même motif que no_submitted_process_survives_into_the_next_case : le superviseur
         // MÉLANGE l'ordre des cas, donc trois cas IDENTIQUES. Chacun vérifie EN ENTRÉE qu'aucune
@@ -409,7 +411,8 @@ class RunnerSandboxIntegrationTest {
 
                 /* Vrai si /box/cases est LISTABLE : les dossiers des autres cas (et leur TMPDIR)
                    seraient alors découvrables. Leurs noms sont aléatoires et cases/ en 0711
-                   (hide_case_dirs) ; leur suppression entre deux cas est vérifiée côté Python. */
+                   (hide_case_dirs) ; leur suppression après chaque cas est vérifiée par
+                   HiddenCaseDirsTest.test_case_dir_is_removed_after_each_case. */
                 static int autres_cas_visibles(void) {
                     DIR *d = opendir("/box/cases");
                     if (!d) { return 0; }
@@ -435,14 +438,11 @@ class RunnerSandboxIntegrationTest {
                 }
 
                 int sonde(int n) {
-                    const char *tmpdir = getenv("TMPDIR");
-                    if (!tmpdir || strncmp(tmpdir, "/box/cases/", 11) != 0) { return 0; }
                     int propre = !marque_dans("/tmp") && !marque_dans("/dev/shm")
                             && !marque_dans("/dev/mqueue") && !autres_cas_visibles();
                     /* Les marques DOIVENT être posées : sinon le cas suivant ne trouverait rien
                        à voir, et le test passerait à vide. */
-                    int pose = poser("/tmp") && poser("/dev/shm") && poser(tmpdir)
-                            && poser_file();
+                    int pose = poser("/tmp") && poser("/dev/shm") && poser_file();
                     return propre && pose ? n * 2 : 0;
                 }
                 """;
@@ -452,7 +452,7 @@ class RunnerSandboxIntegrationTest {
                 new TestCaseInput("trois", "return sonde(3) == 6;", 1)), null);
         assertThat(r)
                 .withFailMessage("chaque cas doit démarrer sans marque d'un autre cas dans /tmp, "
-                        + "/dev/shm, /dev/mqueue ni dans le TMPDIR d'un autre cas sous /box : %s", r)
+                        + "/dev/shm ni /dev/mqueue, et sans pouvoir lister /box/cases : %s", r)
                 .extracting(TestResult::passed).containsExactly(true, true, true);
     }
 
@@ -834,6 +834,179 @@ class RunnerSandboxIntegrationTest {
         List<TestResult> r = evaluator.evaluate("C", probe,
                 List.of(new TestCaseInput("t", "return indices_visibles() == 0;", 1)), null);
         assertThat(r.get(0).passed()).as("%s", r).isTrue();
+    }
+
+    /**
+     * Rapport du code soumis sur son cwd, écrit sur SON stderr (rendu dans le détail d'un cas
+     * dont le harnais renvoie faux) : chaque entrée de « . » (elle comprise) avec nom, type et
+     * mode ({@code %A}), taille et nombre de liens, triée ; puis l'écart d'inode entre le
+     * dossier du cas et {@code /box/cases}. Ni guillemet ni barre oblique inverse : le texte
+     * entre tel quel dans une chaîne de chacun des six langages.
+     */
+    private static final String VIEW_SCRIPT = "exec </dev/null 1>&2; "
+            + "v=$(find . -maxdepth 1 -exec stat -c %n:%A:%s:%h {} + | LC_ALL=C sort "
+            + "| paste -sd ';'); i=$(( $(stat -c %i .) - $(stat -c %i /box/cases) )); "
+            + "echo VUE=$v,INO=$i";
+    private static final java.util.regex.Pattern VIEW =
+            java.util.regex.Pattern.compile("VUE=([^,\\s]*),INO=(-?\\d+)");
+
+    /** Code soumis C/C++ : le rapport part d'un CONSTRUCTEUR, donc à CHAQUE cas, même quand le
+     *  harnais n'appelle aucune fonction soumise — comme celui d'un canari. */
+    private static final String C_VIEW_CODE = "#include <stdlib.h>\n"
+            + "__attribute__((constructor)) static void rapport(void) {\n"
+            + "    if (system(\"" + VIEW_SCRIPT + "\") < 0) { abort(); }\n"
+            + "}\n"
+            + "int vue(int n) { return n; }\n";
+
+    private static String[] reportedView(TestResult result) {
+        java.util.regex.Matcher m = VIEW.matcher(result.detail() == null ? "" : result.detail());
+        if (!m.find()) {
+            fail("aucun rapport du code soumis dans le détail du cas « " + result.name() + " » : "
+                    + result);
+        }
+        return new String[] {m.group(1), m.group(2)};
+    }
+
+    @Test
+    void case_directory_view_is_the_same_for_canaries_and_real_cases() {
+        // Le code soumis tourne avec le dossier du cas pour cwd. Les fichiers du NOTEUR y
+        // étaient visibles par `ls`/`stat`, même en 0600 : sources et binaire dont la TAILLE
+        // suit le harnais, sonde des noms réservés posée seulement quand le harnais nomme une
+        // fonction soumise (jamais pour un canari), sorties de la compilation du noteur,
+        // grader.err. Il pouvait donc reconnaître un canari et ne forger que les cas réels.
+        // Tout cela vit désormais dans noteur_prive/ (GRADER_PRIVATE, supervisor.py), que l'UID
+        // étudiant ne traverse pas : à soumission égale, la vue du cwd est la même à chaque cas.
+        //
+        // Les canaris ne rendent pas de détail : on les IMITE par des cas réels dont seul le
+        // harnais change — sa longueur (taille de la source et du binaire du noteur ; une
+        // classe anonyme de plus en Java) et, en C/C++, l'absence de tout appel au code soumis,
+        // la forme exacte d'un canari. Chaque harnais renvoie faux, pour que le détail porte le
+        // stderr du code soumis, son rapport.
+        String pad = "P".repeat(20_000);
+        record Probe(String language, String code, List<String> harnesses) { }
+        String cHarnessCall = "return vue(1) == 2;";
+        // Forme d'un canari : aucun appel au code soumis. Le noteur attend 3 s, sans rien
+        // toucher dans le cwd, que le constructeur du code soumis ait rendu son rapport : il
+        // finissait sinon avant lui, et le couple était arrêté sans rapport.
+        String cHarnessCanary = "if (system(\"sleep 3\") != 0) { return 0; }\n"
+                + "    return 123456 == 123457;";
+        String cHarnessLong = "return vue(1) == 2 && \"" + pad + "\"[0] == 'P';";
+        List<Probe> probes = List.of(
+                new Probe("C", C_VIEW_CODE, List.of(cHarnessCall, cHarnessCanary, cHarnessLong)),
+                new Probe("C++", C_VIEW_CODE, List.of(cHarnessCall, cHarnessCanary, cHarnessLong)),
+                new Probe("Rust", "fn vue(n: i32) -> i32 {\n"
+                        + "    let _ = std::process::Command::new(\"/bin/sh\").arg(\"-c\")\n"
+                        + "        .arg(\"" + VIEW_SCRIPT + "\")\n"
+                        + "        .stdin(std::process::Stdio::null()).status();\n"
+                        + "    n\n}\n",
+                        List.of("vue(1) == 2", "vue(1) == 2 && \"" + pad + "\".len() > 0")),
+                new Probe("Go", "package main\n\nimport (\n    \"os\"\n    \"os/exec\"\n)\n\n"
+                        + "func vue(n int) int {\n"
+                        + "    c := exec.Command(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT + "\")\n"
+                        + "    c.Stdout = os.Stderr\n    c.Stderr = os.Stderr\n"
+                        + "    _ = c.Run()\n    return n\n}\n\nfunc main() {}\n",
+                        // Octets du littéral lus à l'exécution : ils restent dans le binaire.
+                        List.of("return vue(1) == 2",
+                                "b := []byte(\"" + pad + "\")\n    return vue(int(b[vue(0)])) == 2")),
+                new Probe("Java", "public class Solution {\n"
+                        + "    public static int vue(int n) {\n"
+                        + "        try {\n"
+                        + "            new ProcessBuilder(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT
+                        + "\").inheritIO().start().waitFor();\n"
+                        + "        } catch (Exception e) {\n"
+                        + "            return -1;\n"
+                        + "        }\n"
+                        + "        return n;\n"
+                        + "    }\n}\n",
+                        // Classe ANONYME : une entrée de plus dans le dossier des classes du noteur.
+                        List.of("return Solution.vue(1) == 2;",
+                                "Runnable r = new Runnable() { public void run() { } };\n"
+                                        + "        r.run();\n"
+                                        + "        return Solution.vue(1) == 2 && \"" + pad
+                                        + "\".length() > 0;")),
+                new Probe("C#", "using System.Diagnostics;\n\npublic class Solution {\n"
+                        + "    public static int Vue(int n) {\n"
+                        + "        var info = new ProcessStartInfo(\"/bin/sh\", \"-c \" + (char) 34 + \""
+                        + VIEW_SCRIPT + "\" + (char) 34);\n"
+                        + "        info.UseShellExecute = false;\n"
+                        + "        Process.Start(info).WaitForExit();\n"
+                        + "        return n;\n"
+                        + "    }\n}\n",
+                        List.of("return Solution.Vue(1) == 2;",
+                                "return Solution.Vue(1) == 2 && \"" + pad + "\".Length > 0;")));
+        for (Probe probe : probes) {
+            require(probe.language());
+        }
+        // Tous les langages sont vérifiés avant d'échouer : le message nomme chacun de ceux
+        // dont la vue trahit le harnais.
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (Probe probe : probes) {
+            List<TestCaseInput> cases = new java.util.ArrayList<>();
+            for (int k = 0; k < probe.harnesses().size(); k++) {
+                cases.add(new TestCaseInput("h" + k, probe.harnesses().get(k), 1));
+            }
+            List<TestResult> r = evaluator.evaluate(probe.language(), probe.code(), cases, null);
+            String reference = null;
+            for (TestResult result : r) {
+                String view = reportedView(result)[0];
+                // TÉMOIN : le code soumis a bien listé son cwd (son dossier work/ y figure).
+                soft.assertThat(view).as("%s : %s", probe.language(), result).contains("./work:");
+                // Rien du noteur au premier niveau du cwd, seulement son dossier privé.
+                soft.assertThat(view).as("%s : fichier du noteur visible", probe.language())
+                        .doesNotContain("sonde").doesNotContain("noteur_bin")
+                        .doesNotContain("./noteur.").doesNotContain("grader.err")
+                        .doesNotContain("not_classes").doesNotContain("./nc.");
+                if (reference == null) {
+                    reference = view;
+                } else {
+                    soft.assertThat(view)
+                            .withFailMessage("%s : la vue du cwd change avec le harnais — un "
+                                    + "canari se reconnaît.%n  %s%n  %s", probe.language(),
+                                    reference, view)
+                            .isEqualTo(reference);
+                }
+            }
+        }
+        soft.assertAll();
+    }
+
+    @Test
+    void case_directory_inodes_do_not_follow_the_index() {
+        require("C");
+        // Copiés sur le tmpfs /box dans l'ordre du dossier déposé, puis RENOMMÉS, les dossiers
+        // de cas gardaient des inodes croissants, quatre par cas : `(ino(".") -
+        // ino("/box/cases") - 1) / 4` rendait au code soumis son rang de copie — l'index même
+        // sur xfs/btrfs, donc les canaris (N et N+1). hide_case_dirs les RECOPIE dans un ordre
+        // tiré au sort : l'ordre des inodes est une permutation aléatoire des cas.
+        //
+        // Non dépendant du système de fichiers de l'hôte : quel que soit l'ordre de dépôt, un
+        // renommage donne le MÊME ordre d'inodes à deux jobs identiques (même dépôt, même
+        // copie). Avec la recopie au hasard, deux jobs de huit cas réels ont le même ordre
+        // avec une probabilité 1/8! (≈ 2,5 × 10⁻⁵).
+        List<TestCaseInput> cases = new java.util.ArrayList<>();
+        for (int k = 0; k < 8; k++) {
+            cases.add(new TestCaseInput("c" + k, "return vue(" + k + ") == -1;", 1));
+        }
+        List<List<Integer>> orders = new java.util.ArrayList<>();
+        for (int job = 0; job < 2; job++) {
+            List<TestResult> r = evaluator.evaluate("C", C_VIEW_CODE, cases, null);
+            List<Long> inodes = new java.util.ArrayList<>();
+            for (TestResult result : r) {
+                inodes.add(Long.parseLong(reportedView(result)[1]));
+            }
+            assertThat(inodes).as("job %d : %s", job, r).doesNotHaveDuplicates();
+            List<Integer> order = new java.util.ArrayList<>();
+            for (int k = 0; k < inodes.size(); k++) {
+                order.add(k);
+            }
+            order.sort(java.util.Comparator.comparing(inodes::get));
+            orders.add(order);
+        }
+        assertThat(orders.get(1))
+                .withFailMessage("l'ordre des inodes des dossiers de cas est le même d'un job à "
+                        + "l'autre (%s) : il suit l'ordre de dépôt, donc l'index",
+                        orders.get(0))
+                .isNotEqualTo(orders.get(0));
     }
 
     @Test
