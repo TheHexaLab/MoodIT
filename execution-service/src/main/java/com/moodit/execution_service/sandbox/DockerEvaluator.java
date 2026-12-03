@@ -404,7 +404,8 @@ public class DockerEvaluator {
             boolean internal) {
         JsonNode root;
         try {
-            root = MAPPER.readTree(run.stdout());
+            // Lu sur les OCTETS : pas de copie UTF-16 du JSON (cf. ContainerRun).
+            root = MAPPER.readTree(run.stdoutBytes());
         } catch (RuntimeException e) {
             log.warn("Sortie du superviseur illisible (exit {}) : {}", run.exitCode(),
                     truncate(run.stderr()));

@@ -3410,6 +3410,19 @@ class Review246bTest(unittest.TestCase):
             self.assertIn('"|new|%s::new"' % typ, stub)
             self.assertEqual(branches.count('"new|%s::new" =>' % typ), 1)
 
+    def test_java_lang_types_match_the_jdk_25_of_the_image(self):
+        # `Compiler` (retiré en JDK 21) et `StringTemplate` (retiré en 23) : une classe soumise
+        # de ce nom, employée par le harnais, était refusée à tort (« … java.lang »).
+        for name in ("Compiler", "StringTemplate", "StableValue"):   # StableValue : aperçu en 25
+            self.assertNotIn(name, supervisor.JAVA_LANG_TYPES)
+        self.assertEqual([], supervisor.java_shadowed_names(
+            ["Solution", "Compiler"], "return new Compiler().compile(\"x\") == 1;"))
+        for name in ("IO", "ScopedValue", "MatchException", "WrongThreadException", "Record"):
+            self.assertIn(name, supervisor.JAVA_LANG_TYPES)
+        # Relevé du JDK 25.0.5 de moodit-runner-java : 108 types publics de premier niveau, dont
+        # StableValue (aperçu) : 107 retenus.
+        self.assertEqual(107, len(supervisor.JAVA_LANG_TYPES))
+
     def test_java_class_shadowing_java_lang_used_by_harness(self):
         harness = "return new StringBuffer(\"abc\").reverse().toString().equals(Solution.inv(\"abc\"));"
         self.assertEqual(supervisor.java_shadowed_names(["Solution", "StringBuffer"], harness),
@@ -4985,6 +4998,18 @@ class SubmittedCodeStageTest(unittest.TestCase):
         self.assertLess(probe, announce)
         self.assertLess(probe, source.index("STUDENT_FILTER_UNAVAILABLE"))
         self.assertLess(source.index("STUDENT_FILTER_UNAVAILABLE"), announce)
+
+    def test_filter_probe_child_is_an_oom_victim(self):
+        # Le fils de sonde, lancé par le PID 1 à -1000, passe par mark_oom_victim comme tout
+        # processus du superviseur ; un échec de celle-ci ne change pas le verdict de la sonde.
+        source = inspect.getsource(supervisor.student_filter_available)
+        fork = source.index("os.fork()")
+        self.assertLess(fork, source.index("mark_oom_victim()"))
+        self.assertLess(source.index("mark_oom_victim()"), source.index("_STUDENT_FILTER\n"))
+        if hasattr(os, "fork") and sys.platform.startswith("linux"):
+            with unittest.mock.patch.object(supervisor, "mark_oom_victim",
+                                            side_effect=OSError("refusé")):
+                self.assertTrue(supervisor.student_filter_available())
 
     def test_filter_probe_fails_without_a_prepared_filter(self):
         with unittest.mock.patch.object(supervisor, "_STUDENT_FILTER", None):

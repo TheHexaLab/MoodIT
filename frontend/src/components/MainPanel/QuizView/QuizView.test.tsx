@@ -12,6 +12,8 @@ import { SubmissionRejectedError } from './quizAttempt';
  */
 
 afterEach(cleanup);
+// Un test en temps simulé qui échoue avant son `useRealTimers` ne doit pas fausser les suivants.
+afterEach(() => vi.useRealTimers());
 beforeEach(() => localStorage.clear());
 
 const course: Course = { id: 1, name: 'INF1010' };
@@ -874,6 +876,8 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
   });
 
   it('focus demandé pour une puce absente (une seule tentative) : pas rendu plus tard à une autre tentative', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     // Revue #246 : relance aboutie de l'unique tentative #9 → focus demandé pour sa puce, sans
     // barre (une tentative). La demande restait en attente : après « Refaire » et la soumission de
     // #10, la barre à deux puces focalisait #9, qui n'est pas la tentative affichée.
@@ -895,11 +899,11 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
       onSubmitQuiz: vi.fn(async () => ({ attemptId: 10 })),
     };
     const { rerender } = render(<QuizView {...props} attemptOutcome={null} />);
-    await waitFor(() =>
+    await vi.waitFor(() =>
       expect(screen.getByText('Tentative transmise à votre enseignant')).toBeTruthy()
     );
     rerender(<QuizView {...props} attemptOutcome={{ quizId: 55, attemptId: 9, ok: true }} />);
-    await waitFor(() => expect(liveRegion()?.textContent).toBe(GRADED_NOTICE));
+    await vi.waitFor(() => expect(liveRegion()?.textContent).toBe(GRADED_NOTICE));
     expect(screen.queryByText('#1 · 2/3')).toBeNull(); // une seule tentative : pas de barre
 
     fireEvent.click(screen.getByText('Refaire le quiz'));
@@ -909,12 +913,15 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
     fireEvent.click(screen.getByText('Soumettre'));
     // Verdict poussé de #10 (sinon le sondage de l'historique, toutes les 1,5 s, le trouve).
     rerender(<QuizView {...props} attemptOutcome={{ quizId: 55, attemptId: 10, ok: true }} />);
-    await waitFor(
-      () => expect(screen.getByText('#2 · 2/3').getAttribute('aria-pressed')).toBe('true'),
-      { timeout: 4000 }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    await vi.waitFor(() =>
+      expect(screen.getByText('#2 · 2/3').getAttribute('aria-pressed')).toBe('true')
     );
     expect(document.activeElement?.textContent).not.toBe('#1 · 2/3');
     expect(document.activeElement).toBe(document.body);
+    vi.useRealTimers();
   });
 
   it('puce dont la lecture échoue puis « Réessayer » : le focus ne va pas à la puce demandée avant l’échec', async () => {

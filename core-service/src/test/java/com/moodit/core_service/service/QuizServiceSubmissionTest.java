@@ -402,7 +402,10 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(userRepository.findByEmail(EMAIL)).thenReturn(Optional.of(eva));
             when(attemptRepository.saveAndFlush(any(Attempt.class))).thenAnswer(inv -> inv.getArgument(0));
 
-            service.submitQuiz(4, body(), EMAIL);
+            // Réponse AVEC code sur la question à choix : seul son TYPE doit écarter la tâche (une
+            // réponse vide serait écartée avant, faute de code, sans exercer le filtre de type).
+            service.submitQuiz(4, body(SubmittedAnswerDTO.builder().questionId(10)
+                    .answerIds(List.of(1)).code("print(1)").build()), EMAIL);
 
             ArgumentCaptor<AttemptSubmittedEvent> event = ArgumentCaptor.forClass(AttemptSubmittedEvent.class);
             verify(eventPublisher).publishEvent(event.capture());
@@ -840,8 +843,8 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         }
 
         @Test
-        @DisplayName("Démarrage → chaque pending revient avec son pool (harnais ou non)")
-        void pendingGradings_routedByHarness() {
+        @DisplayName("Démarrage → chaque pending revient avec son pool (code à exécuter ou non)")
+        void pendingGradings_routedByCodeToExecute() {
             Question choiceOnly = question(40, SINGLE, 1.0, 0);
             Quiz choiceQuiz = quiz(5, course(1), choiceOnly);
             Attempt choiceAttempt = attempt(71, choiceQuiz, eva, 1, "pending");

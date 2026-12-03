@@ -117,9 +117,6 @@ class RunnerSandboxIntegrationTest {
                 new DockerSandbox("", 512, 512, 2.0), "moodit-runner-",
                 System.getenv().getOrDefault("MOODIT_RUNNER_TAG", "latest"));
         String probe = """
-                #include <fcntl.h>
-                #include <mqueue.h>
-                #include <stdio.h>
                 #include <string.h>
                 #include <sys/ipc.h>
                 #include <sys/msg.h>
@@ -171,36 +168,13 @@ class RunnerSandboxIntegrationTest {
                 }
 
                 int temoin(int n) { return n * 2; }
-
-                /* Files de messages POSIX (/dev/mqueue) : hors tmpfs et comptées dans le cgroup,
-                   elles ne sont bornées que par RLIMIT_MSGQUEUE (ulimit FIXÉ par DockerSandbox).
-                   Rend le nombre de files créées avant le refus (au plus 4096 tentatives). */
-                static int files_posix(void) {
-                    char nom[64];
-                    int crees = 0;
-                    for (int i = 0; i < 4096; i++) {
-                        snprintf(nom, sizeof nom, "/sonde-rlimit-%d", i);
-                        mqd_t q = mq_open(nom, O_CREAT | O_RDWR, 0600, NULL);
-                        if (q == (mqd_t) -1) { break; }
-                        crees++;
-                    }
-                    return crees;
-                }
-
-                /* Le refus vient TÔT (moins de 64 files) ET au moins une passe : sans le témoin,
-                   un mq_open toujours refusé ferait passer le test à vide. */
-                int files_bornees(int n) {
-                    int crees = files_posix();
-                    return crees >= 1 && crees < 64 ? n * 2 : 0;
-                }
                 """;
         List<TestResult> r = small.evaluate("C", probe, List.of(
                 new TestCaseInput("segments détachés", "return doubler(5) == 10;", 1),
                 new TestCaseInput("segments gardés", "return garder(5) == 10;", 1),
                 new TestCaseInput("file de messages", "return file(5) == 10;", 1),
                 new TestCaseInput("sémaphores", "return semaphores(5) == 10;", 1),
-                new TestCaseInput("témoin", "return temoin(5) == 10;", 1),
-                new TestCaseInput("files POSIX", "return files_bornees(5) == 10;", 1)), null);
+                new TestCaseInput("témoin", "return temoin(5) == 10;", 1)), null);
         assertThat(r.get(0).passed())
                 .withFailMessage("les segments détachés doivent être rendus au fur et à mesure "
                         + "(kernel.shm_rmid_forced) : %s", r.get(0))
@@ -216,9 +190,43 @@ class RunnerSandboxIntegrationTest {
                 .withFailMessage("le témoin doit réussir : le programme compile et tourne : %s",
                         r.get(4))
                 .isTrue();
-        assertThat(r.get(5).passed())
-                .withFailMessage("les files POSIX doivent être refusées tôt (RLIMIT_MSGQUEUE "
-                        + "fixé par DockerSandbox), après au moins une : %s", r.get(5))
+    }
+
+    @Test
+    void posix_message_queues_are_bounded_early() {
+        require("C");
+        // Files de messages POSIX (/dev/mqueue, montée d'office par Docker) : comme l'IPC System
+        // V, elles sont comptées dans le cgroup HORS des tmpfs bornés, et seul RLIMIT_MSGQUEUE
+        // les borne (par UID réel, ~800 Kio : une dizaine de files aux attributs par défaut).
+        // Une borne relevée laissait le code soumis tenir assez de mémoire hors de son RSS pour
+        // pousser l'OOM vers le superviseur. La sonde crée des files de noms distincts jusqu'au
+        // refus : il doit venir TÔT (moins de 64 files), après au moins une réussite — sans ce
+        // témoin, un mq_open toujours refusé ferait passer le test à vide. La valeur de l'ulimit
+        // posé dans le HostConfig est épinglée par DockerSandboxTest ; ce test vérifie la borne
+        // EFFECTIVE dans le vrai conteneur.
+        String probe = """
+                #include <fcntl.h>
+                #include <mqueue.h>
+                #include <stdio.h>
+
+                int files_bornees(int n) {
+                    char nom[64];
+                    int crees = 0;
+                    for (int i = 0; i < 4096; i++) {
+                        snprintf(nom, sizeof nom, "/sonde-rlimit-%d", i);
+                        mqd_t q = mq_open(nom, O_CREAT | O_RDWR, 0600, NULL);
+                        if (q == (mqd_t) -1) { break; }
+                        crees++;
+                    }
+                    return crees >= 1 && crees < 64 ? n * 2 : 0;
+                }
+                """;
+        List<TestResult> r = evaluator.evaluate("C", probe,
+                List.of(new TestCaseInput("files POSIX", "return files_bornees(5) == 10;", 1)), null);
+        assertThat(r.get(0).passed())
+                .withFailMessage("les files POSIX doivent être bornées par RLIMIT_MSGQUEUE (refus "
+                        + "avant 64 files, après au moins une) ; la valeur fixée est vérifiée par "
+                        + "DockerSandboxTest : %s", r.get(0))
                 .isTrue();
     }
 

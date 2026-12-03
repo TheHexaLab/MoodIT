@@ -20,9 +20,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.task.TaskRejectedException;
 
 /**
- * Aiguillage de la correction (#116) : un quiz avec harnais part sur le pool du code, un quiz sans
- * harnais sur le pool rapide, et une tâche refusée abandonne la tentative au lieu de la laisser
- * pending pour toujours.
+ * Aiguillage de la correction (#116) : une tentative avec du code à exécuter (question Code avec
+ * harnais et code soumis) part sur le pool du code, une tentative sans rien à exécuter sur le pool
+ * rapide, et une tâche refusée abandonne la tentative au lieu de la laisser pending pour toujours.
  */
 class QuizGradingListenerTest {
 
@@ -53,7 +53,7 @@ class QuizGradingListenerTest {
   }
 
   @Test
-  void quizWithHarness_gradedOnCodePool() {
+  void codeToExecute_gradedOnCodePool() {
     listener.onAttemptSubmitted(new AttemptSubmittedEvent(7, true));
 
     verify(codeExecutor).execute(any());
@@ -62,7 +62,7 @@ class QuizGradingListenerTest {
   }
 
   @Test
-  void quizWithoutHarness_gradedOnFastPool() {
+  void nothingToExecute_gradedOnFastPool() {
     listener.onAttemptSubmitted(new AttemptSubmittedEvent(8, false));
 
     verify(quickExecutor).execute(any());

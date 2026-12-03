@@ -115,9 +115,10 @@ function TestResults({
             </span>
             {/* Diagnostic du serveur (« Tester » seulement) : sans lui, un harnais refusé ne
                 montrait qu'une croix, sans dire quelle forme écrire. */}
-            {!t.passed && t.detail && (t.detail.includes('\n') ? (
+            {!t.passed && t.detail && (t.detail.trimEnd().includes('\n') ? (
               // Sortie de plusieurs lignes (compilateur) : jamais enroulée, pour garder les repères
               // « ^~~ » sous leurs colonnes ; le bloc défile, donc il est focalisable au clavier.
+              // `trimEnd` : un stderr d'une ligne arrive avec son saut de ligne final.
               <pre
                 className={[styles.testDetail, styles.testDetailOutput].join(' ')}
                 tabIndex={0}

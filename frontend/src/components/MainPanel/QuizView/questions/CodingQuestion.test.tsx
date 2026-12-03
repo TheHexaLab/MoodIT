@@ -331,6 +331,15 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     expect(screen.queryByRole('region')).toBeNull();
   });
 
+  it('stderr d’une ligne avec son saut de ligne final : phrase enroulée, sans région focalisable', () => {
+    renderDetail('attendu 5\n');
+    const detail = screen.getByText('attendu 5');
+    expect(detail.tagName).toBe('PRE');
+    expect(detail.className).not.toMatch(/testDetailOutput/);
+    expect(detail.hasAttribute('tabindex')).toBe(false);
+    expect(screen.queryByRole('region')).toBeNull();
+  });
+
   it('libellé du diagnostic surchargeable (labels.testDetailAria)', () => {
     render(
       <CodingQuestion

@@ -645,7 +645,8 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   mode exec des interprétés, SQL et vues, « Exécuter » et « Tester ») tourne dans
   des conteneurs jetables `moodit-runner-*` (réseau coupé, écritures étudiantes confinées aux
   tmpfs bornés `/box`, `/tmp` et `/dev/shm` — dimensionnés d'après la mémoire du conteneur et
-  comptés dedans —, `SANDBOX_MEMORY_MB` de mémoire, 512 PID, `SANDBOX_CPUS`,
+  comptés dedans —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
+  par UID), `SANDBOX_MEMORY_MB` de mémoire, 512 PID, `SANDBOX_CPUS`,
   `no-new-privileges` ; toutes les capacités retirées sauf le minimum du superviseur root). Dans le conteneur, le code étudiant
   tourne sous un UID dédié sans toolchain, harnais verrouillé en 700 root ; le verdict est
   fail-closed et gardé par des canaris anti-falsification (`docker/runners/README.md`).
@@ -682,7 +683,8 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   places vides, plus fait attendre des corrections dans la file d'execution-service jusqu'à leur
   abandon. Les deux se règlent dans
   `docker-compose-hetzner.yml`, l'un dans le bloc de core-service, l'autre dans celui
-  d'execution-service. Les quiz SANS harnais passent par un autre pool (`quizExecutor`) et
+  d'execution-service. Les tentatives SANS code à exécuter (quiz sans harnais, ou réponses Code vides) passent par un
+  autre pool (`quizExecutor`) et
   n'attendent jamais derrière une correction compilée. Au-delà de la file du pool de code
   (`QUIZ_CODE_GRADING_QUEUE`, 500), une soumission est refusée proprement : tentative supprimée,
   `quiz:attempt-failed` poussé, l'étudiant resoumet (sauf relance de l'enseignant, ou plafond

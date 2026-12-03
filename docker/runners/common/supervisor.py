@@ -294,9 +294,10 @@ def mark_oom_victim(score=OOM_ADJ_SUBMITTED):
     Le superviseur est le PID 1 du conteneur : si l'OOM le tue, le conteneur meurt sans JSON —
     panne, 502, tentative supprimée et rejouable à volonté. Il est donc lancé à -1000, « jamais
     tué » (DockerSandbox.SUPERVISOR_OOM_SCORE_ADJ), et CHAQUE processus qu'il lance — code
-    soumis, noteur, compilations, javap/nm, aide de kill_student_uid, rm de remove_tree —
-    passe par ici, et run_proc/run_pair l'appliquent d'office (oom_victim_first). Un enfant oublié hériterait de
-    -1000 : intuable, il bloquerait l'OOM du cgroup au lieu d'être tué.
+    soumis, noteur, compilations, javap/nm, aide de kill_student_uid, rm de remove_tree, fils de
+    sonde de student_filter_available — passe par ici, et run_proc/run_pair l'appliquent
+    d'office (oom_victim_first). Un enfant oublié hériterait de -1000 : intuable, il bloquerait
+    l'OOM du cgroup au lieu d'être tué.
 
     IRRÉVERSIBLE : écrite par root qui DÉTIENT CAP_SYS_RESOURCE (DockerSandbox l'accorde au
     conteneur pour cette seule raison), la valeur relève aussi le plancher du processus
@@ -464,6 +465,13 @@ def student_filter_available():
         return False
     pid = os.fork()
     if pid == 0:
+        # Fils jetable, mais lancé par le PID 1 à -1000 : victime de l'OOM avant lui, comme tout
+        # processus du superviseur (cf. mark_oom_victim). Un échec ici ne dit rien du filtre :
+        # il n'entre pas dans le verdict de la sonde.
+        try:
+            mark_oom_victim()
+        except BaseException:
+            pass
         try:
             prctl, fprog_address, _ = _STUDENT_FILTER
             ok = (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
@@ -1614,7 +1622,10 @@ def grader_dir(case_dir, name):
 
 
 def base_env(case_dir):
-    """Environnement de la phase de COMPILATION (root) ; run_student le dérive pour l'étudiant."""
+    """Environnement de BASE d'un cas. Il sert tel quel aux compilations et aux outils lancés par
+    root (javap, javac du serveur Java), et il est DÉRIVÉ, avec un HOME et un TMPDIR propres, en
+    g_env (noteur) et s_env (étudiant) pour run_pair ; la compilation du code soumis prend
+    student_build_env."""
     return {
         # PATH de l'IMAGE (toolchains sous /opt/java, /usr/local/go…), pas une liste codée en dur.
         "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
@@ -1914,7 +1925,9 @@ def prep_run(case_dir, src):
     """Après compilation : sources ET caches de build verrouillés — gocache, dépôt cargo,
     target, HOME/TMP de compilation contiennent des copies des sources substituées (jeton,
     canaris), leur lecture par l'étudiant serait une extraction silencieuse. Les artefacts à
-    exécuter sont rouverts ensuite (open_artifacts / chmod du binaire)."""
+    exécuter ne sont pas touchés ici : leurs appelants (finish_rpc_pair ; run_java_rpc pour les
+    dossiers de classes) leur donnent propriétaire et mode juste AVANT (set_owner_mode,
+    set_owner_mode_tree)."""
     lock_sources(src)
     for cache in (os.path.join(BOX, "gocache"), os.path.join(BOX, "cargo"),
                   os.path.join(case_dir, "target"), os.path.join(case_dir, "home_build"),
@@ -2484,17 +2497,21 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
     return "\n".join(src_lines) + "\n"
 
 
-# Types PUBLICS de premier niveau de java.lang (JDK 25). Le bouchon recopie les classes de
+# Types PUBLICS de premier niveau de java.lang, relevés dans le JDK 25.0.5 de l'image
+# moodit-runner-java (système de fichiers jrt:/, classes publiques sans `$`), HORS APERÇU :
+# `StableValue` (aperçu en 25) n'est pas utilisable sans --enable-preview, donc par aucun
+# harnais. `Compiler` (retiré en 21) et `StringTemplate` (retiré en 23) n'y sont plus : une
+# classe soumise de ce nom était refusée à tort. Le bouchon recopie les classes de
 # premier niveau du code soumis dans le paquet du NOTEUR ; un type du meme paquet l'emporte sur
 # l'import implicite de java.lang. Une `class StringBuffer` soumise detournait donc vers le code
 # note le `new StringBuffer(...)` dont le harnais se sert pour calculer l'attendu.
 JAVA_LANG_TYPES = frozenset("""
     Appendable AutoCloseable CharSequence Cloneable Comparable Iterable Readable Runnable
-    Boolean Byte Character Class ClassLoader ClassValue Compiler Double Enum Float IO
+    Boolean Byte Character Class ClassLoader ClassValue Double Enum Float IO
     InheritableThreadLocal Integer Long Math Module ModuleLayer Number Object Package Process
     ProcessBuilder ProcessHandle Record Runtime RuntimePermission ScopedValue SecurityManager
     Short StackTraceElement StackWalker StrictMath String StringBuffer StringBuilder
-    StringTemplate System Thread ThreadGroup ThreadLocal Throwable Void
+    System Thread ThreadGroup ThreadLocal Throwable Void
     ArithmeticException ArrayIndexOutOfBoundsException ArrayStoreException ClassCastException
     ClassNotFoundException CloneNotSupportedException EnumConstantNotPresentException Exception
     IllegalAccessException IllegalArgumentException IllegalCallerException
@@ -7315,7 +7332,8 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
             # Go travaille par MODULE : on cloisonne le dossier entier, récursivement.
             set_owner_mode_tree(fpath, uid, uid, 0o600, 0o700)
             continue
-        # Sans suivre de lien : etu_src et bin_etu vivent dans le chantier de l'etudiant.
+        # Sans suivre de lien : la source etu.<ext> et le binaire etu_bin vivent dans le
+        # chantier de l'etudiant.
         set_owner_mode(fpath, uid, uid, mode)
     prep_run(case_dir, os.path.join(case_dir, "src"))
     work = os.path.join(case_dir, "work")

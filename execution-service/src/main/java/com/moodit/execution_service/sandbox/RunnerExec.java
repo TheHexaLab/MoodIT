@@ -139,7 +139,8 @@ public class RunnerExec {
     private static Result parse(DockerSandbox.ContainerRun run) {
         JsonNode root;
         try {
-            root = MAPPER.readTree(run.stdout());
+            // Lu sur les OCTETS : pas de copie UTF-16 du JSON (cf. ContainerRun).
+            root = MAPPER.readTree(run.stdoutBytes());
         } catch (RuntimeException e) {
             throw DockerEvaluator.deadSupervisor(run,
                     "Réponse du runner illisible (exit " + run.exitCode() + ")");

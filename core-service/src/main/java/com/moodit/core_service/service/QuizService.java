@@ -415,7 +415,7 @@ public class QuizService {
             // même étudiant et le même quiz, une tentative pending (sa soumission, ou une relance
             // de l'enseignant). C'est donc TOUJOURS une correction en cours, jamais « déjà soumis »
             // : relire seulement le pending de l'autre écriture ne suffirait pas, car sur un quiz
-            // sans harnais elle passe en done en quelques millisecondes (ou est supprimée) et la
+            // sans code à exécuter elle passe en done en quelques millisecondes (ou est supprimée) et la
             // relecture ne trouverait plus rien. Reste à distinguer la relance, relue dans une
             // transaction NOUVELLE : celle de l'insert est annulée — sous PostgreSQL, une
             // transaction en erreur refuse toute requête jusqu'à son rollback. Sur un quiz SANS

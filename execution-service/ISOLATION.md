@@ -193,7 +193,7 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
   et deux conteneurs simultanés ne doivent pas partager le leur.
   Mesures, vecteur par vecteur, et restes ouverts : `docker/runners/README.md`, « Conteneur mort
   sans verdict ».
-- **Journaux relus par le service** : au plus 16 Mo par flux (`DockerSandbox.LOG_CAP_BYTES`) ;
+- **Journaux relus par le service** : au plus 32 Mio par flux (`DockerSandbox.LOG_CAP_BYTES` ; pire cas légitime ~17,3 Mo, le JSON du mode exec portant quatre sorties) ;
   au-delà, la sortie n'est pas un verdict (502).
 - **Arrêt du service** : les conteneurs en vol sont supprimés dès la fermeture du contexte
   (`ContextClosedEvent`, avant l'arrêt progressif du serveur web — `DockerSandbox.removeInFlight`),

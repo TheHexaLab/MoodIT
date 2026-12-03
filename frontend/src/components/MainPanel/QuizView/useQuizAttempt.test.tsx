@@ -575,6 +575,8 @@ describe('réconciliation via polling de secours', () => {
   });
 
   it('409 « en_cours » AVEC id : conclut sur cette tentative, même déjà dans l’historique relu', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     // La correction concurrente (#6) a fini avant toute relecture, et aucun verdict n'arrive :
     // seul son id (donné par core) permet de la reconnaître dans l'historique.
     let history: AttemptSummary[] = [summary(5)];
@@ -590,11 +592,13 @@ describe('réconciliation via polling de secours', () => {
         }),
       })
     );
-    await waitFor(() => expect(result.current.result?.attemptId).toBe(5));
+    await vi.waitFor(() => expect(result.current.result?.attemptId).toBe(5));
     act(() => result.current.retry());
     await act(async () => { result.current.submit(); await Promise.resolve(); });
     expect(JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!).attemptId).toBe(6);
-    await waitFor(() => expect(result.current.result?.attemptId).toBe(6), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(result.current.result?.attemptId).toBe(6));
+    vi.useRealTimers();
   });
 
   it('409 « en_cours » SANS id, correction finie avant la relecture : son verdict poussé conclut', async () => {
@@ -624,6 +628,8 @@ describe('réconciliation via polling de secours', () => {
   });
 
   it('deux onglets (marqueur partagé) : le second reçoit un 409 « en_cours » avec l’id du premier, tous deux concluent', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     // Aucun verdict poussé (WS manqué) : chacun reconnaît #9 dans l'historique par son id.
     let history: AttemptSummary[] = [];
     const common = {
@@ -645,16 +651,20 @@ describe('réconciliation via polling de secours', () => {
         }),
       })
     );
-    await waitFor(() => expect(tabA.result.current.loading).toBe(false));
-    await waitFor(() => expect(tabB.result.current.loading).toBe(false));
+    await vi.waitFor(() => expect(tabA.result.current.loading).toBe(false));
+    await vi.waitFor(() => expect(tabB.result.current.loading).toBe(false));
     await act(async () => { tabA.result.current.submit(); await Promise.resolve(); });
     await act(async () => { tabB.result.current.submit(); await Promise.resolve(); });
     expect(JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!).attemptId).toBe(9);
-    await waitFor(() => expect(tabA.result.current.result?.attemptId).toBe(9), { timeout: 3000 });
-    await waitFor(() => expect(tabB.result.current.result?.attemptId).toBe(9), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(tabA.result.current.result?.attemptId).toBe(9));
+    await vi.waitFor(() => expect(tabB.result.current.result?.attemptId).toBe(9));
+    vi.useRealTimers();
   });
 
   it('« Réessayer » (id #9 attendu) puis 409 « en_cours » sans id : l’id de la soumission attendue est gardé', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     localStorage.setItem(
       `moodit:quiz-pending-submission:${QUIZ_ID}`,
       JSON.stringify({ answers: {}, attemptsBefore: 0, attemptId: 9, submittedAt: Date.now() - 50 * 60_000 })
@@ -674,10 +684,12 @@ describe('réconciliation via polling de secours', () => {
         submissionNotConfirmedMessage: 'NOT_CONFIRMED',
       })
     );
-    await waitFor(() => expect(result.current.submitError).toBe('NOT_CONFIRMED'));
+    await vi.waitFor(() => expect(result.current.submitError).toBe('NOT_CONFIRMED'));
     await act(async () => { result.current.submit(); await Promise.resolve(); });
     expect(JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!).attemptId).toBe(9);
-    await waitFor(() => expect(result.current.result?.attemptId).toBe(9), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(result.current.result?.attemptId).toBe(9));
+    vi.useRealTimers();
   });
 
   it('« Réessayer » puis POST en échec (réseau) : la soumission d’origine reste attendue (marqueur et verdict tardif)', async () => {
@@ -811,6 +823,8 @@ describe('réconciliation via polling de secours', () => {
   });
 
   it('marqueur sans id ni tentatives connues : aucun verdict poussé ne le conclut', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     // On ne sait pas distinguer la nouvelle tentative d'une ancienne : seul l'historique conclut.
     // (Daté : un marqueur sans date est tenu pour expiré, cf. le test suivant.)
     localStorage.setItem(
@@ -828,15 +842,17 @@ describe('réconciliation via polling de secours', () => {
         attemptOutcome: outcome,
       })
     );
-    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    await vi.waitFor(() => expect(result.current.reconciling).toBe(true));
     // Un verdict reçu APRÈS le montage (ex. relance d'une ancienne tentative) : pas le sien.
     outcome = { quizId: QUIZ_ID, attemptId: 10, ok: true };
     rerender();
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(result.current.phase).toBe('taking');
     expect(result.current.reconciling).toBe(true);
     history = [summary(10), summary(11, 2)];
-    await waitFor(() => expect(result.current.result?.attemptId).toBe(11), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(result.current.result?.attemptId).toBe(11));
+    vi.useRealTimers();
   });
 
   it.each([
@@ -1657,6 +1673,8 @@ describe('réconciliation via polling de secours', () => {
   });
 
   it('plusieurs tentatives inconnues : la PLUS RÉCENTE est l’attendue', async () => {
+    // Temps simulé : le sondage de secours (1,5 s) avancé à la main, sans attente réelle.
+    vi.useFakeTimers();
     localStorage.setItem(
       `moodit:quiz-pending-submission:${QUIZ_ID}`,
       JSON.stringify({ answers: {}, attemptsBefore: 1, knownAttemptIds: [1], submittedAt: Date.now() })
@@ -1670,9 +1688,11 @@ describe('réconciliation via polling de secours', () => {
         onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
       })
     );
-    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    await vi.waitFor(() => expect(result.current.reconciling).toBe(true));
     history = [summary(1), summary(2, 2), summary(3, 3)];
-    await waitFor(() => expect(result.current.result?.attemptId).toBe(3), { timeout: 3000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(result.current.result?.attemptId).toBe(3));
+    vi.useRealTimers();
   });
 
   it('envoi pendant l’attente lancée au REMONTAGE (marqueur en vol) : ignoré, marqueur intact', async () => {

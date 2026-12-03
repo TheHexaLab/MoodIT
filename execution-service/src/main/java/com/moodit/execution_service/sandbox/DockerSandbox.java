@@ -65,10 +65,29 @@ public class DockerSandbox {
      * processus du conteneur a été tué par l'OOM (mesuré : même quand le superviseur a rendu son
      * JSON et que la sortie vaut 0), donc ne dit rien seul.
      */
-    public record ContainerRun(String stdout, String stderr, long exitCode, boolean oomKilled) {
+    public record ContainerRun(byte[] stdoutBytes, String stderr, long exitCode, boolean oomKilled) {
+
+        /**
+         * stdout gardé en OCTETS : c'est le JSON du superviseur, que Jackson lit directement
+         * ({@code readTree(byte[])}) — sans la chaîne UTF-16 intermédiaire qui doublait le pic
+         * mémoire d'un gros JSON (cf. {@link DockerSandbox#LOG_CAP_BYTES}).
+         */
+        public ContainerRun {
+            stdoutBytes = stdoutBytes == null ? new byte[0] : stdoutBytes;
+        }
+
+        public ContainerRun(String stdout, String stderr, long exitCode, boolean oomKilled) {
+            this(stdout == null ? null : stdout.getBytes(StandardCharsets.UTF_8), stderr,
+                    exitCode, oomKilled);
+        }
 
         public ContainerRun(String stdout, String stderr, long exitCode) {
             this(stdout, stderr, exitCode, false);
+        }
+
+        /** stdout décodé (UNE fois, sur tous les octets) : diagnostics et tests seulement. */
+        public String stdout() {
+            return new String(stdoutBytes, StandardCharsets.UTF_8);
         }
 
         /**
@@ -198,8 +217,13 @@ public class DockerSandbox {
      * pire mélange — caractères de contrôle (1 octet lu, 6 écrits) et U+FFFD (1 octet lu, 3
      * écrits) — donne 4,32 Mo par sortie, 17,3 Mo pour le JSON. À 16 Mio, un « Exécuter » à la
      * compilation bavarde dépassait le plafond : 502 « sans verdict ». 32 Mio laissent la marge
-     * (vérifié contre supervisor.py par DockerEvaluatorTest) ; en mémoire, le pire cas légitime
-     * reste ~17 Mo d'octets par exécution.
+     * (vérifié contre supervisor.py par DockerEvaluatorTest). En mémoire, les trames sont
+     * gardées telles quelles (pas de tampon qui double), assemblées UNE fois en un tableau de la
+     * taille exacte, et Jackson lit ce tableau sans chaîne intermédiaire : au pire ~35 Mo le
+     * temps de l'assemblage (trames + tableau, 2 × 17,3 Mo), puis 17,3 Mo et l'arbre JSON (les
+     * quatre sorties décodées, ~1,2 M caractères chacune au plus) — contre ~85 Mo avant (tampon
+     * doublé à 32 Mio, chaîne UTF-16, copie), à multiplier par les exécutions simultanées sous un
+     * tas de 256 Mo.
      */
     static final int LOG_CAP_BYTES = 32 * 1024 * 1024;
 
@@ -417,6 +441,43 @@ public class DockerSandbox {
             effective = hostNanos;
         }
         return effective;
+    }
+
+    /**
+     * Octets d'un flux de journaux, gardés trame par trame : un {@code ByteArrayOutputStream}
+     * double sa capacité en grandissant (ancien et nouveau tableau coexistent le temps de la
+     * copie) et finit jusqu'à deux fois trop grand. Ici, une seule copie, à la taille exacte.
+     */
+    static final class Chunks {
+        private final List<byte[]> parts = new java.util.ArrayList<>();
+        private int size;
+
+        /**
+         * COPIE la trame : docker-java peut RÉUTILISER le tableau d'une trame pour la suivante
+         * (tampon de lecture du flux multiplexé). Garder la référence faisait relire, à
+         * l'assemblage, les octets d'une trame ULTÉRIEURE à la place des premiers : JSON
+         * corrompu dès qu'une sortie tenait sur plusieurs trames (« Réponse du runner
+         * illisible », 502). Le ByteArrayOutputStream d'avant copiait déjà à l'écriture.
+         */
+        void add(byte[] part) {
+            parts.add(part.clone());
+            size += part.length;
+        }
+
+        int size() {
+            return size;
+        }
+
+        byte[] toByteArray() {
+            byte[] all = new byte[size];
+            int at = 0;
+            for (byte[] part : parts) {
+                System.arraycopy(part, 0, all, at, part.length);
+                at += part.length;
+            }
+            parts.clear();
+            return all;
+        }
     }
 
     /** Plus petite mémoire de conteneur que Docker accepte (6 Mo). */
@@ -782,23 +843,23 @@ public class DockerSandbox {
             boolean oomKilled = oomKilled(containerId);
 
             // Accumuler les OCTETS puis décoder UNE fois : un caractère UTF-8 scindé entre deux
-            // frames deviendrait sinon « � » dans le détail d'un verdict.
-            ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-            ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+            // frames deviendrait sinon « � » dans le détail d'un verdict. Trames gardées telles
+            // quelles (cf. Chunks) : pas de tampon qui double, une seule copie à la fin.
+            Chunks stdout = new Chunks();
+            Chunks stderr = new Chunks();
             AtomicBoolean overflow = new AtomicBoolean();
             ResultCallback.Adapter<Frame> logCallback = new ResultCallback.Adapter<>() {
                 @Override
                 public void onNext(Frame frame) {
                     byte[] payload = frame.getPayload();
-                    ByteArrayOutputStream target =
-                            frame.getStreamType() == StreamType.STDOUT ? stdout : stderr;
+                    Chunks target = frame.getStreamType() == StreamType.STDOUT ? stdout : stderr;
                     // Au-delà du plafond, plus rien n'est gardé : le flux est lu jusqu'au bout
                     // (le rappel doit se terminer), mais la mémoire reste bornée.
                     if (target.size() + payload.length > logCapBytes) {
                         overflow.set(true);
                         return;
                     }
-                    target.write(payload, 0, payload.length);
+                    target.add(payload);
                 }
             };
             try (logCallback) {
@@ -825,9 +886,9 @@ public class DockerSandbox {
                 throw new NoVerdictException("Journaux du conteneur de notation au-delà de "
                         + logCapBytes + " octets");
             }
-            return new ContainerRun(stdout.toString(StandardCharsets.UTF_8),
-                    stderr.toString(StandardCharsets.UTF_8), status == null ? -1 : status,
-                    oomKilled);
+            return new ContainerRun(stdout.toByteArray(),
+                    new String(stderr.toByteArray(), StandardCharsets.UTF_8),
+                    status == null ? -1 : status, oomKilled);
         } catch (NotFoundException e) {
             // Un 404 APRÈS la copie (démarrage, attente, journaux) vise le conteneur, pas
             // l'image : supprimé en vol (arrêt du service, removeInFlight). « Image runner

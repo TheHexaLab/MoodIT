@@ -232,6 +232,45 @@ class DockerSandboxTest {
     }
 
     @Test
+    void frames_are_copied_on_receipt_even_when_their_array_is_reused() {
+        // docker-java peut réutiliser le tableau d'une trame pour la suivante : les octets
+        // doivent être COPIÉS à la réception. Ici, TROIS trames STDOUT partagent le même tableau,
+        // réécrit entre deux trames (comme un tampon de lecture), et une trame STDERR intercalée :
+        // l'assemblage doit rendre exactement le texte émis, dans l'ordre.
+        var create = createCmdReturning("cid");
+        var remove = org.mockito.Mockito.mock(com.github.dockerjava.api.command.RemoveContainerCmd.class);
+        var docker = dockerMock(create, remove, 0);
+        var logs = docker.logContainerCmd("cid");
+        org.mockito.Mockito.doAnswer(inv -> {
+            com.github.dockerjava.api.async.ResultCallback.Adapter<com.github.dockerjava.api.model.Frame> cb =
+                    inv.getArgument(0);
+            cb.onStart(() -> { });
+            byte[] shared = new byte[4];
+            for (String part : new String[] {"{\"a\"", ":[1,", "2]}"}) {
+                byte[] octets = part.getBytes(StandardCharsets.UTF_8);
+                java.util.Arrays.fill(shared, (byte) '#');
+                System.arraycopy(octets, 0, shared, 0, octets.length);
+                cb.onNext(new com.github.dockerjava.api.model.Frame(
+                        com.github.dockerjava.api.model.StreamType.STDOUT,
+                        octets.length == shared.length ? shared
+                                : java.util.Arrays.copyOf(shared, octets.length)));
+                cb.onNext(new com.github.dockerjava.api.model.Frame(
+                        com.github.dockerjava.api.model.StreamType.STDERR,
+                        "e".getBytes(StandardCharsets.UTF_8)));
+            }
+            // Le tableau partagé est encore modifié APRÈS la dernière trame qui l'a porté.
+            java.util.Arrays.fill(shared, (byte) '!');
+            cb.onComplete();
+            return cb;
+        }).when(logs).exec(org.mockito.ArgumentMatchers.any());
+
+        DockerSandbox.ContainerRun run = new DockerSandbox(docker, 512, 64, 1.0)
+                .run("img", Map.of("job.json", "{}"), 5000);
+        assertThat(run.stdout()).isEqualTo("{\"a\":[1,2]}");
+        assertThat(run.stderr()).isEqualTo("eee");
+    }
+
+    @Test
     void oom_killed_state_is_read_before_removal() {
         // S3 (#116) : State.OOMKilled est lu AVANT la suppression du conteneur. Seul, il ne dit
         // rien (vrai dès qu'un processus quelconque a été tué) ; avec la sortie 137, il désigne

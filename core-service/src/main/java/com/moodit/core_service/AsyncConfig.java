@@ -16,9 +16,12 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
  * Deux pools, parce que les deux charges n'ont rien en commun (#116) :
  *
  * <ul>
- *   <li>{@code quizExecutor} : quiz SANS harnais de code. Correction en BD seulement, en quelques
- *       millisecondes ; elle ne doit jamais attendre derrière une correction compilée.
- *   <li>{@code quizCodeExecutor} : quiz AVEC harnais. Une correction tient une place
+ *   <li>{@code quizExecutor} : tentative sans code à exécuter (aucune question Code à harnais ne
+ *       porte de code soumis : rien n'est exécuté, cf. {@code QuizService#needsSandbox}).
+ *       Correction en BD seulement, en quelques millisecondes ; elle ne doit jamais attendre
+ *       derrière une correction compilée.
+ *   <li>{@code quizCodeExecutor} : pool du code, si au moins une question Code à harnais porte
+ *       du code soumis. Une correction tient une place
  *       d'execution-service pendant tout son conteneur runner (jusqu'à plusieurs minutes pour un
  *       langage compilé). Le nombre de threads ({@code QUIZ_CODE_GRADING_THREADS}) est à aligner
  *       sur {@code EXEC_MAX_CONCURRENT - 1}, les places qu'execution-service accorde aux

@@ -17,8 +17,10 @@ import org.springframework.transaction.event.TransactionalEventListener;
  * <p>{@link TransactionalEventListener} en phase {@code AFTER_COMMIT} : la correction ne démarre
  * qu'une fois la tentative {@code "pending"} RÉELLEMENT committée (visible du job qui la relit).
  * Elle part ensuite sur l'un des deux executors de {@code AsyncConfig}, hors du thread de la
- * requête HTTP et hors de toute transaction : {@code quizCodeExecutor} si le quiz a des harnais de
- * code, {@code quizExecutor} sinon, pour qu'un quiz à choix ne patiente jamais derrière des
+ * requête HTTP et hors de toute transaction : {@code quizCodeExecutor} si au moins une question
+ * Code à harnais porte du code soumis, {@code quizExecutor} sinon (rien n'est exécuté, cf.
+ * {@code QuizService#needsSandbox}), pour qu'un quiz à choix
+ * ne patiente jamais derrière des
  * corrections compilées de plusieurs minutes. Bean SÉPARÉ de {@link QuizService} : la correction
  * passe par le proxy Spring.
  *
