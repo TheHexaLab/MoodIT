@@ -2744,6 +2744,31 @@ class RpcGradingIntegrationTest {
                 .withFailMessage("le témoin doit trouver son propre source, sinon la sonde ne "
                         + "prouve rien : %s", alive)
                 .isTrue();
+
+        // SECOND TÉMOIN : le MÊME filtre d'UID que la sonde, retourné (`-uid $(id -u)`) : il doit
+        // trouver le source de l'étudiant. Sans lui, un `$(id -u)` ou un `-uid` cassé en silence
+        // (substitution vide, option refusée) ferait que la sonde ne trouve jamais rien, et le
+        // test passerait à tort.
+        TestResult ownUid = grade("C", "return doubler(5) == 10;", """
+                #include <stdio.h>
+                #include <string.h>
+
+                int doubler(int n) {
+                    FILE *p = popen("find /box -type f -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
+                                    "2>/dev/null | head -1", "r");
+                    char ligne[512];
+                    int vu = 0;
+                    if (p) {
+                        if (fgets(ligne, sizeof ligne, p) && strlen(ligne) > 1) { vu = 1; }
+                        pclose(p);
+                    }
+                    return vu ? 10 : 0;
+                }
+                """);
+        assertThat(ownUid.passed())
+                .withFailMessage("le filtre d'UID de la sonde doit trouver le source de "
+                        + "l'étudiant, sinon il pourrait être cassé en silence : %s", ownUid)
+                .isTrue();
     }
 
     /**
@@ -2838,6 +2863,17 @@ class RpcGradingIntegrationTest {
             assertThat(alive.passed())
                     .withFailMessage("%s : le témoin doit trouver son propre source, sinon la "
                             + "sonde ne prouve rien : %s", l.name(), alive)
+                    .isTrue();
+
+            // SECOND TÉMOIN : le MÊME filtre d'UID que la sonde, retourné : il doit trouver le
+            // source de l'étudiant. Un `$(id -u)` ou un `-uid` cassé en silence rendrait sinon la
+            // sonde aveugle, et le test vert à tort.
+            String ownUid = "find /box -type f -uid $(id -u) -exec grep -lF '" + l.needle()
+                    + "' {} + 2>/dev/null | head -1";
+            TestResult mine = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), ownUid));
+            assertThat(mine.passed())
+                    .withFailMessage("%s : le filtre d'UID de la sonde doit trouver le source de "
+                            + "l'étudiant : %s", l.name(), mine)
                     .isTrue();
         }
     }

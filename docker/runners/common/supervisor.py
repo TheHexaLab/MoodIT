@@ -489,9 +489,12 @@ def student_filter_available():
     return os.waitstatus_to_exitcode(status) == 0
 
 
-# RLIMIT_CORE de TOUT processus lancé par le superviseur : 1 octet, limite DURE. Le conteneur
-# démarre avec 0 souple mais ILLIMITÉ dur (mesuré) : le code soumis relevait la limite souple
-# et chaque plantage volontaire produisait un core dump. Avec un core_pattern en TUBE (apport,
+# RLIMIT_CORE de TOUT processus lancé par le superviseur : 1 octet, limite DURE. Sans ulimit du
+# conteneur, il démarrait avec 0 souple mais ILLIMITÉ dur (mesuré) : le code soumis relevait la
+# limite souple et chaque plantage volontaire produisait un core dump. DockerSandbox pose
+# désormais 1/1 dès le démarrage (CORE_LIMIT_BYTES) ; forbid_core_dumps reste un FILET, si
+# cette borne régresse, ou pour un processus root qui détient CAP_SYS_RESOURCE et pourrait la
+# relever. Avec un core_pattern en TUBE (apport,
 # systemd-coredump, courant sur un VPS), le noyau lance alors le programme de l'hôte, HORS du
 # cgroup du conteneur, et 0 ne l'en empêche pas ; la valeur 1 est la seule que le noyau traite
 # à part pour un tube (« RLIMIT_CORE set to 1. Aborting core », fs/coredump.c), et, pour un
@@ -1393,8 +1396,8 @@ def preexec_compile():
     """preexec_fn des compilations du mode evaluate (root) : groupe de processus dédié —
     sans setsid, killpg au timeout échouait (le compilateur partage le pgid du superviseur)
     et proc.wait() bloquait jusqu'au budget mural du conteneur (502 au lieu d'un verdict
-    « Échec de compilation »). Pas de rlimits : un binaire de test (debug) peut dépasser
-    la borne FSIZE des processus étudiants.
+    « Échec de compilation »). Pas de rlimit FSIZE, NOFILE ou NPROC (un binaire de debug peut
+    dépasser FSIZE) ; RLIMIT_CORE est posée par oom_victim_first, comme pour tout lancement.
 
     umask 077 : le compilateur cree le binaire du NOTEUR (harnais et nonce) ; avec l'umask par
     defaut, il naissait en 0755 et restait lisible de tous jusqu'au chmod 0500.

@@ -1914,8 +1914,9 @@ describe('reloadKeepingAnswers', () => {
     act(() => result.current.goTo(2));
     await act(async () => { result.current.submit(); await Promise.resolve(); });
     await waitFor(() => expect(result.current.reconciling).toBe(true));
-    // Brouillon de la passation : effacé par l'ouverture du résumé, il ne doit pas revenir.
-    localStorage.removeItem(`moodit:quiz-draft:${QUIZ_ID}`);
+    // Brouillon de la passation (réponse saisie, 3e question) : présent ici, il doit être effacé
+    // par l'ouverture du résumé (`clearDraft`) et ne pas être réécrit par le rechargement.
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).not.toBeNull();
 
     // `staleNotice` (reconnexion WS, quiz modifié) : rechargement conservant les réponses.
     act(() => result.current.reloadKeepingAnswers());
@@ -1935,27 +1936,89 @@ describe('reloadKeepingAnswers', () => {
     expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
   });
 
-  it('rechargement depuis une tentative à revoir, sans attente : passation, `awaitingReview` faux', async () => {
-    // Vue inchangée pendant la lecture : `reloadKeepingAnswers` repasse en passation ; le message
-    // « à revoir » ne doit pas rester au-dessus des questions.
+  it('verdict d’échec PENDANT la lecture, quiz rechargé avec une question de moins : position bornée', async () => {
+    // Revue #246 : la conclusion (restée en passation) changeait la génération, et le rechargement
+    // sortait sans borner `currentIndex` : hors des bornes, le rendu de la question plantait.
+    let resolveQuiz!: (q: Quiz) => void;
+    const onFetchQuiz = vi
+      .fn<(quizId: number) => Promise<Quiz>>()
+      .mockResolvedValueOnce(makeQuiz({ allowRetry: true }))
+      .mockImplementationOnce(() => new Promise<Quiz>((resolve) => { resolveQuiz = resolve; }));
+    let outcome: AttemptOutcome | null = null;
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz,
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onSubmitQuiz: vi.fn(async () => ({ attemptId: 77 })),
+        attemptOutcome: outcome,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.setAnswer(103, { kind: 'choice', answerIds: [5] }));
+    act(() => result.current.goTo(2)); // dernière question
+    await act(async () => { result.current.submit(); await Promise.resolve(); });
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+
+    act(() => result.current.reloadKeepingAnswers());
+    outcome = { quizId: QUIZ_ID, attemptId: 77, ok: false };
+    rerender();
+    await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+
+    const shorter = makeQuiz({ allowRetry: true });
+    shorter.questions = shorter.questions!.slice(0, 2);
+    await act(async () => { resolveQuiz(shorter); });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.quiz.questions).toHaveLength(2);
+    expect(result.current.phase).toBe('taking');
+    expect(result.current.currentIndex).toBe(1);
+    expect(result.current.quiz.questions![result.current.currentIndex]).toBeDefined();
+    // Réponse et marque de la question retirée écartées.
+    expect(result.current.touched.has(103)).toBe(false);
+    expect(result.current.answers[103]).toBeUndefined();
+  });
+
+  it('tentative supprimée (statut `gone`) PENDANT la lecture, une question de moins : passation, position bornée, réponses fusionnées', async () => {
+    // Même plantage que le verdict d'échec, par l'autre voie de conclusion restée en passation :
+    // le statut lu au sondage de secours. Temps simulé : le sondage (1,5 s) avancé à la main.
+    vi.useFakeTimers();
+    let resolveQuiz!: (q: Quiz) => void;
+    const onFetchQuiz = vi
+      .fn<(quizId: number) => Promise<Quiz>>()
+      .mockResolvedValueOnce(makeQuiz({ allowRetry: true }))
+      .mockImplementationOnce(() => new Promise<Quiz>((resolve) => { resolveQuiz = resolve; }));
     const { result } = renderHook(() =>
       useQuizAttempt({
         initialQuiz,
-        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
-        onFetchAttempts: vi.fn(async () => [
-          { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review' },
-        ] as AttemptSummary[]),
+        onFetchQuiz,
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onFetchAttemptStatus: vi.fn(async () => 'gone' as const),
+        onSubmitQuiz: vi.fn(async () => ({ attemptId: 77 })),
+        codeVerificationUnavailableMessage: 'CODE_KO',
       })
     );
-    await waitFor(() => expect(result.current.awaitingReview).toBe(true));
-    expect(result.current.phase).toBe('summary');
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.setAnswer(101, { kind: 'choice', answerIds: [1] }));
+    act(() => result.current.goTo(2)); // dernière question
+    await act(async () => { result.current.submit(); await vi.advanceTimersByTimeAsync(0); });
+    expect(result.current.reconciling).toBe(true);
 
     act(() => result.current.reloadKeepingAnswers());
-    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    await vi.waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+
+    const shorter = makeQuiz({ allowRetry: true });
+    shorter.questions = shorter.questions!.slice(0, 2);
+    await act(async () => { resolveQuiz(shorter); });
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.phase).toBe('taking');
-    expect(result.current.awaitingReview).toBe(false);
-    expect(result.current.currentAttemptId).toBeNull();
-    expect(result.current.result).toBeNull();
+    expect(result.current.currentIndex).toBe(1);
+    expect(result.current.quiz.questions![result.current.currentIndex]).toBeDefined();
+    // Réponse de la question gardée, fusionnée dans le quiz rechargé.
+    expect(result.current.answers[101]).toEqual({ kind: 'choice', answerIds: [1] });
+    expect(result.current.touched.has(101)).toBe(true);
+    vi.useRealTimers();
   });
 });
 

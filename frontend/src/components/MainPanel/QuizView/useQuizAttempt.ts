@@ -915,8 +915,8 @@ export function useQuizAttempt({
    * Recharge le détail du quiz en CONSERVANT les réponses en cours (fusion). Reste en passation —
    * sauf si la vue a changé pendant la lecture (génération, cf. viewGenRef) : une attente de
    * correction conclue entre-temps a ouvert le résumé, que le retour en passation défaisait (avec
-   * « En attente de l'enseignant » au-dessus d'une passation, et un brouillon réécrit). Seul le
-   * quiz est alors mis à jour.
+   * « En attente de l'enseignant » au-dessus d'une passation, et un brouillon réécrit). Le quiz,
+   * les réponses et la position sont alors mis à jour, sans retour forcé en passation.
    */
   const reloadKeepingAnswers = useCallback(async () => {
     const fetchQuiz = fetchRef.current;
@@ -927,8 +927,11 @@ export function useQuizAttempt({
     try {
       const fetched = await fetchQuiz(initialQuiz.id);
       if (!mountedRef.current) return;
+      // Toujours, quelle que soit la vue : réponses, questions touchées et position doivent suivre
+      // le quiz rechargé. Une conclusion qui RESTE en passation (verdict d'échec, tentative
+      // supprimée, plafond) incrémente aussi la génération ; sans ce bornage, un quiz rechargé avec
+      // une question de moins laissait `currentIndex` hors des bornes (plantage du rendu).
       setQuiz(fetched);
-      if (viewGenRef.current !== generation) return;
       setAnswers((prev) => mergeAnswers(fetched, prev));
       setTouched((prev) => {
         const ids = new Set((fetched.questions ?? []).map((q) => q.id));
@@ -937,8 +940,12 @@ export function useQuizAttempt({
       setCurrentIndex((i) =>
         Math.max(0, Math.min(i, Math.max((fetched.questions?.length ?? 0) - 1, 0)))
       );
+      // Seul le retour FORCÉ en passation est sauté si la vue a changé pendant la lecture.
+      if (viewGenRef.current !== generation) return;
       setResult(null);
       setCurrentAttemptId(null);
+      // Défense : QuizView n'appelle ce rechargement qu'en passation, où `awaitingReview` est déjà
+      // faux. Repasser en passation ne doit jamais laisser le message « à revoir » au-dessus.
       setAwaitingReview(false);
       setPhase('taking');
     } catch {

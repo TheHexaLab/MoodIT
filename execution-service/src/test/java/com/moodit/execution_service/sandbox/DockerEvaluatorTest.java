@@ -744,6 +744,9 @@ class DockerEvaluatorTest {
                 .isEqualTo(RunnerExec.DEFAULT_RUN_TIMEOUT_MS);
         assertThat(supervisorLong(supervisor, "VM_FLOOR_S") * 1000)
                 .isEqualTo(DockerEvaluator.VM_FLOOR_MS);
+        // RLIMIT_CORE : même valeur, 1, côté superviseur (forbid_core_dumps) et côté conteneur.
+        assertThat(supervisorLong(supervisor, "CORE_LIMIT"))
+                .isEqualTo(DockerSandbox.CORE_LIMIT_BYTES);
         // Seuil d'inodes libres de /box (box_exhausted) : une PETITE part du nr_inodes du tmpfs,
         // sinon un /box presque vide passerait pour saturé et des cas honnêtes seraient sautés.
         assertThat(supervisorLong(supervisor, "BOX_MIN_FREE_INODES"))

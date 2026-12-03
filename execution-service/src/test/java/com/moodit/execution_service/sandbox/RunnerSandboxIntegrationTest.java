@@ -193,6 +193,46 @@ class RunnerSandboxIntegrationTest {
     }
 
     @Test
+    void core_dumps_are_blocked_from_the_container_start() {
+        require("C");
+        // Vidages mémoire : RLIMIT_CORE vaut 1 (soft ET hard) dès le démarrage du conteneur
+        // (DockerSandbox.CORE_LIMIT_BYTES) et sur chaque lancement du superviseur. 1 est la seule
+        // valeur pour laquelle le noyau refuse de lancer un core_pattern en TUBE (apport,
+        // systemd-coredump), qui tournerait sur l'HÔTE : un code soumis qui plante en boucle n'y
+        // déclenche donc rien. Le code soumis ne doit pas pouvoir relever la borne (hard à 1,
+        // sans CAP_SYS_RESOURCE) : le setrlimit doit échouer.
+        String probe = """
+                #include <sys/resource.h>
+
+                int bloque(int n) {
+                    struct rlimit r;
+                    if (getrlimit(RLIMIT_CORE, &r) != 0) { return 0; }
+                    if (r.rlim_cur != 1 || r.rlim_max != 1) { return 0; }
+                    struct rlimit tout = { RLIM_INFINITY, RLIM_INFINITY };
+                    return setrlimit(RLIMIT_CORE, &tout) != 0 ? n * 2 : 0;
+                }
+
+                /* Témoin : getrlimit répond, et la même sonde rend la bonne valeur quand sa
+                   condition est vraie — sans lui, un appel qui échouerait toujours ferait passer
+                   le cas « bloque » à vide. */
+                int temoin(int n) {
+                    struct rlimit r;
+                    return getrlimit(RLIMIT_CORE, &r) == 0 ? n * 2 : 0;
+                }
+                """;
+        List<TestResult> r = evaluator.evaluate("C", probe, List.of(
+                new TestCaseInput("core bloqué", "return bloque(5) == 10;", 1),
+                new TestCaseInput("témoin", "return temoin(5) == 10;", 1)), null);
+        assertThat(r.get(1).passed())
+                .withFailMessage("le témoin doit réussir : %s", r.get(1)).isTrue();
+        assertThat(r.get(0).passed())
+                .withFailMessage("RLIMIT_CORE doit valoir {1, 1} dans le conteneur, sans pouvoir "
+                        + "être relevé par le code soumis ; la valeur posée est vérifiée par "
+                        + "DockerSandboxTest : %s", r.get(0))
+                .isTrue();
+    }
+
+    @Test
     void posix_message_queues_are_bounded_early() {
         require("C");
         // Files de messages POSIX (/dev/mqueue, montée d'office par Docker) : comme l'IPC System

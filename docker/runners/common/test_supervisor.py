@@ -167,8 +167,9 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertIn("saturé", issue.detail)
 
     def test_passed_case_is_not_contradicted(self):
-        # « perdue » est pose des qu'UN des deux flux echoue, or le verdict a pu conclure
-        # « reussi » sur un stdout intact. Un cas vert accompagne de « notation impossible »
+        # « perdue » est pose des qu'une sortie de compilation ou d'outil (pompes) n'a pu etre
+        # ecrite, ou que grader.err ne s'est pas ferme, or le verdict a pu conclure « reussi » :
+        # le nonce etait bien sur grader.err. Un cas vert accompagne de « notation impossible »
         # etait un message contradictoire, qui imputait au code une panne du noteur.
         issue = self._run_case(supervisor.CaseOutcome(True, None, ran=True), lost=True)
         self.assertFalse(issue.skipped)
@@ -740,8 +741,9 @@ class ReadCappedTest(unittest.TestCase):
             os.unlink(f.name)
 
     def test_large_file_head_and_tail(self):
-        # Copie honnête mais bavarde : le jeton, imprimé EN FIN de sortie, doit survivre à la
-        # troncature — sinon fausse accusation (« jeton absent »).
+        # Copie honnête mais bavarde : ce qui est imprimé EN FIN de sortie (verdict encadré par
+        # nonce du mode exec, ligne du nonce en fin de grader.err) doit survivre à la troncature
+        # — sinon verdict absent.
         with tempfile.NamedTemporaryFile("w", suffix=".out", delete=False) as f:
             f.write("tete-visible\n" + ("x" * 10000) + "\n[MOODIT] jeton=42\n")
         try:
@@ -3086,9 +3088,11 @@ class GraderNonceWriteTest(unittest.TestCase):
 
 
 class CoreDumpLimitTest(unittest.TestCase):
-    """Aucun core dump : le conteneur démarre à RLIMIT_CORE 0 souple mais illimité dur (mesuré),
-    et avec un core_pattern en tube le noyau lancerait le programme de l'HÔTE à chaque
-    plantage volontaire. 1, en limite dure, est la valeur que le noyau traite à part."""
+    """Aucun core dump : sans ulimit, le conteneur démarrait à RLIMIT_CORE 0 souple mais illimité
+    dur (mesuré) ; DockerSandbox.CORE_LIMIT_BYTES pose maintenant 1/1 dès le démarrage, et
+    forbid_core_dumps la repose sur chaque lancement (filet). Avec un core_pattern en tube, le noyau
+    lancerait sinon le programme de l'HÔTE à chaque plantage volontaire. 1, en limite dure, est la
+    valeur que le noyau traite à part."""
 
     def test_every_launch_forbids_core_dumps(self):
         self.assertEqual(1, supervisor.CORE_LIMIT)
@@ -3147,7 +3151,9 @@ class SharedDirsPurgeTest(unittest.TestCase):
 
 class DrainPipeTruncationTest(unittest.TestCase):
     """drain_pipe : TÊTE coupée à la dernière fin de ligne, verrou de la tête, marqueur et
-    compte d'octets, QUEUE conservée (elle porte la ligne du jeton)."""
+    compte d'octets, QUEUE conservée. Les pompes servent au mode exec (verdict encadré par
+    nonce, en fin de sortie) et aux compilations ; le nonce de notation va sur grader.err,
+    sans pompe. NONCE ci-dessous tient lieu de cette fin de sortie."""
 
     @staticmethod
     def drain(chunks, cap, tail_bytes):
@@ -3164,7 +3170,7 @@ class DrainPipeTruncationTest(unittest.TestCase):
     def test_head_cut_at_last_newline_then_locked(self):
         # 23 octets : la tête s'arrête à « aaaa\n » (coupe à la fin de ligne, 5 octets < cap) ;
         # « cc\n » tiendrait encore sous le plafond mais la tête est VERROUILLÉE : il part dans
-        # le compte, et la queue garde la ligne du jeton.
+        # le compte, et la queue garde la fin de sortie (NONCE).
         out = self.drain([b"aaaa\nbbbb", b"cc\n", b"dddd\n", b"NONCE\n"], cap=8, tail_bytes=6)
         self.assertEqual("aaaa\n\n… (sortie tronquée au milieu : 23 octets)\nNONCE\n".encode(), out)
 
@@ -4601,12 +4607,15 @@ class OomAndLockIsolationTest(unittest.TestCase):
         self.assertGreater(supervisor.OOM_ADJ_TRUSTED, 0)
 
     def test_launch_wrapper_raises_first_then_lets_the_preexec_choose(self):
+        # forbid_core_dumps est FAUX ici : le vrai poserait RLIMIT_CORE (1, 1) sur le processus
+        # de TEST lui-même (échec si sa limite dure vaut 0, et effet de bord sur les suivants).
         calls = []
         with unittest.mock.patch.object(supervisor, "mark_oom_victim",
-                                        lambda *a: calls.append(("mark",) + a)):
+                                        lambda *a: calls.append(("mark",) + a)),                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
+                                           lambda: calls.append(("core",))):
             supervisor.oom_victim_first(None)()
             supervisor.oom_victim_first(lambda: calls.append(("preexec",)))()
-        self.assertEqual(calls, [("mark",), ("mark",), ("preexec",)])
+        self.assertEqual(calls, [("mark",), ("core",), ("mark",), ("core",), ("preexec",)])
 
     @unittest.skipUnless(os.name == "posix", "O_NOFOLLOW : POSIX ; couvert en CI")
     def test_run_proc_and_run_pair_always_wrap_their_preexec(self):
@@ -4630,10 +4639,11 @@ class OomAndLockIsolationTest(unittest.TestCase):
                                 os.path.join(d, "se"))
         self.assertEqual(len(captured), 2)
         with unittest.mock.patch.object(supervisor, "mark_oom_victim",
-                                        lambda *a: marks.append(a)):
+                                        lambda *a: marks.append(a)),                 unittest.mock.patch.object(supervisor, "forbid_core_dumps",
+                                           lambda: marks.append("core")):
             for preexec in captured:
                 preexec()
-        self.assertEqual(marks, [(), ()])
+        self.assertEqual(marks, [(), "core", (), "core"])
 
     def test_only_student_uid_processes_get_the_lock_filter(self):
         self.assertEqual(self.launch_calls(supervisor.demote_student)[1], [True])

@@ -999,6 +999,43 @@ describe('QuizView — phase résumé & révision', () => {
 });
 
 describe('QuizView — staleNotice (quiz modifié à distance)', () => {
+  it('verdict d’échec pendant le rechargement, une question de moins : la vue ne plante pas', async () => {
+    // Revue #246 : la position restait sur la 3e question d'un quiz qui n'en a plus que deux.
+    let resolveQuiz!: (q: Quiz) => void;
+    const onFetchQuiz = vi
+      .fn<(quizId: number) => Promise<Quiz>>()
+      .mockResolvedValueOnce(makeQuiz())
+      .mockImplementationOnce(() => new Promise<Quiz>((resolve) => { resolveQuiz = resolve; }));
+    const props = {
+      course,
+      channel,
+      onFetchQuiz,
+      onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+      onSubmitQuiz: vi.fn(async () => ({ attemptId: 77 })),
+      onReloadStale: vi.fn(),
+    };
+    const { rerender } = render(<QuizView {...props} staleNotice={false} attemptOutcome={null} />);
+    await waitLoaded();
+    fireEvent.click(screen.getByText('Suivant'));
+    fireEvent.click(screen.getByText('Suivant'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Soumettre/ }));
+    });
+    // Attente de la correction (passation) : le quiz est modifié à distance.
+    rerender(<QuizView {...props} staleNotice={true} attemptOutcome={null} />);
+    await waitFor(() => expect(onFetchQuiz).toHaveBeenCalledTimes(2));
+    rerender(
+      <QuizView {...props} staleNotice={true} attemptOutcome={{ quizId: 55, attemptId: 77, ok: false }} />
+    );
+    await screen.findByRole('alertdialog');
+
+    const shorter = makeQuiz();
+    shorter.questions = shorter.questions!.slice(0, 2);
+    await act(async () => { resolveQuiz(shorter); });
+    await waitFor(() => expect(screen.getByText('Question 2 sur 2')).toBeTruthy());
+    expect(screen.getByText('Question deux')).toBeTruthy();
+  });
+
   it('front montant false→true en passation → reloadKeepingAnswers + onReloadStale', async () => {
     const onReloadStale = vi.fn();
     const quiz = makeQuiz();
