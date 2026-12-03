@@ -234,8 +234,9 @@ class DockerSandboxTest {
     @Test
     void frames_are_copied_on_receipt_even_when_their_array_is_reused() {
         // docker-java peut réutiliser le tableau d'une trame pour la suivante : les octets
-        // doivent être COPIÉS à la réception. Ici, TROIS trames STDOUT partagent le même tableau,
-        // réécrit entre deux trames (comme un tampon de lecture), et une trame STDERR intercalée :
+        // doivent être COPIÉS à la réception. Comme FramedInputStreamConsumer (docker-java
+        // 3.4.1), seules les trames PLEINES partagent le tableau de lecture, réécrit entre deux
+        // trames ; la dernière, partielle, est une copie. Une trame STDERR est intercalée :
         // l'assemblage doit rendre exactement le texte émis, dans l'ordre.
         var create = createCmdReturning("cid");
         var remove = org.mockito.Mockito.mock(com.github.dockerjava.api.command.RemoveContainerCmd.class);
@@ -866,11 +867,16 @@ class DockerSandboxTest {
                 .containsEntry("/dev/shm", "rw,nosuid,noexec,size=20m,nr_inodes=1024");
 
         // Files de messages POSIX : RLIMIT_MSGQUEUE FIXÉ (soft = hard), pas hérité du démon.
-        assertThat(hostConfig.getUlimits()).singleElement().satisfies(u -> {
-            assertThat(u.getName()).isEqualTo("msgqueue");
-            assertThat(u.getSoftLong()).isEqualTo(819_200L);
-            assertThat(u.getHardLong()).isEqualTo(819_200L);
-        });
+        // Vidages mémoire : RLIMIT_CORE à 1 (soft = hard) dès le démarrage — la seule valeur
+        // pour laquelle le noyau refuse de lancer un core_pattern en tube (apport,
+        // systemd-coredump), qui s'exécuterait sur l'HÔTE.
+        assertThat(hostConfig.getUlimits())
+                .extracting(com.github.dockerjava.api.model.Ulimit::getName,
+                        com.github.dockerjava.api.model.Ulimit::getSoftLong,
+                        com.github.dockerjava.api.model.Ulimit::getHardLong)
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple("msgqueue", 819_200L, 819_200L),
+                        org.assertj.core.groups.Tuple.tuple("core", 1L, 1L));
 
         // IPC System V : mémoire du cgroup HORS des tmpfs, qui survit à son créateur. Segments
         // détruits dès qu'ils ne sont plus attachés, aucune file de messages, aucun jeu de
@@ -912,6 +918,70 @@ class DockerSandboxTest {
         // Conteneur détruit dans les deux cas.
         org.mockito.Mockito.verify(remove, org.mockito.Mockito.times(2)).exec();
         assertThat(DockerSandbox.LOG_CAP_BYTES).isEqualTo(32 * 1024 * 1024);
+    }
+
+    /** Fait rendre aux journaux du démon mocké les trames STDOUT données, dans l'ordre. */
+    private static void stdoutFrames(com.github.dockerjava.api.DockerClient docker, String... parts) {
+        var logs = docker.logContainerCmd("cid");
+        org.mockito.Mockito.doAnswer(inv -> {
+            com.github.dockerjava.api.async.ResultCallback.Adapter<com.github.dockerjava.api.model.Frame> cb =
+                    inv.getArgument(0);
+            cb.onStart(() -> { });
+            for (String part : parts) {
+                cb.onNext(new com.github.dockerjava.api.model.Frame(
+                        com.github.dockerjava.api.model.StreamType.STDOUT,
+                        part.getBytes(StandardCharsets.UTF_8)));
+            }
+            cb.onComplete();
+            return cb;
+        }).when(logs).exec(org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void log_cap_counts_the_whole_stream_not_each_frame() {
+        // Deux trames de 4 octets : le plafond porte sur le FLUX accumulé. À 8, la sortie passe
+        // intacte ; à 7, elle est refusée, bien que chaque trame tienne seule sous le plafond.
+        var create = createCmdReturning("cid");
+        var remove = org.mockito.Mockito.mock(com.github.dockerjava.api.command.RemoveContainerCmd.class);
+        var docker = dockerMock(create, remove, 0);
+        stdoutFrames(docker, "{\"a\"", ":[1]");
+        DockerSandbox sandbox = new DockerSandbox(docker, 512, 64, 1.0);
+
+        sandbox.logCapBytes = 8;
+        assertThat(sandbox.run("img", Map.of("job.json", "{}"), 5000).stdout())
+                .isEqualTo("{\"a\":[1]");
+        sandbox.logCapBytes = 7;
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> sandbox.run("img", Map.of("job.json", "{}"), 5000))
+                .isInstanceOf(NoVerdictException.class)
+                .hasMessageContaining("au-delà de 7 octets");
+    }
+
+    @Test
+    void no_or_empty_stdout_frame_gives_empty_bytes_then_a_502_downstream() {
+        // Aucune trame STDOUT, ou une trame vide : stdoutBytes est VIDE et non nul (jamais une
+        // NullPointerException au parsing), et l'aval le traite comme un superviseur muet — un
+        // 502, jamais une réponse.
+        for (String[] frames : new String[][] {{}, {""}}) {
+            var create = createCmdReturning("cid");
+            var remove = org.mockito.Mockito.mock(com.github.dockerjava.api.command.RemoveContainerCmd.class);
+            var docker = dockerMock(create, remove, 0);
+            stdoutFrames(docker, frames);
+            DockerSandbox.ContainerRun run = new DockerSandbox(docker, 512, 64, 1.0)
+                    .run("img", Map.of("job.json", "{}"), 5000);
+            assertThat(run.stdoutBytes()).as("%d trame(s)", frames.length).isNotNull().isEmpty();
+
+            DockerSandbox downstream = org.mockito.Mockito.mock(DockerSandbox.class);
+            org.mockito.Mockito.when(downstream.run(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong()))
+                    .thenReturn(run);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                            new RunnerExec(downstream, "moodit-runner-", "latest").execute("python",
+                                    List.of(new RunnerExec.File("main.py", "x")), null, null))
+                    .as("%d trame(s)", frames.length)
+                    .isInstanceOf(SandboxException.class)
+                    .hasMessageContaining("aucune réponse");
+        }
     }
 
     @Test

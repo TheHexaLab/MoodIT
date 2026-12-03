@@ -644,7 +644,8 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
 
             service.gradeAttempt(ATTEMPT_ID);
 
-            // Seule la question soumise part à l'exécution ; la question ajoutée n'en lance aucune.
+            // Seule la question soumise part à l'exécution ; la question ajoutée, sans Submission donc
+            // sans code (hasCode), n'en lance aucune.
             verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
             verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
             assertThat(attempt.getStatus()).isEqualTo("done");
@@ -825,6 +826,39 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             service.gradeAttempt(ATTEMPT_ID);
 
             assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
+            verify(attemptRepository, never()).delete(any(Attempt.class));
+            verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
+        }
+
+        @Test
+        @DisplayName("Push quiz:attempt-failed en échec → tentative supprimée quand même, aucune exception ne sort")
+        void failedPushAfterDeletion_swallowed() {
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            doThrow(new IllegalStateException("session saturée"))
+                    .when(realtimePublisher).quizAttemptFailed(anyLong(), anyLong(), anyLong(), any());
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            verify(attemptRepository).delete(attempt);
+            verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, null);
+        }
+
+        @Test
+        @DisplayName("Abandon (reprise au démarrage) dont le push échoue → tentative gardée à revoir, aucune exception ne sort")
+        void failedPushAfterReview_swallowed() {
+            attempt.setRegrade(true);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            doThrow(new IllegalStateException("session saturée"))
+                    .when(realtimePublisher).quizAttemptFailed(anyLong(), anyLong(), anyLong(), any());
+
+            // Appel direct, comme depuis QuizGradingListener : rien ne doit remonter jusqu'à lui.
+            service.abandonGrading(ATTEMPT_ID, new TaskRejectedException("file pleine"));
+
+            assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
+            verify(attemptRepository).save(attempt);
             verify(attemptRepository, never()).delete(any(Attempt.class));
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
         }

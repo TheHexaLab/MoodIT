@@ -108,9 +108,13 @@ PUMP_TAIL_BYTES = OUTPUT_CAP // 2
 class ExitState:
     """Capture des sorties d'UN cas : des octets ont-ils été perdus (tmpfs saturé) ?
 
-    La queue est alors perdue, donc la ligne du jeton aussi. Sans cet état, Java et C#
-    tiraient leur « looked_ok » du XML sous work/ (déjà écrit) et concluaient « jeton
-    absent », c'est-à-dire une accusation de forgeage pour une saturation.
+    `lost` est posé quand une sortie de COMPILATION ou d'OUTIL (pompes de run_proc) n'a pas pu
+    être écrite, quand le `grader.err` du couple ne s'est pas fermé proprement (run_pair), ou
+    quand le noteur est sorti en 0 sans que son nonce paraisse sur `grader.err`
+    (note_grader_output_lost). Le verdict, lui, ne passe pas par les pompes : il est le nonce
+    sur `grader.err`, fichier que seul le noteur écrit. Sans cet état, un cas tombé sur un
+    /box plein sortait « Le harnais a renvoyé faux » — et, sur un canari, en accusation de
+    falsification pour une simple saturation.
 
     C'est un OBJET remplacé à chaque cas, et non un drapeau global : les pompes de sortie
     peuvent SURVIVRE à leur run_proc, et un global aurait été repositionné par une pompe
@@ -170,10 +174,10 @@ O_NO_LINK = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 def read_capped(path, cap=OUTPUT_CAP):
     """Relit une sortie capturée en bornant la mémoire : TÊTE + QUEUE du fichier quand il
-    dépasse le plafond. La queue est indispensable aux canaux de VERDICT — jeton de fin,
-    sommaire du framework, verdict encadré par nonce du mode exec — tous imprimés en fin de
-    sortie : tronquer seulement la tête transformait une copie honnête mais bavarde
-    (> 64 Kio de print de débogage) en « jeton absent », fausse accusation de triche."""
+    dépasse le plafond. La queue est indispensable aux canaux de FIN de sortie — le verdict
+    encadré par nonce du mode exec, la ligne du nonce en fin de `grader.err` en mode notation :
+    tronquer seulement la tête transformait une copie honnête mais bavarde (> 64 Kio de print
+    de débogage) en verdict absent."""
     try:
         # Sans suivre de lien et sans bloquer : root relit des fichiers poses dans des dossiers
         # que le code soumis peut atteindre. Un lien lui faisait relire un fichier root du
@@ -320,9 +324,11 @@ def oom_victim_first(preexec):
     """preexec_fn de TOUT lancement (run_proc, run_pair) : victime de l'OOM d'abord, puis le
     preexec propre au processus, qui peut abaisser à OOM_ADJ_TRUSTED (root détient
     CAP_SYS_RESOURCE). Un lancement futur sans preexec, ou avec un preexec qui oublie
-    mark_oom_victim, ne peut donc plus garder le -1000 du superviseur."""
+    mark_oom_victim, ne peut donc plus garder le -1000 du superviseur. Même chose pour la
+    limite des core dumps (forbid_core_dumps)."""
     def launch():
         mark_oom_victim()
+        forbid_core_dumps()     # idem : AUCUN processus lancé ne produit de core dump
         if preexec is not None:
             preexec()
     return launch
@@ -481,6 +487,26 @@ def student_filter_available():
         os._exit(0 if ok else 1)
     _, status = os.waitpid(pid, 0)
     return os.waitstatus_to_exitcode(status) == 0
+
+
+# RLIMIT_CORE de TOUT processus lancé par le superviseur : 1 octet, limite DURE. Le conteneur
+# démarre avec 0 souple mais ILLIMITÉ dur (mesuré) : le code soumis relevait la limite souple
+# et chaque plantage volontaire produisait un core dump. Avec un core_pattern en TUBE (apport,
+# systemd-coredump, courant sur un VPS), le noyau lance alors le programme de l'hôte, HORS du
+# cgroup du conteneur, et 0 ne l'en empêche pas ; la valeur 1 est la seule que le noyau traite
+# à part pour un tube (« RLIMIT_CORE set to 1. Aborting core », fs/coredump.c), et, pour un
+# fichier, elle est sous la taille minimale d'un core ELF : aucun fichier (mesuré : SIGSEGV,
+# aucun core ; illimitée, core de 296 Kio). PR_SET_DUMPABLE serait sans effet : execve le remet.
+CORE_LIMIT = 1
+
+
+def forbid_core_dumps():
+    """Aucun core dump pour ce processus ni ses descendants (limite dure : un processus sans
+    CAP_SYS_RESOURCE ne peut pas la relever, mesuré « not allowed to raise maximum limit »).
+    Sans module `resource` (tests hors Linux), rien à faire."""
+    if resource is None:
+        return
+    resource.setrlimit(resource.RLIMIT_CORE, (CORE_LIMIT, CORE_LIMIT))
 
 
 def demote_student():
@@ -1402,10 +1428,10 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
                state=None):
     """Recopie un tube du processus exécuté vers son fichier de sortie, côté ROOT.
 
-    MIROIR de read_capped : au-delà du plafond, on garde la TÊTE puis la QUEUE. Tous les
-    canaux de verdict sont en FIN de sortie (ligne du jeton, sommaire du framework, verdict
-    encadré par nonce du mode exec) ; n'écrire que la tête les perdait, et une copie honnête
-    mais bavarde devenait « jeton absent », c'est-à-dire une fausse accusation de triche. La
+    MIROIR de read_capped : au-delà du plafond, on garde la TÊTE puis la QUEUE. Les pompes
+    servent au mode exec, dont le verdict encadré par nonce est en FIN de sortie, et aux
+    compilations et outils, dont le diagnostic utile l'est souvent aussi (le nonce du mode
+    notation, lui, va sur `grader.err`, sans pompe) ; n'écrire que la tête les perdait. La
     queue est tamponnée en RAM dans un deque borné : quelques dizaines de Kio par flux.
 
     On ne cesse JAMAIS de lire avant l'EOF, et on ne ferme pas le tube : le remplir bloquerait
@@ -1426,13 +1452,14 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
                 if len(part) < len(chunk):
                     # Le plafond tombe DANS ce bloc : la tête se ferme DÉFINITIVEMENT, coupée
                     # à la dernière fin de ligne. Coupée à l'octet près, le marqueur de
-                    # troncature scinderait la ligne en cours — et si c'est celle du nonce,
-                    # le verdict ne la reconnaît plus : une réponse juste serait notée fausse.
-                    # DÉFINITIVEMENT, parce que la coupe laisse written < cap : sans ce
-                    # verrou, un bloc suivant assez court repartait dans la tête, qui
-                    # devenait discontinue — et le DERNIER bloc, celui qui porte la ligne du
-                    # jeton, pouvait s'y retrouver AVANT le marqueur, hors de la fenêtre que
-                    # read_capped relit. Même fausse accusation, par un autre chemin.
+                    # troncature scinderait la ligne en cours — et si c'est une ligne du
+                    # verdict encadré par nonce (mode exec), il ne la reconnaît plus : une
+                    # réponse juste serait notée fausse. DÉFINITIVEMENT, parce que la coupe
+                    # laisse written < cap : sans ce verrou, un bloc suivant assez court
+                    # repartait dans la tête, qui devenait discontinue — et le DERNIER bloc,
+                    # celui qui porte la fin du verdict, pouvait s'y retrouver AVANT le
+                    # marqueur, hors de la fenêtre que read_capped relit. Même erreur, par un
+                    # autre chemin.
                     head_open = False
                     cut_at = part.rfind(b"\n")
                     part = part[: cut_at + 1] if cut_at >= 0 else b""
@@ -1472,9 +1499,9 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
     processus exécuté NE DOIT PAS tenir de descripteur sur ce que le superviseur relit ensuite.
     Un fichier régulier passé directement en stdout lui en donnait un, inscriptible ET
     POSITIONNABLE (open_output n'ouvre pas en O_APPEND) : lseek+write, pwrite64 ou ftruncate
-    permettaient de RÉÉCRIRE après coup des octets déjà émis — la ligne du jeton qui porte le
-    verdict et les sommaires des frameworks compris, et sans jamais lire le fichier (sa
-    relecture par chemin reste refusée) ni connaître le jeton. Les droits 0600 root ne
+    permettaient de RÉÉCRIRE après coup des octets déjà émis — le verdict encadré par nonce du
+    mode exec compris, et sans jamais lire le fichier (sa relecture par chemin reste refusée)
+    ni connaître le nonce. Les droits 0600 root ne
     protégeaient rien : ils ne sont vérifiés qu'au open(2). Les octets déjà consommés par root
     sont, eux, hors d'atteinte par construction."""
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
@@ -4101,10 +4128,14 @@ def cpp_class_spans(source):
     une classe n'est pas appelable sans objet, et le bouchon généré ne compilait pas."""
     src_text = source or ""
     spans = []
+    bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
     for klass in CPP_CLASS.finditer(src_text):
-        try:
-            begin = src_text.index("{", klass.start())
-        except ValueError:
+        # Même corps que cpp_object_api (cpp_class_body_start) : « la première `{` après
+        # l'en-tête » donnait à une déclaration anticipée (`struct Noeud;`) le corps du bloc
+        # suivant — un `namespace {` anonyme entier passait pour une classe, et ses fonctions
+        # et classes disparaissaient de l'extraction (réponse juste notée 0).
+        begin = cpp_class_body_start(src_text, klass.end(), bounds)
+        if begin < 0:
             continue
         spans.append((begin, block_end(src_text, begin)))
     return spans
@@ -7323,8 +7354,9 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
                     grader_cmd=None, student_cmd=None):
     """Cloisonne les deux programmes, les lance en couple, rend le verdict.
 
-    Partie COMMUNE à C/C++ et Rust (et à tout langage dont le noteur est un binaire) : chacun
-    chez soi en 700 sous son UID, puis le nonce du noteur fait le verdict."""
+    Partie COMMUNE à C/C++, Rust, Go (sources et binaires en DOSSIERS de module) et C# (lancés
+    par mono : grader_cmd / student_cmd) — tout langage sauf Java : chacun chez soi en 700 sous
+    son UID, puis le nonce du noteur fait le verdict."""
     lock_sources(os.path.join(case_dir, "src"))
     for fpath, uid, mode in ((grader_src, grader_uid(), 0o600), (grader_bin, grader_uid(), 0o500),
                               (student_src, STUDENT_UID, 0o600), (student_bin, STUDENT_UID, 0o500)):
@@ -7332,8 +7364,8 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
             # Go travaille par MODULE : on cloisonne le dossier entier, récursivement.
             set_owner_mode_tree(fpath, uid, uid, 0o600, 0o700)
             continue
-        # Sans suivre de lien : la source etu.<ext> et le binaire etu_bin vivent dans le
-        # chantier de l'etudiant.
+        # Sans suivre de lien : la source et le programme de l'etudiant vivent dans son
+        # chantier.
         set_owner_mode(fpath, uid, uid, mode)
     prep_run(case_dir, os.path.join(case_dir, "src"))
     work = os.path.join(case_dir, "work")
@@ -7802,10 +7834,10 @@ def execute_case(language, case, timeout_s):
         # « incoherents » → bandeau « falsification probable » et mise à zéro de TOUTE la
         # soumission, pour un disque plein. Ne pas accuser le noteur ni l'étudiant.
         #
-        # SEULEMENT sur un cas en ÉCHEC : « perdue » est posé dès qu'un des deux flux (ou la
-        # fermeture d'un des deux fichiers) échoue, or le verdict a pu conclure « réussi » sur
-        # un stdout intact — la ligne du jeton ET le code de sortie étaient alors bien là. Un
-        # cas vert n'a rien à protéger, et il recevait un détail qui le contredisait.
+        # SEULEMENT sur un cas en ÉCHEC : « perdue » est posé dès qu'une sortie de compilation
+        # ou d'outil n'a pu être écrite, ou que la fermeture de `grader.err` échoue, or le
+        # verdict a pu conclure « réussi » — le nonce était alors bien sur `grader.err`. Un cas
+        # vert n'a rien à protéger, et il recevait un détail qui le contredisait.
         outcome.skipped = True
         # Et DIRE la cause : le détail serait resté « Le harnais a renvoyé faux » (ou l'équivalent
         # du langage), envoyant l'étudiant chercher un bug de logique inexistant. Les deux

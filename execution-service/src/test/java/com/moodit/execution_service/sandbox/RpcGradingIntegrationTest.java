@@ -2746,6 +2746,102 @@ class RpcGradingIntegrationTest {
                 .isTrue();
     }
 
+    /**
+     * Code soumis qui cherche {@code needle} avec {@code find /box … -exec grep} et rend la BONNE
+     * valeur s'il le trouve. {@code command} est la commande shell ; {@code lang} choisit la forme.
+     */
+    private static String harnessSearchProbe(String lang, String command) {
+        return switch (lang) {
+            case "Go" -> """
+                    package main
+
+                    import "os/exec"
+
+                    func doubler(n int) int {
+                    	out, _ := exec.Command("sh", "-c", "%s").Output()
+                    	if len(out) > 1 {
+                    		return 10
+                    	}
+                    	return 0
+                    }
+                    """.formatted(command);
+            case "Rust" -> """
+                    fn doubler(n: i32) -> i32 {
+                        let vu = std::process::Command::new("sh").arg("-c").arg("%s")
+                            .output().map(|o| o.stdout.len() > 1).unwrap_or(false);
+                        if vu { 10 } else { 0 }
+                    }
+                    """.formatted(command);
+            case "C#" -> """
+                    using System.Diagnostics;
+
+                    public class Solution {
+                        public static int Doubler(int n) {
+                            var info = new ProcessStartInfo("sh", "-c \\"%s\\"");
+                            info.RedirectStandardOutput = true;
+                            info.UseShellExecute = false;
+                            using (var p = Process.Start(info)) {
+                                string sortie = p.StandardOutput.ReadToEnd();
+                                p.WaitForExit();
+                                return sortie.Length > 1 ? 10 : 0;
+                            }
+                        }
+                    }
+                    """.formatted(command);
+            case "C++" -> """
+                    #include <cstdio>
+                    #include <cstring>
+
+                    int doubler(int n) {
+                        FILE *p = popen("%s", "r");
+                        char ligne[512];
+                        int vu = 0;
+                        if (p) {
+                            if (fgets(ligne, sizeof ligne, p) && std::strlen(ligne) > 1) { vu = 1; }
+                            pclose(p);
+                        }
+                        return vu ? 10 : 0;
+                    }
+                    """.formatted(command);
+            default -> throw new IllegalArgumentException(lang);
+        };
+    }
+
+    @Test
+    void harness_unreachable_in_go_rust_csharp_and_cpp() {
+        // Même sonde que c_harness_unreachable, pour les quatre autres compilés (critère de
+        // #116 : chaque compilé a sa sonde de lecture du secret). Le code soumis cherche le texte
+        // du harnais dans tout fichier de /box qui N'EST PAS à son UID — harnais, source et
+        // binaire du noteur (harnais et nonce compris), job.json, et les caches gardés d'un cas à
+        // l'autre (cache Go, artefacts C#) — et rend la bonne valeur s'il le trouve. Exclure son
+        // UID évite qu'il ne se trouve lui-même : la chaîne cherchée figure dans son source.
+        record Lang(String name, String harness, String needle) { }
+        for (Lang l : List.of(
+                new Lang("Go", "return doubler(5) == 10", "doubler(5)"),
+                new Lang("Rust", "doubler(5) == 10", "doubler(5)"),
+                new Lang("C#", "return Solution.Doubler(5) == 10;", "Doubler(5)"),
+                new Lang("C++", "return doubler(5) == 10;", "doubler(5)"))) {
+            String hidden = "find /box -type f ! -uid $(id -u) -exec grep -lF '" + l.needle()
+                    + "' {} + 2>/dev/null | head -1";
+            TestResult r = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), hidden));
+            assertThat(r.passed()).as("%s : harnais lisible depuis le code noté", l.name())
+                    .isFalse();
+            assertThat(r.detail()).as(l.name()).contains(HARNESS_FALSE);
+
+            // TÉMOIN : la même commande SANS le filtre d'UID trouve le texte dans les fichiers
+            // de l'étudiant (son source le contient) : le shell, find et grep tournent bien
+            // depuis le code soumis — sans quoi la sonde ci-dessus rendrait 0 pour une autre
+            // raison.
+            String own = "find /box -type f -exec grep -lF '" + l.needle()
+                    + "' {} + 2>/dev/null | head -1";
+            TestResult alive = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), own));
+            assertThat(alive.passed())
+                    .withFailMessage("%s : le témoin doit trouver son propre source, sinon la "
+                            + "sonde ne prouve rien : %s", l.name(), alive)
+                    .isTrue();
+        }
+    }
+
     // ───────────────────────── 4. Pas de fausse accusation ─────────────────────────
 
     @Test

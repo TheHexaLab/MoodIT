@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.task.TaskRejectedException;
 
@@ -127,6 +128,25 @@ class QuizGradingListenerTest {
     listener.resumePendingGradings();
 
     verify(quizService).abandonGrading(org.mockito.ArgumentMatchers.eq(13), same(rejected));
+  }
+
+  @Test
+  @DisplayName("Reprise : une tentative en échec n'empêche ni la suivante ni le démarrage")
+  void startup_failingDispatch_othersStillResumed() {
+    // 21 : refusée par le pool du code, puis l'abandon lui-même échoue (BD en panne).
+    TaskRejectedException rejected = new TaskRejectedException("file pleine");
+    doThrow(rejected).when(codeExecutor).execute(any());
+    doThrow(new IllegalStateException("BD indisponible"))
+        .when(quizService)
+        .abandonGrading(org.mockito.ArgumentMatchers.eq(21), same(rejected));
+    when(quizService.pendingGradings())
+        .thenReturn(List.of(new AttemptSubmittedEvent(21, true), new AttemptSubmittedEvent(22, false)));
+
+    // Rien ne sort du listener : une exception ici ferait échouer le démarrage de core.
+    listener.resumePendingGradings();
+
+    verify(quickExecutor).execute(any());
+    verify(quizService).gradeAttempt(22);
   }
 
   @Test

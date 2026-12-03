@@ -786,7 +786,14 @@ public class QuizService {
             log.info("Tentative {} supprimée après l'échec de sa correction", attemptId);
         }
         if (who != null) {
-            realtimePublisher.quizAttemptFailed(who[0], who[1], attemptId, kept ? REVIEW : null);
+            // Best-effort, comme le push « graded » : la suppression (ou la mise à revoir) est déjà
+            // committée, et une erreur WS ne doit pas remonter — depuis la reprise au démarrage,
+            // elle interromprait les tentatives suivantes (cf. QuizGradingListener).
+            try {
+                realtimePublisher.quizAttemptFailed(who[0], who[1], attemptId, kept ? REVIEW : null);
+            } catch (RuntimeException e) {
+                log.error("Push quiz:attempt-failed échoué pour la tentative {}", attemptId, e);
+            }
         }
     }
 
@@ -891,11 +898,6 @@ public class QuizService {
         List<CodeVerificationTask> tasks = new ArrayList<>();
         for (Question question : sortedQuestions(quiz)) {
             if (!"coding".equals(slugFor(question))) continue;
-            // Question SANS Submission (ajoutée au quiz après l'envoi) : rien à corriger, et
-            // finalizeAttempt jetterait ses verdicts. Sur une relance (#116, S4), qui peut venir des
-            // jours plus tard, l'exécuter lancerait des conteneurs pour un code que l'étudiant n'a
-            // jamais écrit — et un échec de cette question renverrait la tentative à revoir.
-            if (!byQuestion.containsKey(question.getId())) continue;
             List<TestCase> harnesses = orderedTestCases(question);
             if (harnesses.isEmpty()) continue;
 

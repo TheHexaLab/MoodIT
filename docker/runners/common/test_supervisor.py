@@ -1448,6 +1448,17 @@ class ObjectApiTest(unittest.TestCase):
         self.assertEqual(supervisor.cpp_object_api(self.CPP),
                          [("Rectangle", [["int", "int"]], [("int", "aire", [])])])
 
+    def test_forward_declaration_before_anonymous_namespace(self):
+        # `struct Noeud;` puis `namespace {` : « la première `{` après l'en-tête » donnait tout
+        # l'espace de noms à Noeud, et sa fonction et sa struct disparaissaient (0 au cas).
+        src = supervisor.blank_code(
+            "struct Noeud;\nnamespace {\nint doubler(int n) { return 2 * n; }\n"
+            "struct Boite { int v; int lire() { return v; } };\n}\n")
+        spans = supervisor.cpp_class_spans(src)
+        self.assertEqual([src.index("{ int v;")], [begin for begin, _ in spans])
+        self.assertEqual([("int", "doubler", ["int"])], supervisor.c_signatures(src, cpp=True))
+        self.assertEqual([("Boite", [[]], [("int", "lire", [])])], supervisor.cpp_object_api(src))
+
     def test_cpp_private_method_excluded(self):
         _, _, method_list = supervisor.cpp_object_api(self.CPP)[0]
         self.assertEqual([n for _, n, _ in method_list], ["aire"])
@@ -3072,6 +3083,52 @@ class GraderNonceWriteTest(unittest.TestCase):
                     self.assertEqual(0, ran.returncode)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+
+class CoreDumpLimitTest(unittest.TestCase):
+    """Aucun core dump : le conteneur démarre à RLIMIT_CORE 0 souple mais illimité dur (mesuré),
+    et avec un core_pattern en tube le noyau lancerait le programme de l'HÔTE à chaque
+    plantage volontaire. 1, en limite dure, est la valeur que le noyau traite à part."""
+
+    def test_every_launch_forbids_core_dumps(self):
+        self.assertEqual(1, supervisor.CORE_LIMIT)
+        self.assertIn("forbid_core_dumps()", inspect.getsource(supervisor.oom_victim_first))
+        # Tout lancement passe par oom_victim_first.
+        source = inspect.getsource(supervisor)
+        launches = re.findall(r"preexec_fn=([^\n]*)", source)
+        self.assertTrue(launches)
+        for launch in launches:
+            self.assertTrue(launch.startswith("oom_victim_first("), launch)
+
+    @unittest.skipUnless(hasattr(os, "fork") and sys.platform.startswith("linux"),
+                         "fork + rlimit : Linux seulement")
+    def test_child_gets_a_hard_limit_of_one(self):
+        import resource
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                supervisor.forbid_core_dumps()
+                limits = resource.getrlimit(resource.RLIMIT_CORE)
+                try:
+                    os.setuid(65534)        # sans CAP_SYS_RESOURCE, comme l'étudiant
+                except OSError:
+                    pass
+                try:
+                    resource.setrlimit(resource.RLIMIT_CORE, (resource.RLIM_INFINITY,) * 2)
+                    raised = "releve"
+                except (ValueError, OSError):
+                    raised = "refuse"
+                os.write(write, ("%d %d %s" % (limits[0], limits[1], raised)).encode())
+            finally:
+                os._exit(0)
+        os.close(write)
+        os.waitpid(pid, 0)
+        soft, hard, raised = os.read(read, 100).decode().split()
+        os.close(read)
+        self.assertEqual(("1", "1"), (soft, hard))
+        if os.geteuid() == 0:
+            self.assertEqual("refuse", raised)
 
 
 class SharedDirsPurgeTest(unittest.TestCase):

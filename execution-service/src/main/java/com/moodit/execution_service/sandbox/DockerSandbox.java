@@ -209,6 +209,18 @@ public class DockerSandbox {
     static final long MSGQUEUE_BYTES = 819_200;
 
     /**
+     * RLIMIT_CORE du conteneur (soft = hard), posé DÈS SON DÉMARRAGE — le superviseur pose la
+     * même borne sur chacun de ses lancements ({@code forbid_core_dumps}). La valeur 1, et non
+     * 0, est la seule que le noyau traite à part quand {@code core_pattern} est un TUBE
+     * ({@code |/usr/share/apport/apport…}, {@code |systemd-coredump…}, courant sur les hôtes) :
+     * il refuse alors de lancer ce programme, qui s'exécute sur l'HÔTE, hors du conteneur. À 0,
+     * le tube était quand même invoqué : un code soumis qui plante en boucle faisait tourner
+     * apport ou systemd-coredump sur l'hôte à chaque cas. Un fichier core, lui, est limité à un
+     * octet, donc jamais écrit.
+     */
+    static final long CORE_LIMIT_BYTES = 1;
+
+    /**
      * Plafond de CHAQUE flux des journaux relus (stdout = JSON du superviseur, stderr) ; il
      * empêche qu'une régression du superviseur ne devienne un épuisement du tas du service, qui
      * lit ces journaux en mémoire. Il doit couvrir le pire cas LÉGITIME : le JSON du mode exec
@@ -218,7 +230,8 @@ public class DockerSandbox {
      * écrits) — donne 4,32 Mo par sortie, 17,3 Mo pour le JSON. À 16 Mio, un « Exécuter » à la
      * compilation bavarde dépassait le plafond : 502 « sans verdict ». 32 Mio laissent la marge
      * (vérifié contre supervisor.py par DockerEvaluatorTest). En mémoire, les trames sont
-     * gardées telles quelles (pas de tampon qui double), assemblées UNE fois en un tableau de la
+     * copiées une à une à la réception (docker-java réutilise son tableau), puis assemblées une
+     * fois — l'avantage sur ByteArrayOutputStream est l'absence de tampon qui double — en un tableau de la
      * taille exacte, et Jackson lit ce tableau sans chaîne intermédiaire : au pire ~35 Mo le
      * temps de l'assemblage (trames + tableau, 2 × 17,3 Mo), puis 17,3 Mo et l'arbre JSON (les
      * quatre sorties décodées, ~1,2 M caractères chacune au plus) — contre ~85 Mo avant (tampon
@@ -446,7 +459,9 @@ public class DockerSandbox {
     /**
      * Octets d'un flux de journaux, gardés trame par trame : un {@code ByteArrayOutputStream}
      * double sa capacité en grandissant (ancien et nouveau tableau coexistent le temps de la
-     * copie) et finit jusqu'à deux fois trop grand. Ici, une seule copie, à la taille exacte.
+     * copie) et finit jusqu'à deux fois trop grand. Ici, les trames sont copiées une à une à la
+     * réception (docker-java réutilise son tableau), puis assemblées une fois, à la taille exacte :
+     * l'avantage est l'absence de tampon qui double.
      */
     static final class Chunks {
         private final List<byte[]> parts = new java.util.ArrayList<>();
@@ -718,8 +733,12 @@ public class DockerSandbox {
                     // et qui survit au processus qui l'a créée (cf. IPC_SYSCTLS).
                     .withSysctls(IPC_SYSCTLS)
                     // Files de messages POSIX (/dev/mqueue, montée par Docker) : borne FIXÉE,
-                    // pas héritée du démon (cf. MSGQUEUE_BYTES).
-                    .withUlimits(List.of(new Ulimit("msgqueue", MSGQUEUE_BYTES, MSGQUEUE_BYTES)))
+                    // pas héritée du démon (cf. MSGQUEUE_BYTES). Vidages mémoire (core) : 1,
+                    // pour que le noyau n'invoque jamais un core_pattern en tube sur l'hôte
+                    // (cf. CORE_LIMIT_BYTES).
+                    .withUlimits(List.of(
+                            new Ulimit("msgqueue", MSGQUEUE_BYTES, MSGQUEUE_BYTES),
+                            new Ulimit("core", CORE_LIMIT_BYTES, CORE_LIMIT_BYTES)))
                     // Capacités : on retire TOUT puis on rend le strict nécessaire au superviseur
                     // root — chown/droits sur les fichiers du job (CHOWN, FOWNER, DAC_OVERRIDE),
                     // bascule vers les UID du couple noteur/étudiant (SETUID, SETGID) et
@@ -843,8 +862,9 @@ public class DockerSandbox {
             boolean oomKilled = oomKilled(containerId);
 
             // Accumuler les OCTETS puis décoder UNE fois : un caractère UTF-8 scindé entre deux
-            // frames deviendrait sinon « � » dans le détail d'un verdict. Trames gardées telles
-            // quelles (cf. Chunks) : pas de tampon qui double, une seule copie à la fin.
+            // frames deviendrait sinon « � » dans le détail d'un verdict. Trames copiées une à
+            // une à la réception (docker-java réutilise son tableau), puis assemblées une fois
+            // (cf. Chunks) : l'avantage sur ByteArrayOutputStream est l'absence de tampon qui double.
             Chunks stdout = new Chunks();
             Chunks stderr = new Chunks();
             AtomicBoolean overflow = new AtomicBoolean();

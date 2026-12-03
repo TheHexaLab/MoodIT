@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useQuizAttempt } from './useQuizAttempt';
-import { isAnswered, SubmissionInProgressError, SubmissionRejectedError } from './quizAttempt';
+import { isAnswered, REVIEW_REASON, SubmissionInProgressError, SubmissionRejectedError } from './quizAttempt';
 import type { AttemptOutcome, AttemptSummary, QuizResult } from './quizAttempt';
 import type { Quiz } from '../../../types/domain';
 
@@ -1887,6 +1887,75 @@ describe('reloadKeepingAnswers', () => {
     expect(result.current.phase).toBe('taking');
     // currentIndex borné/conservé (2 valide avec 3 questions).
     expect(result.current.currentIndex).toBe(2);
+  });
+
+  it('attente conclue PENDANT la lecture du quiz : le résumé reste affiché, aucun brouillon écrit', async () => {
+    // Revue #246 : la réponse de `fetchQuiz` forçait la passation par-dessus le résumé ouvert par
+    // l'attente (« En attente de l'enseignant » au-dessus des questions, brouillon persisté).
+    let resolveQuiz!: (q: Quiz) => void;
+    const onFetchQuiz = vi
+      .fn<(quizId: number) => Promise<Quiz>>()
+      .mockResolvedValueOnce(makeQuiz({ allowRetry: true }))
+      .mockImplementationOnce(() => new Promise<Quiz>((resolve) => { resolveQuiz = resolve; }));
+    let history: AttemptSummary[] = [];
+    let outcome: AttemptOutcome | null = null;
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz,
+        onFetchAttempts: vi.fn(async () => history),
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        onSubmitQuiz: vi.fn(async () => ({ attemptId: 9 })),
+        attemptOutcome: outcome,
+      })
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.setAnswer(101, { kind: 'choice', answerIds: [1] }));
+    act(() => result.current.goTo(2));
+    await act(async () => { result.current.submit(); await Promise.resolve(); });
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    // Brouillon de la passation : effacé par l'ouverture du résumé, il ne doit pas revenir.
+    localStorage.removeItem(`moodit:quiz-draft:${QUIZ_ID}`);
+
+    // `staleNotice` (reconnexion WS, quiz modifié) : rechargement conservant les réponses.
+    act(() => result.current.reloadKeepingAnswers());
+    // Verdict de #9, gardée à revoir par l'enseignant, AVANT la réponse de `fetchQuiz`.
+    history = [{ id: 9, attemptNo: 1, earned: null, max: 3, status: 'review' }];
+    outcome = { quizId: QUIZ_ID, attemptId: 9, ok: false, reason: REVIEW_REASON };
+    rerender();
+    await waitFor(() => expect(result.current.awaitingReview).toBe(true));
+    expect(result.current.phase).toBe('summary');
+
+    await act(async () => { resolveQuiz(makeQuiz({ allowRetry: true, title: 'Modifié' })); });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.quiz.title).toBe('Modifié');
+    expect(result.current.phase).toBe('summary');
+    expect(result.current.awaitingReview).toBe(true);
+    expect(result.current.currentAttemptId).toBe(9);
+    expect(localStorage.getItem(`moodit:quiz-draft:${QUIZ_ID}`)).toBeNull();
+  });
+
+  it('rechargement depuis une tentative à revoir, sans attente : passation, `awaitingReview` faux', async () => {
+    // Vue inchangée pendant la lecture : `reloadKeepingAnswers` repasse en passation ; le message
+    // « à revoir » ne doit pas rester au-dessus des questions.
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [
+          { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review' },
+        ] as AttemptSummary[]),
+      })
+    );
+    await waitFor(() => expect(result.current.awaitingReview).toBe(true));
+    expect(result.current.phase).toBe('summary');
+
+    act(() => result.current.reloadKeepingAnswers());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.phase).toBe('taking');
+    expect(result.current.awaitingReview).toBe(false);
+    expect(result.current.currentAttemptId).toBeNull();
+    expect(result.current.result).toBeNull();
   });
 });
 

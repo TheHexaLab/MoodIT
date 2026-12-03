@@ -734,6 +734,14 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
     65 536 UID par conteneur, et l'UID étudiant est tiré au-delà de 2²⁴ (limites par UID de
     l'hôte non partagées entre conteneurs). Vérifier : `docker info --format
     '{{.SecurityOptions}}'` ne contient ni `rootless` ni `userns`.
+  - **Core dumps** : le `kernel.core_pattern` de l'hôte vaut pour tous les conteneurs. Si c'est
+    un tube (`|/usr/share/apport/apport …`, `|/usr/lib/systemd/systemd-coredump …`), un
+    plantage volontaire du code soumis lancerait ce programme sur l'HÔTE, hors cgroup. Le
+    sandbox pose `RLIMIT_CORE` à 1 (ulimit du conteneur et chaque processus du superviseur) :
+    c'est la seule valeur pour laquelle le noyau refuse de lancer le programme du tube (« RLIMIT_CORE
+    set to 1. Aborting core »). Vérifier `cat /proc/sys/kernel/core_pattern`, puis, après une
+    correction qui plante exprès (SIGSEGV), qu'aucune trace n'apparaît (`coredumpctl list`,
+    `/var/crash`, journal d'apport).
 
   En complément, faire tourner `execution-service` sous un utilisateur non root (`USER` dans son
   `Dockerfile`, `group_add` sur le GID du socket de l'hôte dans le compose) : ce GID dépend de

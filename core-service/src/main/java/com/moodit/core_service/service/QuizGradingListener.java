@@ -57,7 +57,8 @@ public class QuizGradingListener {
 
   /**
    * Reprend les corrections perdues par l'arrêt précédent de core. Une erreur de lecture est
-   * journalisée sans empêcher le démarrage : les tentatives seront reprises au suivant.
+   * journalisée sans empêcher le démarrage : les tentatives seront reprises au suivant. De même,
+   * l'échec d'une tentative est journalisé et n'empêche pas la reprise des autres.
    */
   @EventListener(ApplicationReadyEvent.class)
   public void resumePendingGradings() {
@@ -72,7 +73,16 @@ public class QuizGradingListener {
       return;
     }
     log.warn("{} tentative(s) pending reprise(s) au démarrage", pending.size());
-    pending.forEach(this::dispatch);
+    for (AttemptSubmittedEvent event : pending) {
+      // Une tentative en échec (abandon impossible : BD en panne, par exemple) ne doit ni priver
+      // les suivantes de leur reprise, ni faire échouer le démarrage de core : elle reste
+      // pending et sera reprise au démarrage suivant.
+      try {
+        dispatch(event);
+      } catch (RuntimeException e) {
+        log.error("Reprise de la tentative {} impossible au démarrage", event.attemptId(), e);
+      }
+    }
   }
 
   private void dispatch(AttemptSubmittedEvent event) {

@@ -197,7 +197,7 @@ class AsyncConfigTest {
               assertThat(code.getCorePoolSize()).isEqualTo(7);
               assertThat(code.getMaxPoolSize()).isEqualTo(7);
               assertThat(code.getQueueCapacity()).isEqualTo(42);
-              // Le pool sans harnais n'est pas réglable : ces variables ne le touchent pas.
+              // Le pool sans code à exécuter (quizExecutor) n'est pas réglable : ces variables ne le touchent pas.
               ThreadPoolTaskExecutor plain =
                   context.getBean("quizExecutor", ThreadPoolTaskExecutor.class);
               assertThat(plain.getCorePoolSize()).isEqualTo(2);
