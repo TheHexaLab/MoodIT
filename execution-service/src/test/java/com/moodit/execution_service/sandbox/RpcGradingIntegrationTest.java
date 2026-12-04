@@ -341,7 +341,7 @@ class RpcGradingIntegrationTest {
                 }
                 """);
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).contains("package");
+        assertThat(r.detail()).contains("Retirez la ligne « package");
     }
 
     @Test
@@ -2201,7 +2201,8 @@ class RpcGradingIntegrationTest {
                 int doubler(int n) { return n * 2; }
                 """);
         assertThat(versioned.passed()).isFalse();
-        assertThat(versioned.detail()).contains("réservé").contains("free");
+        // « free » entre guillemets : le symbole libc lu dans le binaire, pas « mon_free ».
+        assertThat(versioned.detail()).contains("réservé").contains("« free »");
         // Une VARIABLE n'est jamais décorée, en C comme en C++ :
         for (String language : List.of("C", "C++")) {
             TestResult variable = grade(language, "return doubler(5) == 10;", """
@@ -3251,7 +3252,7 @@ class RpcGradingIntegrationTest {
 
         TestResult brokenCode = grade("Rust", "doubler(5) == 10", "fn doubler(n: i32) -> i32 { n *");
         assertThat(brokenCode.passed()).isFalse();
-        assertThat(brokenCode.detail()).contains("compilation");
+        assertThat(brokenCode.detail()).contains("Échec de compilation");
 
         TestResult throwingHarness = grade("Java",
                 "throw new IllegalStateException(\"le prof s'est trompé\");",

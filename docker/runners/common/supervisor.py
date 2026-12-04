@@ -124,6 +124,10 @@ class ExitState:
     `lost` est posé quand une sortie de COMPILATION ou d'OUTIL (pompes de run_proc) n'a pas pu
     être écrite, ou quand le stderr de l'étudiant du couple n'a pas pu être ouvert ou fermé
     (run_pair) : des fichiers de /box, que le code soumis peut remplir — cause « espace ».
+    Il l'est aussi, par les mêmes `except OSError`, quand le LANCEMENT lui-même échoue (fork en
+    ENOMEM/EAGAIN, exec) ou qu'une OSError suit le lancement (balayage, purge) : cas quasi
+    inatteignable (UID étudiant balayé avant chaque lancement, RLIMIT_NPROC sous la limite de
+    PID du conteneur), classé « espace » comme le reste, avec un détail qui le dit.
     Il l'est aussi, avec `grader_err_capped`, quand le noteur est sorti en 0 sans jeton et que
     `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost) : c'est alors le HARNAIS
     qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit.
@@ -1147,7 +1151,9 @@ def student_build_key(cmd, cwd, env, inputs, case_dir):
     sources, le chemin du cas neutralisé (seule différence d'un cas à l'autre). Testée.
 
     Les sources sont relues sans suivre de lien : elles vivent dans le chantier de l'étudiant
-    (root vient de les y écrire, aucun processus étudiant n'a encore tourné dans ce cas)."""
+    (root vient de les y écrire ; un processus étudiant a pu y tourner avant — le
+    préprocesseur C/C++ des directives, sous l'UID étudiant — mais aucun n'est plus vivant :
+    run_proc a balayé l'UID étudiant après chaque lancement)."""
     case_dir = case_dir.rstrip(os.sep)
     prefix = case_dir + os.sep
     digest = hashlib.sha256()
@@ -1666,7 +1672,7 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
         else:
             state.lost = True
             event("espace_sature", case=state.case,
-                  detail="ouverture des sorties impossible : %r" % e)
+                  detail="ouverture des sorties ou lancement impossible : %r" % e)
         return None, False
     finally:
         saturated = grader_saturated = False

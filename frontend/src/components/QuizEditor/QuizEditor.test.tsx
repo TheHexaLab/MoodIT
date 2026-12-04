@@ -1262,4 +1262,244 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     // Identifiants temporaires (négatifs) tant que les questions ne sont pas enregistrées.
     expect(ids.every((id) => Number(id) < 0)).toBe(true);
   });
+
+  // ─── Réordre refusé pendant un autre appel, réordres qui se chevauchent (revue #246) ───
+
+  /** PATCH de réordre pilotés à la main : chaque appel reste en vol jusqu'à resolve/reject. */
+  function deferredReorder() {
+    const calls: { resolve: () => void; reject: (e: Error) => void }[] = [];
+    const onReorderQuizzes = vi.fn(
+      () => new Promise<void>((resolve, reject) => calls.push({ resolve, reject }))
+    );
+    return {
+      onReorderQuizzes,
+      resolve: (i: number) => act(async () => calls[i].resolve()),
+      reject: (i: number) => act(async () => calls[i].reject(new Error('403'))),
+    };
+  }
+  const shownIds = () =>
+    [...document.querySelectorAll('[data-reorder-id]')].map((el) => el.getAttribute('data-reorder-id'));
+  const lastSidebar = (fn: ReturnType<typeof vi.fn>) =>
+    (fn.mock.calls.at(-1)?.[0] as Quiz[]).map((q) => q.id);
+  const quizzesABC = () => [
+    makeQuiz({ id: 1, title: 'A' }),
+    makeQuiz({ id: 2, title: 'B' }),
+    makeQuiz({ id: 3, title: 'C' }),
+  ];
+
+  it('réordre refusé pendant la création d’un quiz : le quiz créé suit l’ordre rétabli', async () => {
+    const reorder = deferredReorder();
+    let resolveCreate!: (q: Quiz) => void;
+    const onCreateQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolveCreate = res)));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes, onCreateQuiz },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByText(listT.create));
+    fireEvent.change(screen.getByPlaceholderText(formT.titlePlaceholder), {
+      target: { value: 'Nouveau' },
+    });
+    fireEvent.click(screen.getByText(formT.create));
+    await waitFor(() => expect(onCreateQuiz).toHaveBeenCalledTimes(1));
+    await reorder.reject(0);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    await act(async () => resolveCreate(makeQuiz({ id: 99, title: 'Nouveau' })));
+    expect(shownIds()).toEqual(['1', '2', '99']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 2, 99]);
+  });
+
+  it('réordre refusé puis création répondue sans rendu entre les deux : l’ordre rétabli reste', async () => {
+    // Les deux réponses arrivent avant le moindre rendu (même `act`) : la création doit lire la
+    // liste rétablie par le refus, pas celle du dernier rendu (ordre refusé).
+    let rejectReorder!: (e: Error) => void;
+    const onReorderQuizzes = vi.fn(() => new Promise<void>((_res, rej) => (rejectReorder = rej)));
+    let resolveCreate!: (q: Quiz) => void;
+    const onCreateQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolveCreate = res)));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes, onCreateQuiz },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByText(listT.create));
+    fireEvent.change(screen.getByPlaceholderText(formT.titlePlaceholder), {
+      target: { value: 'Nouveau' },
+    });
+    fireEvent.click(screen.getByText(formT.create));
+    await waitFor(() => expect(onCreateQuiz).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      rejectReorder(new Error('403'));
+      await new Promise((r) => setTimeout(r, 0));
+      resolveCreate(makeQuiz({ id: 99, title: 'Nouveau' }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(shownIds()).toEqual(['1', '2', '99']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 2, 99]);
+  });
+
+  it('réordre refusé pendant l’enregistrement d’un quiz : l’ordre rétabli reste', async () => {
+    const reorder = deferredReorder();
+    let resolveUpdate!: (q: Quiz) => void;
+    const onUpdateQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolveUpdate = res)));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes, onUpdateQuiz },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.change(screen.getByPlaceholderText(formT.titlePlaceholder), {
+      target: { value: 'A2' },
+    });
+    fireEvent.click(screen.getByText(formT.save));
+    await waitFor(() => expect(onUpdateQuiz).toHaveBeenCalledTimes(1));
+    await reorder.reject(0);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    await act(async () => resolveUpdate(makeQuiz({ id: 1, title: 'A2' })));
+    expect(shownIds()).toEqual(['1', '2']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 2]);
+    expect((onQuizzesChange.mock.calls.at(-1)![0] as Quiz[])[0].title).toBe('A2');
+  });
+
+  it('réordre refusé pendant la suppression d’un quiz : l’ordre rétabli reste', async () => {
+    const reorder = deferredReorder();
+    let resolveDelete!: () => void;
+    const onDeleteQuiz = vi.fn(() => new Promise<void>((res) => (resolveDelete = res)));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: quizzesABC(),
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes, onDeleteQuiz },
+      onQuizzesChange,
+    });
+    dragRow('3', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [3, 1, 2]));
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('B')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(onDeleteQuiz).toHaveBeenCalledWith(2));
+    await reorder.reject(0);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    await act(async () => resolveDelete());
+    expect(shownIds()).toEqual(['1', '3']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 3]);
+  });
+
+  it('réordre refusé après « Créer un quiz » : le brouillon garde sa saisie, la sidebar ne le reçoit pas', async () => {
+    const reorder = deferredReorder();
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByText(listT.create));
+    fireEvent.change(screen.getByPlaceholderText(formT.titlePlaceholder), {
+      target: { value: 'Brouillon' },
+    });
+    await reorder.reject(0);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    // Le quiz ajouté pendant le PATCH (absent de l'ordre rétabli) reste dans la liste de travail.
+    expect(screen.getByText(editorT.newQuizTitle)).toBeTruthy();
+    expect((screen.getByPlaceholderText(formT.titlePlaceholder) as HTMLInputElement).value).toBe(
+      'Brouillon'
+    );
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 2]);
+  });
+
+  it('réordre refusé après la suppression d’un quiz : le quiz supprimé ne revient pas', async () => {
+    const reorder = deferredReorder();
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes, onDeleteQuiz: vi.fn(async () => {}) },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('B')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(screen.queryByText('B')).toBeNull());
+    await reorder.reject(0);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['1']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1]);
+  });
+
+  /** Deux réordres : [1,2,3] → [2,1,3] (PATCH 0), puis → [3,2,1] (PATCH 1, en file). */
+  async function twoReorders() {
+    const reorder = deferredReorder();
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: quizzesABC(),
+      handlers: { onReorderQuizzes: reorder.onReorderQuizzes },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1, 3]));
+    dragRow('3', '2');
+    expect(shownIds()).toEqual(['3', '2', '1']);
+    // Le second PATCH attend la réponse du premier : le serveur les reçoit dans l'ordre.
+    await act(async () => {});
+    expect(reorder.onReorderQuizzes).toHaveBeenCalledTimes(1);
+    return { ...reorder, onQuizzesChange };
+  }
+
+  it('réordres chevauchants : premier refusé, second réussi → l’ordre du second reste', async () => {
+    const { onReorderQuizzes, reject, resolve, onQuizzesChange } = await twoReorders();
+    await reject(0);
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledTimes(2));
+    expect(onReorderQuizzes).toHaveBeenLastCalledWith(42, [3, 2, 1]);
+    await resolve(1);
+    expect(shownIds()).toEqual(['3', '2', '1']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([3, 2, 1]);
+    expect(screen.queryByText(editorT.reorderError)).toBeNull();
+  });
+
+  it('réordres chevauchants : deux refus → l’ordre confirmé (initial) revient', async () => {
+    const { onReorderQuizzes, reject, onQuizzesChange } = await twoReorders();
+    await reject(0);
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledTimes(2));
+    await reject(1);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['1', '2', '3']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([1, 2, 3]);
+  });
+
+  it('réordres chevauchants : premier réussi, second refusé → l’ordre du premier revient', async () => {
+    const { onReorderQuizzes, resolve, reject, onQuizzesChange } = await twoReorders();
+    await resolve(0);
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledTimes(2));
+    await reject(1);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([2, 1, 3]);
+  });
+
+  it('réordre refusé : l’ordre rétabli est celui lu au serveur, pas celui de la sidebar', async () => {
+    const onReorderQuizzes = vi.fn().mockRejectedValue(new Error('403'));
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: {
+        onReorderQuizzes,
+        onFetchQuizzes: vi.fn(async () => [
+          makeQuiz({ id: 2, title: 'B' }),
+          makeQuiz({ id: 1, title: 'A' }),
+        ]),
+      },
+    });
+    await waitFor(() => expect(shownIds()).toEqual(['2', '1']));
+    dragRow('1', '2');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [1, 2]));
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['2', '1']);
+  });
 });

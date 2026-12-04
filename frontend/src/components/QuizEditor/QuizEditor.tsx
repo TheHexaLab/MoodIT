@@ -124,6 +124,21 @@ export function QuizEditor({
     viewRef.current = view;
     quizzesRef.current = quizzes;
   });
+  /**
+   * Applique `change` à la liste COURANTE (pas à celle capturée au clic) et renvoie le résultat,
+   * pour que la sidebar reçoive exactement ce qu'affiche l'éditeur. Sert aux suites asynchrones
+   * (enregistrement, suppression, retour arrière d'un réordre) : partir de la liste capturée avant
+   * l'`await` écrasait ce qu'une autre suite avait fait entre-temps (ex. l'ordre rétabli après un
+   * réordre refusé). La ref est mise à jour tout de suite : deux suites qui se suivent sans rendu
+   * entre elles voient chacune le résultat de l'autre. Calcul hors updater `setState` (StrictMode
+   * l'appellerait deux fois), l'appelant émet ensuite la sidebar.
+   */
+  const applyQuizzes = (change: (list: Quiz[]) => Quiz[]): Quiz[] => {
+    const next = change(quizzesRef.current);
+    quizzesRef.current = next;
+    setQuizzes(next);
+    return next;
+  };
   // Quiz dont le détail est en cours de chargement (clic sur le crayon) : pilote le
   // spinner du crayon dans la liste, le temps de `onFetchQuiz`.
   const [openingQuizId, setOpeningQuizId] = useState<number | null>(null);
@@ -158,6 +173,21 @@ export function QuizEditor({
   const invalidateListRead = () => {
     listReadGen.current += 1;
   };
+
+  // Réordres des quiz (cf. reorderQuizzes). Les PATCH partent L'UN APRÈS L'AUTRE (file
+  // `reorderQueueRef`) : le serveur les reçoit dans l'ordre des gestes, donc le dernier réussi est
+  // l'ordre enregistré. Sans cette file, deux PATCH en vol pouvaient arriver dans le désordre et
+  // aucun retour arrière n'aurait su quel ordre le serveur garde.
+  // Génération du réordre le plus récent : seul son échec rétablit un ordre (et affiche l'erreur).
+  const reorderGenRef = useRef(0);
+  // Génération du dernier réordre dont le PATCH a répondu (égale à reorderGenRef : aucun en vol).
+  const reorderSettledGenRef = useRef(0);
+  const reorderQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Dernier ordre CONFIRMÉ par le serveur (ids) : lu au chargement de la liste, puis remplacé à
+  // chaque PATCH réussi. C'est l'ordre rétabli quand le réordre le plus récent est refusé.
+  const confirmedOrderRef = useRef<number[]>(
+    handlers.onFetchQuizzes ? [] : initialQuizzes.map((q) => q.id)
+  );
   useEffect(() => {
     if (!fetchQuizzes || !showingList) return;
     const gen = ++listReadGen.current;
@@ -167,7 +197,14 @@ export function QuizEditor({
     setLoadingQuizzes(true);
     Promise.resolve(fetchQuizzes(courseId))
       .then((all) => {
-        if (!cancelled && gen === listReadGen.current) setQuizzes(all);
+        if (!cancelled && gen === listReadGen.current) {
+          setQuizzes(all);
+          // Ordre lu au serveur : confirmé, sauf si un PATCH de réordre est en vol (sa réponse,
+          // ou celle du réordre suivant, dira l'ordre retenu).
+          if (reorderSettledGenRef.current === reorderGenRef.current) {
+            confirmedOrderRef.current = all.map((q) => q.id);
+          }
+        }
       })
       .catch(() => {
         /* échec : on garde la liste affichée */
@@ -310,31 +347,42 @@ export function QuizEditor({
   }
 
   function reorderQuizzes(quizIds: number[]) {
-    // Ordre AVANT réordre (ids seulement) : sert à ANNULER l'affichage optimiste si la persistance
-    // échoue. Pas la liste elle-même : ses entrées (méta seulement) écraseraient un quiz complet
-    // chargé pendant le PATCH (crayon), et « Enregistrer » enverrait alors un quiz sans questions.
-    const prevIds = quizzes.map((q) => q.id);
     const next = quizIds.map((id) => quizzes.find((q) => q.id === id)!).filter(Boolean);
     setQuizzes(next);
     onQuizzesChange?.(next); // commit optimiste : la sidebar reflète le nouvel ordre
     if (!handlers.onReorderQuizzes) return;
-    void (async () => {
+    const persist = handlers.onReorderQuizzes;
+    const gen = ++reorderGenRef.current;
+    // Mis en file derrière le PATCH précédent (cf. reorderQueueRef) : jamais deux en vol.
+    const run = reorderQueueRef.current.then(async () => {
       try {
-        await handlers.onReorderQuizzes!(courseId, quizIds);
+        await persist(courseId, quizIds);
+        reorderSettledGenRef.current = gen;
+        confirmedOrderRef.current = quizIds;
       } catch {
-        // Échec (ex. 403 : pas les droits) : on REVIENT à l'ordre précédent (liste + sidebar) et
-        // on remonte l'erreur en POPUP, plutôt que de laisser un réordre fantôme non persisté.
-        // Seul l'ORDRE revient, sur l'état COURANT (cf. restoreQuizOrder) ; l'instantané
-        // « Annuler » d'un formulaire ouvert entre-temps aussi, sinon il rétablirait l'ordre refusé.
-        setQuizzes((list) => restoreQuizOrder(list, prevIds));
-        if (snapshotRef.current) snapshotRef.current = restoreQuizOrder(snapshotRef.current, prevIds);
+        reorderSettledGenRef.current = gen;
+        // Un réordre plus récent est en file : c'est lui qui décide de l'ordre final (réussi, il
+        // garde son ordre ; refusé, il rétablit l'ordre confirmé). Revenir ici à l'ordre d'avant
+        // CE geste effacerait le plus récent, ou afficherait un ordre jamais enregistré.
+        if (gen !== reorderGenRef.current) return;
+        // Échec du plus récent (ex. 403 : pas les droits) : on REVIENT au dernier ordre confirmé
+        // par le serveur (liste + sidebar) et on remonte l'erreur en POPUP, plutôt que de laisser
+        // un réordre fantôme non persisté. Des ids seulement : la liste capturée (méta seulement)
+        // écraserait un quiz complet chargé pendant le PATCH (crayon), et « Enregistrer » enverrait
+        // un quiz sans questions. Seul l'ORDRE revient, sur l'état COURANT (cf. restoreQuizOrder) ;
+        // l'instantané « Annuler » d'un formulaire ouvert entre-temps aussi, sinon il rétablirait
+        // l'ordre refusé.
+        const ids = confirmedOrderRef.current;
+        const restored = applyQuizzes((list) => restoreQuizOrder(list, ids));
+        if (snapshotRef.current) snapshotRef.current = restoreQuizOrder(snapshotRef.current, ids);
         // Sidebar : l'état enregistré, pas la copie de travail. Formulaire ouvert (instantané non
         // nul seulement pendant une session d'édition), c'est l'instantané : sans le brouillon d'un
         // quiz en création ni les questions modifiées en mémoire. Sinon, la liste courante.
-        onQuizzesChange?.(snapshotRef.current ?? restoreQuizOrder(quizzesRef.current, prevIds));
+        onQuizzesChange?.(snapshotRef.current ?? restored);
         setError(t.reorderError);
       }
-    })();
+    });
+    reorderQueueRef.current = run;
   }
 
   async function saveQuizMeta(quizId: number, isNew: boolean, meta: QuizMetaDraft) {
@@ -353,16 +401,17 @@ export function QuizEditor({
         ...meta,
         questions: (current?.questions ?? []).map((q, i) => ({ ...q, orderIndex: i })),
       };
+      // Après l'`await`, on part de la liste COURANTE (applyQuizzes) et on ne remplace que ce
+      // quiz : un réordre refusé pendant l'appel a rétabli l'ordre, que la liste capturée au clic
+      // (ordre refusé) aurait remis dans la liste et dans la sidebar.
       let next: Quiz[];
       if (isNew && handlers.onCreateQuiz) {
         const created = await handlers.onCreateQuiz(courseId, payload);
         // Réconcilie le quiz temporaire avec la version persistée (ids serveur).
-        next = quizzes.map((q) => (q.id === quizId ? created : q));
-        setQuizzes(next);
+        next = applyQuizzes((list) => list.map((q) => (q.id === quizId ? created : q)));
       } else {
         const saved = !isNew ? await handlers.onUpdateQuiz?.(quizId, payload) : undefined;
-        next = upsertInList(quizzes, saved ?? payload);
-        setQuizzes(next);
+        next = applyQuizzes((list) => upsertInList(list, saved ?? payload));
       }
       // Enregistré : les changements de la session deviennent définitifs, et l'éditeur remonte
       // d'un cran, à la liste des quiz, comme la question et le harnais après leur
@@ -394,8 +443,8 @@ export function QuizEditor({
     try {
       if (target.kind === 'quiz') {
         await handlers.onDeleteQuiz?.(target.id);
-        const next = quizzes.filter((q) => q.id !== target.id);
-        setQuizzes(next);
+        // Liste COURANTE (cf. saveQuizMeta) : un réordre refusé pendant l'appel a rétabli l'ordre.
+        const next = applyQuizzes((list) => list.filter((q) => q.id !== target.id));
         onQuizzesChange?.(next); // commit : retire le quiz de la sidebar
       } else {
         // Suppression EN MÉMOIRE : persistée à l'« Enregistrer » du quiz.

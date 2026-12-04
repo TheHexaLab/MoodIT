@@ -511,7 +511,10 @@ class DockerSandboxTest {
                 org.assertj.core.api.Assertions.assertThatThrownBy(
                                 () -> sandbox.run("img", Map.of("job.json", "{}"), 5000))
                         .isInstanceOf(SandboxException.class)
-                        .hasMessageContaining("Journaux"));
+                        // Panne « indisponible » (journaux lents), jamais « sans verdict » :
+                        // ce n'est pas la faute du code soumis.
+                        .isNotInstanceOf(NoVerdictException.class)
+                        .hasMessageContaining("non lus"));
         org.mockito.Mockito.verify(remove).exec();
     }
 

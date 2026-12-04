@@ -178,15 +178,14 @@ public class QuizGradingListener {
   /**
    * L'executor est-il arrêté ? Les deux beans de {@code AsyncConfig} sont des
    * {@link ThreadPoolTaskExecutor} ; un {@link ExecutorService} est aussi reconnu. Tout autre
-   * executor est supposé actif : son refus reste traité comme une file pleine.
+   * executor est supposé actif : son refus reste traité comme une file pleine. Appelée seulement
+   * après un refus : un {@link ThreadPoolTaskExecutor} non initialisé ne refuse pas, son
+   * {@code execute} lève déjà {@link IllegalStateException} (qui remonte de {@code run}), donc
+   * {@code getThreadPoolExecutor()} est ici toujours disponible, même après l'arrêt.
    */
   private static boolean isShutDown(Executor executor) {
     if (executor instanceof ThreadPoolTaskExecutor taskExecutor) {
-      try {
-        return taskExecutor.getThreadPoolExecutor().isShutdown();
-      } catch (IllegalStateException notInitialized) {
-        return false;
-      }
+      return taskExecutor.getThreadPoolExecutor().isShutdown();
     }
     return executor instanceof ExecutorService service && service.isShutdown();
   }

@@ -1461,7 +1461,7 @@ class RunnerSandboxIntegrationTest {
         String broken = "package main\n\nfunc doubler(n int) int { return n *\n";
         List<TestResult> r = evaluate("Go", broken, GO_HARNESS);
         assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).contains("compilation");
+        assertThat(r.get(0).detail()).contains("Échec de compilation");
     }
 
     @Test
