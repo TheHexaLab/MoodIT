@@ -662,7 +662,8 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
     soumis : solution lente qui épuise le budget par son propre travail, harnais interrompu
     (timeout, `SIGKILL`), panne d'environnement (`OSError` : disque, processus) ;
   - **502, tentative supprimée, l'étudiant resoumet** (sauf relance de l'enseignant, ou
-    plafond atteint : voir ci-dessous) quand elle ne l'est pas : budget épuisé
+    plafond atteint : voir ci-dessous) quand elle ne lui est pas imputable avec certitude (le
+    code soumis a pu y jouer un rôle, ou non) : budget épuisé
     surtout par l'ATTENTE d'une place (surcharge — le temps d'attente est mesuré et retiré du
     travail), ou erreur déclarée par le superviseur. Le premier compte dans le plafond
     `QUIZ_MAX_NO_VERDICT_FAILURES` (cause « sans verdict ») : un code qui s'arrête juste sous le

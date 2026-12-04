@@ -1502,4 +1502,116 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
     expect(shownIds()).toEqual(['2', '1']);
   });
+
+  // ─── Lecture de la liste et réordres (revue #246) ───
+
+  /**
+   * Éditeur dont la 1re lecture de liste rend [A,B,C] ; la 2e (relancée par un aller-retour
+   * « Créer un quiz » → « Annuler ») est rendue par `secondRead` (différée si absente).
+   */
+  async function renderWithRelist(
+    onReorderQuizzes: (courseId: number, ids: number[]) => Promise<void>,
+    secondRead?: Quiz[],
+    onQuizzesChange = vi.fn()
+  ) {
+    let resolveRead!: (quizzes: Quiz[]) => void;
+    const onFetchQuizzes = vi
+      .fn()
+      .mockResolvedValueOnce(quizzesABC())
+      .mockImplementationOnce(() =>
+        secondRead ? Promise.resolve(secondRead) : new Promise<Quiz[]>((res) => (resolveRead = res))
+      );
+    renderEditor({ handlers: { onFetchQuizzes, onReorderQuizzes }, onQuizzesChange });
+    await waitFor(() => expect(shownIds()).toEqual(['1', '2', '3']));
+    const relist = async () => {
+      fireEvent.click(screen.getByText(listT.create));
+      fireEvent.click(screen.getByText(formT.cancel));
+      await waitFor(() => expect(onFetchQuizzes).toHaveBeenCalledTimes(2));
+      await act(async () => {});
+    };
+    return { onQuizzesChange, relist, resolveRead: (q: Quiz[]) => act(async () => resolveRead(q)) };
+  }
+
+  it('lecture servie avant un réordre lancé pendant le chargement : l’ordre réordonné reste', async () => {
+    const reorder = deferredReorder();
+    const { onQuizzesChange, relist, resolveRead } = await renderWithRelist(reorder.onReorderQuizzes);
+    await relist(); // lecture en vol, liste toujours réordonnable
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1, 3]));
+    await reorder.resolve(0);
+    // Lecture servie avant le commit du PATCH : ancien ordre, mais un titre à jour.
+    await resolveRead([
+      makeQuiz({ id: 1, title: 'A' }),
+      makeQuiz({ id: 2, title: 'B lu' }),
+      makeQuiz({ id: 3, title: 'C' }),
+    ]);
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(screen.getByText('B lu')).toBeTruthy(); // contenu lu pris, ordre courant gardé
+    expect(lastSidebar(onQuizzesChange)).toEqual([2, 1, 3]);
+    // Réordre suivant refusé : retour à l'ordre confirmé par le PATCH, pas à celui de la lecture.
+    dragRow('3', '2');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [3, 2, 1]));
+    await reorder.reject(1);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([2, 1, 3]);
+  });
+
+  it('lecture répondue pendant qu’un PATCH de réordre est en vol : l’ordre lu n’est pas confirmé', async () => {
+    const reorder = deferredReorder();
+    const { onQuizzesChange, relist } = await renderWithRelist(
+      reorder.onReorderQuizzes,
+      quizzesABC() // ordre initial, lu pendant que le 2e PATCH est en vol
+    );
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1, 3]));
+    dragRow('3', '2');
+    await reorder.resolve(0);
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [3, 2, 1]));
+    await relist();
+    expect(shownIds()).toEqual(['3', '2', '1']);
+    await reorder.reject(1);
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([2, 1, 3]);
+  });
+
+  it('lecture sans réordre entre-temps : l’ordre lu est appliqué et confirmé', async () => {
+    const onReorderQuizzes = vi.fn().mockRejectedValue(new Error('403'));
+    const { onQuizzesChange, relist } = await renderWithRelist(onReorderQuizzes, [
+      makeQuiz({ id: 3, title: 'C' }),
+      makeQuiz({ id: 1, title: 'A' }),
+      makeQuiz({ id: 2, title: 'B' }),
+    ]);
+    await relist();
+    expect(shownIds()).toEqual(['3', '1', '2']);
+    dragRow('1', '3');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [1, 3, 2]));
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['3', '1', '2']);
+    expect(lastSidebar(onQuizzesChange)).toEqual([3, 1, 2]);
+  });
+
+  it('exception du parent pendant un retour arrière : la file des réordres n’est pas bloquée', async () => {
+    const onReorderQuizzes = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('403'))
+      .mockResolvedValueOnce(undefined);
+    const onQuizzesChange = vi
+      .fn()
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        throw new Error('parent');
+      });
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onReorderQuizzes },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(onQuizzesChange).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    dragRow('2', '1');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledTimes(2));
+  });
 });

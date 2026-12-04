@@ -394,7 +394,7 @@ class DockerSandboxTest {
                         () -> sandbox.run("img", Map.of("job.json", "{}"), 5000))
                 .isInstanceOf(SandboxException.class)
                 .isNotInstanceOf(NoVerdictException.class)
-                .hasMessageContaining("arrêt");
+                .hasMessageContaining("notation interrompue");
     }
 
     @Test
@@ -1037,7 +1037,7 @@ class DockerSandboxTest {
                             () -> pending.get(10, java.util.concurrent.TimeUnit.SECONDS))
                     .hasCauseInstanceOf(SandboxException.class)
                     .cause().isNotInstanceOf(NoVerdictException.class)
-                    .hasMessageContaining("arrêt");
+                    .hasMessageContaining("notation interrompue");
         } finally {
             release.countDown();
             pool.shutdownNow();

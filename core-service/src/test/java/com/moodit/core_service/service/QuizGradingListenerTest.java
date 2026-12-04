@@ -466,6 +466,32 @@ class QuizGradingListenerTest {
   }
 
   @Test
+  @DisplayName("Correction qui lève dans le pool (abandon en échec, BD en panne) → l'id est libéré, "
+      + "la tentative peut repartir")
+  void dispatchAgain_afterGradingThrowsInPool_runs() throws Exception {
+    // Vrai pool : l'exception sort de la TÂCHE, après que execute() a rendu la main. Seul le
+    // finally de la tâche libère alors l'id ; sans lui, la relance serait notée « à refaire »
+    // et ne repartirait jamais.
+    ExecutorService realPool = Executors.newSingleThreadExecutor();
+    try {
+      QuizGradingListener racing = new QuizGradingListener(quizService, realPool, realPool);
+      doThrow(new IllegalStateException("BD indisponible"))
+          .doNothing()
+          .when(quizService)
+          .gradeAttempt(9);
+
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(9, false));
+      // Barrière : le pool n'a qu'un fil, elle ne passe qu'après la première passe et son finally.
+      realPool.submit(() -> {}).get(10, TimeUnit.SECONDS);
+      racing.onAttemptSubmitted(new AttemptSubmittedEvent(9, false));
+
+      verify(quizService, org.mockito.Mockito.timeout(10_000).times(2)).gradeAttempt(9);
+    } finally {
+      realPool.shutdownNow();
+    }
+  }
+
+  @Test
   @DisplayName("Erreur inattendue de l'executor → l'id est libéré aussi")
   void dispatchAgain_afterUnexpectedExecutorError_runs() {
     doThrow(new IllegalStateException("executor arrêté"))

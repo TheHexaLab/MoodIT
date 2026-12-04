@@ -192,17 +192,30 @@ export function QuizEditor({
     if (!fetchQuizzes || !showingList) return;
     const gen = ++listReadGen.current;
     let cancelled = false;
+    // Génération de réordre au DÉPART de la lecture, ou -1 si un PATCH de réordre est alors en
+    // vol (la lecture peut être servie avant ou après son commit : son ordre est incertain).
+    const startReorderGen =
+      reorderSettledGenRef.current === reorderGenRef.current ? reorderGenRef.current : -1;
     // État de chargement posé avant le fetch asynchrone (pattern fetch-in-effect assumé).
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setLoadingQuizzes(true);
     Promise.resolve(fetchQuizzes(courseId))
       .then((all) => {
         if (!cancelled && gen === listReadGen.current) {
-          setQuizzes(all);
-          // Ordre lu au serveur : confirmé, sauf si un PATCH de réordre est en vol (sa réponse,
-          // ou celle du réordre suivant, dira l'ordre retenu).
-          if (reorderSettledGenRef.current === reorderGenRef.current) {
+          // L'ORDRE lu n'est fiable que si aucun réordre n'était en vol au départ ni n'a été
+          // lancé depuis (la liste reste réordonnable pendant le chargement) : sinon la lecture
+          // a pu être servie avant le commit du PATCH, et son ordre (ancien) écraserait l'ordre
+          // affiché, déjà remonté à la sidebar, et l'ordre confirmé rétabli en cas de refus.
+          // Dans ce cas on prend le contenu lu (méta, compteurs « à revoir ») dans l'ordre
+          // courant ; la réponse du PATCH (ou du suivant) dira l'ordre retenu.
+          if (startReorderGen === reorderGenRef.current) {
+            setQuizzes(all);
             confirmedOrderRef.current = all.map((q) => q.id);
+          } else {
+            // Liste COURANTE lue via la ref (cf. applyQuizzes), mise à jour tout de suite.
+            const next = restoreQuizOrder(all, quizzesRef.current.map((q) => q.id));
+            quizzesRef.current = next;
+            setQuizzes(next);
           }
         }
       })
@@ -382,7 +395,10 @@ export function QuizEditor({
         setError(t.reorderError);
       }
     });
-    reorderQueueRef.current = run;
+    // La file ne doit jamais rester rejetée : une exception levée hors du `try` (ex. par le
+    // `onQuizzesChange` du parent dans le retour arrière) rejetterait `run`, et chaque `.then`
+    // suivant sauterait son PATCH — plus aucun réordre ne partirait. On l'absorbe ici.
+    reorderQueueRef.current = run.catch(() => {});
   }
 
   async function saveQuizMeta(quizId: number, isNew: boolean, meta: QuizMetaDraft) {
