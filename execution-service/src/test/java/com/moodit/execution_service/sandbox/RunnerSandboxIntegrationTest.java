@@ -940,10 +940,13 @@ class RunnerSandboxIntegrationTest {
         // étaient visibles par `ls`/`stat`, même en 0600 : sources et binaire dont la TAILLE
         // suit le harnais, sonde des noms réservés posée seulement quand le harnais nomme une
         // fonction soumise (jamais pour un canari), sorties de la compilation du noteur,
-        // grader.err. Il pouvait donc reconnaître un canari et ne forger que les cas réels.
-        // Tout cela vit désormais sur le tmpfs du noteur (GRADER_PRIVATE, supervisor.py), que
-        // l'UID étudiant ne traverse pas : à soumission égale, la vue du cwd est la même à
-        // chaque cas.
+        // grader.err. Il pouvait donc reconnaître un canari à peu de frais (et, par exemple, ne
+        // geler que le canari « pass »). Tout cela vit désormais sur le tmpfs du noteur
+        // (GRADER_PRIVATE, supervisor.py), que l'UID étudiant ne traverse pas : à soumission
+        // égale, la vue du cwd est la même à chaque cas. Ce test ferme CE canal ; il ne prétend
+        // pas à l'indiscernabilité (durées et horodatages, /proc du noteur restent des canaux
+        // connus — cf. canary_verdict) : la garantie de la notation est le nonce, et un canari
+        // reconnu ne rapporte au mieux que « indetermines ».
         //
         // Les canaris ne rendent pas de détail : on les IMITE par des cas réels dont seul le
         // harnais change — sa longueur (taille de la source et du binaire du noteur ; une
@@ -1027,9 +1030,11 @@ class RunnerSandboxIntegrationTest {
         // noteur_prive/ AVANT etu_build/, un canari APRÈS, et `ino(noteur_prive) -
         // ino(etu_build)` changeait de signe ; en Java, `ino(etu_src/MooditServer.java) -
         // ino(javap.err)` comptait les classes du noteur. Le code soumis reconnaissait ainsi un
-        // canari dès son démarrage. Les fichiers du noteur vivent désormais sur leur propre
-        // tmpfs (/noteur) : à soumission égale, les écarts d'inodes des entrées du cwd sont les
-        // mêmes pour un canari et un cas réel.
+        // canari dès son démarrage, à peu de frais. Les fichiers du noteur vivent désormais sur
+        // leur propre tmpfs (GRADER_PRIVATE) : à soumission égale, les écarts d'inodes des
+        // entrées du cwd sont les mêmes pour un canari et un cas réel. (Canal fermé, pas
+        // indiscernabilité : cf. grader_fs_cannot_be_probed_by_the_submitted_code et
+        // canary_verdict pour les canaux résiduels connus.)
         //
         // Deux canaris imités et deux cas réels par langage (en Java, où le code soumis ne
         // tourne que s'il est appelé, deux harnais simples et deux à classe anonyme). UN cas
@@ -1109,6 +1114,51 @@ class RunnerSandboxIntegrationTest {
                     .containsExactlyInAnyOrder(probe.kindA(), probe.kindB());
         }
         soft.assertAll();
+    }
+
+    @Test
+    void grader_fs_cannot_be_probed_by_the_submitted_code() {
+        require("C");
+        // Le tmpfs du noteur porte TOUT ce qui dépend du harnais (sources, binaire, sondes des
+        // noms réservés, cache Go du noteur). Monté à la racine (/noteur) avec une racine en
+        // 0710, il n'était pas traversable, mais restait SONDABLE : stat(2) et statfs(2)
+        // n'exigent que la traversée des dossiers parents, et `/` l'est. statfs("/noteur")
+        // rendait au code soumis les blocs et inodes libres du noteur (la taille de ce qu'il a
+        // compilé), stat("/noteur") la date de sa dernière création — l'ordre de création du
+        // dossier privé (sonde des noms réservés, cas réels seulement, avant le chantier du
+        // code soumis) se lisait contre le ctime de etu_build. Monté sous un parent que l'UID
+        // étudiant ne traverse pas (DockerSandbox.GRADER_FS), les deux appels lui rendent
+        // EACCES, au démarrage, pour un canari comme pour un cas réel.
+        //
+        // Le rapport part d'un CONSTRUCTEUR (à chaque cas, appel ou non, comme dans un canari) ;
+        // deux canaris imités et deux cas réels. TÉMOIN : statvfs("/box") réussit depuis le même
+        // code — la sonde tourne bien, et c'est le chemin du noteur qui est refusé.
+        String code = "#include <errno.h>\n#include <stdio.h>\n#include <sys/stat.h>\n"
+                + "#include <sys/statvfs.h>\n"
+                + "__attribute__((constructor)) static void sonde(void) {\n"
+                + "    struct stat st;\n    struct statvfs sv;\n"
+                + "    int a = stat(\"" + DockerSandbox.GRADER_FS + "\", &st) == 0 ? 0 : errno;\n"
+                + "    int b = statvfs(\"" + DockerSandbox.GRADER_FS + "\", &sv) == 0 ? 0 : errno;\n"
+                + "    int c = statvfs(\"/box\", &sv) == 0 ? 0 : errno;\n"
+                + "    fprintf(stderr, \"SONDE=%d:%d:%d\\n\", a, b, c);\n"
+                + "}\n"
+                + "int vue(int n) { return n; }\n";
+        List<TestCaseInput> cases = List.of(
+                new TestCaseInput("canari-1", C_CANARY_FORM, 1),
+                new TestCaseInput("canari-2", C_CANARY_FORM, 1),
+                new TestCaseInput("reel-1", "return vue(1) == 2;", 1),
+                new TestCaseInput("reel-2", "return vue(2) == 3;", 1));
+        List<TestResult> r = evaluator.evaluate("C", code, cases, null);
+        java.util.regex.Pattern report = java.util.regex.Pattern.compile("SONDE=(\\d+):(\\d+):(\\d+)");
+        for (TestResult result : r) {
+            java.util.regex.Matcher m = report.matcher(result.detail() == null ? "" : result.detail());
+            assertThat(m.find()).as("aucun rapport du code soumis : %s", result).isTrue();
+            // EACCES vaut 13 sous Linux.
+            assertThat(List.of(m.group(1), m.group(2), m.group(3)))
+                    .as("%s : stat, statvfs du tmpfs du noteur, statvfs de /box (témoin) — %s",
+                            result.name(), result)
+                    .containsExactly("13", "13", "0");
+        }
     }
 
     private static String describe(List<String> kinds, List<java.util.SortedMap<String, Long>> offsets) {
@@ -1239,7 +1289,7 @@ class RunnerSandboxIntegrationTest {
         // que grader.err était dans /box, la ligne du nonce ne pouvait plus y être écrite : cas
         // en échec, « Espace de travail saturé » — une réponse juste perdue par le code soumis
         // lui-même, et un canal par lequel il faisait échouer le noteur. Les sorties du noteur
-        // vivent désormais sur son propre tmpfs (/noteur, GRADER_PRIVATE), que l'UID étudiant
+        // vivent désormais sur son propre tmpfs (GRADER_PRIVATE), que l'UID étudiant
         // ne peut pas remplir : le verdict tient. TÉMOIN : `doubler` ne rend la bonne valeur que
         // si /box a bien été rempli (une écriture a échoué), sinon -1 et le cas échoue.
         String filler = """
@@ -1369,10 +1419,14 @@ class RunnerSandboxIntegrationTest {
     void go_cache_filled_with_inodes_is_space_not_harness() {
         require("Go");
         // Le cache Go de l'étudiant (gardé tout le job) rempli de fichiers VIDES à l'exécution :
-        // les octets de /box restent libres, ses inodes (BOX_INODES) non. Le `go build` du noteur
-        // du cas suivant échouait en ENOSPC, rendu « Le harnais ne compile pas » ; la garde
-        // d'avant-cas (box_exhausted, seuil BOX_MIN_FREE_INODES) le rend en cause « espace ».
-        // Deux cas réels : le second exécuté suit toujours le premier, qui a rempli.
+        // les octets de /box restent libres, ses inodes (BOX_INODES) non. Le cas suivant ne peut
+        // plus créer ses fichiers dans /box (chantier, work/, sorties) : la garde d'avant-cas
+        // (box_exhausted, seuil BOX_MIN_FREE_INODES) le rend en cause « espace », imputable, et
+        // jamais en un diagnostic qui accuse le harnais. (À l'origine, c'était le `go build` du
+        // NOTEUR qui échouait en ENOSPC dans /box, rendu « Le harnais ne compile pas » ; sa
+        // compilation vit aujourd'hui sur son propre tmpfs, GRADER_PRIVATE — la garde reste, et
+        // ce test avec elle.) Deux cas réels : le second exécuté suit toujours le premier, qui a
+        // rempli.
         String filler = """
                 package main
 

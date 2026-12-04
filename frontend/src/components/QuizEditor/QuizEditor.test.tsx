@@ -6,8 +6,9 @@ import { defaultQuizListLabels } from './quizListLabels';
 import { defaultQuizFormLabels } from './quizFormLabels';
 import { defaultQuestionFormLabels } from './questionFormLabels';
 import { defaultHarnessLabels } from './harnessLabels';
+import { defaultReviewAttemptsLabels } from './reviewAttemptsLabels';
 import { type Quiz, type QuestionTypeOption } from '../../types/domain';
-import { QuizSaveRejectedError } from './editorTypes';
+import { QuizSaveRejectedError, type ReviewAttempt } from './editorTypes';
 import './editorTestSetup';
 
 afterEach(cleanup);
@@ -17,6 +18,7 @@ const listT = defaultQuizListLabels;
 const formT = defaultQuizFormLabels;
 const qT = defaultQuestionFormLabels;
 const hT = defaultHarnessLabels;
+const reviewT = defaultReviewAttemptsLabels;
 
 function makeQuiz(over: Partial<Quiz> = {}): Quiz {
   return {
@@ -938,6 +940,93 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(await screen.findByText(editorT.reviewTitle)).toBeTruthy();
     await act(async () => resolve(makeQuiz({ id: 1, title: 'A' })));
     expect(screen.getByText(editorT.reviewTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+  });
+
+  it('crayon → pastille → retour → réponse du détail : crayon libre, liste relue appliquée, rien ne s’ouvre', async () => {
+    // Revue #246 : l'ouverture abandonnée gardait son spinner (crayon désactivé) jusqu'à la
+    // réponse du détail, qui invalidait alors la lecture de liste lancée par le retour.
+    let resolveFull!: (q: Quiz) => void;
+    const onFetchQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolveFull = res)));
+    let resolveList!: (q: Quiz[]) => void;
+    const quizzes = [
+      makeQuiz({ id: 1, title: 'A' }),
+      makeQuiz({ id: 2, title: 'B', reviewAttemptCount: 1 }),
+    ];
+    const onFetchQuizzes = vi
+      .fn()
+      .mockResolvedValueOnce(quizzes)
+      .mockImplementationOnce(() => new Promise<Quiz[]>((res) => (resolveList = res)));
+    renderEditor({
+      quizzes,
+      handlers: {
+        onFetchQuizzes,
+        onFetchQuiz,
+        onFetchReviewAttempts: vi.fn(async () => []),
+        onRegradeAttempt: vi.fn(),
+      },
+    });
+    fireEvent.click(await screen.findByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.reviewAria('B', 1)));
+    expect(await screen.findByText(editorT.reviewTitle)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/retour/i));
+    expect(await screen.findByText(editorT.listTitle)).toBeTruthy();
+    await waitFor(() => expect(onFetchQuizzes).toHaveBeenCalledTimes(2));
+    // Crayon de A utilisable dès le retour : plus de spinner de l'ouverture abandonnée.
+    const pencilA = screen.getByLabelText(listT.editAria('A')) as HTMLButtonElement;
+    expect(pencilA.getAttribute('aria-busy')).toBe('false');
+    expect(pencilA.disabled).toBe(false);
+    // Le détail de A arrive, puis la lecture de liste du retour : celle-ci s'applique.
+    await act(async () => resolveFull(makeQuiz({ id: 1, title: 'A' })));
+    await act(async () => resolveList([makeQuiz({ id: 1, title: 'A relu' })]));
+    expect(await screen.findByText('A relu')).toBeTruthy();
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+  });
+
+  it('relance puis retour pendant une ouverture abandonnée : la pastille est recalée', async () => {
+    // Revue #246 : la relecture demandée par markRegraded était invalidée par le détail du quiz
+    // dont l'ouverture avait été abandonnée ; la pastille gardait un « à revoir » de trop.
+    const eva: ReviewAttempt = {
+      attemptId: 81,
+      attemptNo: 2,
+      studentName: 'Éva Test',
+      submittedAt: '2026-09-02T08:30:00Z',
+      noVerdictFailures: 3,
+    };
+    let resolveFull!: (q: Quiz) => void;
+    const onFetchQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolveFull = res)));
+    let resolveRegrade!: () => void;
+    const onRegradeAttempt = vi.fn(
+      () => new Promise<void>((resolve) => { resolveRegrade = resolve; })
+    );
+    let resolveReload!: (q: Quiz[]) => void;
+    const onFetchQuizzes = vi
+      .fn()
+      .mockResolvedValueOnce([makeQuiz({ reviewAttemptCount: 2 })])
+      .mockResolvedValueOnce([makeQuiz({ reviewAttemptCount: 2 })])
+      .mockImplementationOnce(() => new Promise<Quiz[]>((res) => (resolveReload = res)));
+    renderEditor({
+      quizzes: [makeQuiz({ reviewAttemptCount: 2 })],
+      handlers: {
+        onFetchQuizzes,
+        onFetchQuiz,
+        onFetchReviewAttempts: vi.fn(async () => [eva]),
+        onRegradeAttempt,
+      },
+    });
+    fireEvent.click(await screen.findByLabelText(listT.editAria('Quiz A')));
+    fireEvent.click(screen.getByLabelText(listT.reviewAria('Quiz A', 2)));
+    fireEvent.click(await screen.findByLabelText(reviewT.regradeAria('Éva Test', 2)));
+    fireEvent.click(screen.getByLabelText(/retour/i));
+    await waitFor(() => expect(onFetchQuizzes).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(listT.reviewBadge(2))).toBeTruthy();
+    // Relance acceptée : relecture demandée (laissée en vol), puis le détail abandonné arrive.
+    await act(async () => resolveRegrade());
+    await waitFor(() => expect(onFetchQuizzes).toHaveBeenCalledTimes(3));
+    await act(async () => resolveFull(makeQuiz()));
+    await act(async () => resolveReload([makeQuiz({ reviewAttemptCount: 1 })]));
+    expect(await screen.findByText(listT.reviewBadge(1))).toBeTruthy();
     expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
   });
 

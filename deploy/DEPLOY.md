@@ -645,7 +645,7 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   mode exec des interprétés, SQL et vues, « Exécuter » et « Tester ») tourne dans
   des conteneurs jetables `moodit-runner-*` (réseau coupé, écritures étudiantes confinées aux
   tmpfs bornés `/box`, `/tmp` et `/dev/shm` — dimensionnés d'après la mémoire du conteneur et
-  comptés dedans, comme `/noteur`, le tmpfs des fichiers du noteur, fermé à l'étudiant —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
+  comptés dedans, comme `/opt/moodit/prive/noteur`, le tmpfs des fichiers du noteur, fermé à l'étudiant —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
   par UID), `SANDBOX_MEMORY_MB` de mémoire, 512 PID, `SANDBOX_CPUS`,
   `no-new-privileges` ; toutes les capacités retirées sauf le minimum du superviseur root). Dans le conteneur, le code étudiant
   tourne sous un UID dédié sans toolchain, harnais verrouillé en 700 root ; le verdict est
@@ -742,6 +742,12 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
     set to 1. Aborting core »). Vérifier `cat /proc/sys/kernel/core_pattern`, puis, après une
     correction qui plante exprès (SIGSEGV), qu'aucune trace n'apparaît (`coredumpctl list`,
     `/var/crash`, journal d'apport).
+  - **`kernel.yama.ptrace_scope` ≥ 1** : pour les langages interprétés, le SQL et les vues, noteur
+    et code soumis partagent l'UID ; seul ce réglage empêche le code soumis de lire la mémoire du
+    noteur, donc le nonce (`execution-service/ISOLATION.md`). Debian le laisse à 0, et un noyau sans
+    Yama n'a pas le fichier. Vérifier `cat /proc/sys/kernel/yama/ptrace_scope` (1, 2 ou 3), corriger
+    avec `sysctl -w kernel.yama.ptrace_scope=1` et le rendre durable dans `/etc/sysctl.d/`.
+    `update.sh` avertit à chaque déploiement sinon, mais ne bloque pas.
 
   En complément, faire tourner `execution-service` sous un utilisateur non root (`USER` dans son
   `Dockerfile`, `group_add` sur le GID du socket de l'hôte dans le compose) : ce GID dépend de

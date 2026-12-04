@@ -716,6 +716,11 @@ class DockerEvaluatorTest {
         // conteneur, et ce tmpfs-ci, vide, ne servait plus à rien.
         assertThat(supervisorConstant(supervisor, "GRADER_PRIVATE"))
                 .isEqualTo("\"" + DockerSandbox.GRADER_FS + "\"");
+        // Et jamais directement sous `/`, que tout le monde traverse : stat(2) et statfs(2)
+        // n'exigent que la traversée des parents, et le code soumis lisait l'occupation du
+        // noteur (cf. every_runner_image_closes_the_parent_of_the_grader_fs).
+        assertThat(java.nio.file.Path.of(DockerSandbox.GRADER_FS).getParent().toString()
+                .replace('\\', '/')).isEqualTo("/opt/moodit/prive");
         assertThat(supervisorLong(supervisor, "COMPILE_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.COMPILE_BUDGET_MS);
         assertThat(supervisorLong(supervisor, "LIST_TIMEOUT_S") * 1000)
@@ -790,6 +795,34 @@ class DockerEvaluatorTest {
         assertThat((long) DockerSandbox.LOG_CAP_BYTES)
                 .as("pire JSON exec légitime : %d octets", worstJson)
                 .isGreaterThanOrEqualTo(worstJson);
+    }
+
+    @Test
+    void every_runner_image_closes_the_parent_of_the_grader_fs() throws java.io.IOException {
+        // Le tmpfs du noteur (DockerSandbox.GRADER_FS) est monté sous un parent que l'UID
+        // étudiant ne traverse pas : root 0700 dans l'image, root:<gid du noteur> 0710 posé par
+        // le superviseur (grader_fs_ready). Sans ce dossier dans l'image, Docker crée le point
+        // de montage en 0755 — traversable, et statfs du tmpfs rend l'occupation du noteur au
+        // code soumis. Toutes les images : DockerSandbox monte ce tmpfs dans chaque conteneur.
+        String parent = java.nio.file.Path.of(DockerSandbox.GRADER_FS).getParent().toString()
+                .replace('\\', '/');
+        java.util.List<String> expected = java.util.List.of(
+                "RUN mkdir -p -m 0700 " + parent + " && chmod 0700 " + parent + " \\",
+                " && mkdir -m 0700 " + DockerSandbox.GRADER_FS);
+        int readFiles = 0;
+        try (var directories = java.nio.file.Files.list(java.nio.file.Path.of("..", "docker", "runners"))) {
+            for (java.nio.file.Path d : directories.sorted().toList()) {
+                java.nio.file.Path df = d.resolve("Dockerfile");
+                if (!java.nio.file.Files.isRegularFile(df)) {
+                    continue;
+                }
+                readFiles++;
+                assertThat(java.nio.file.Files.readAllLines(df))
+                        .as(d.getFileName() + "/Dockerfile")
+                        .containsSequence(expected);
+            }
+        }
+        assertThat(readFiles).isEqualTo(10);
     }
 
     @Test

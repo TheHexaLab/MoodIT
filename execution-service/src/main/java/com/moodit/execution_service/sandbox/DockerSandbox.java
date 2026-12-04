@@ -39,8 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * superviseur. Un conteneur par évaluation : réseau coupé, écritures étudiantes confinées aux
  * trois tmpfs bornés {@code /box}, {@code /tmp} et {@code /dev/shm} (plus les files POSIX de
  * {@code /dev/mqueue}, bornées par RLIMIT_MSGQUEUE et vidées entre deux cas) — un quatrième tmpfs,
- * {@code /noteur}, porte les fichiers du noteur des compilés et reste fermé à l'UID étudiant
- * ({@link #GRADER_FS}) —, mémoire/PID/CPU bornés,
+ * {@code /opt/moodit/prive/noteur}, porte les fichiers du noteur des compilés et reste fermé à
+ * l'UID étudiant, qui n'en traverse pas le parent ({@link #GRADER_FS}) —, mémoire/PID/CPU bornés,
  * toutes les capacités retirées sauf le minimum du superviseur, {@code no-new-privileges}.
  * {@code SYS_PTRACE} n'est PLUS accordée : elle servait à tracer le code soumis pour détecter une
  * lecture du harnais, ce qui n'a plus d'objet depuis que le harnais n'entre dans aucun fichier ni
@@ -193,11 +193,20 @@ public class DockerSandbox {
      * système de fichiers, et décalaient ceux des fichiers du code soumis créés ensuite : un
      * code soumis qui compare les inodes des entrées de son cwd reconnaissait un canari dès son
      * démarrage. Un tmpfs distinct a son propre compteur. Monté {@code mode=0700} (root), puis
-     * root:&lt;gid du noteur&gt; en 0710 par le superviseur : l'UID étudiant ne le traverse pas.
+     * root:&lt;gid du noteur&gt; en 0710 par le superviseur.
+     *
+     * <p>Monté SOUS un parent, {@code /opt/moodit/prive}, que les images livrent en root 0700 et
+     * que le superviseur passe en root:&lt;gid du noteur&gt; 0710 (le gid du noteur est tiré au
+     * sort par conteneur) : l'UID étudiant ne le traverse pas. Monté à la racine
+     * ({@code /noteur}), le tmpfs restait sondable malgré sa racine en 0710 — stat(2) et
+     * statfs(2) n'exigent que la traversée des parents, et {@code statfs("/noteur")} donnait au
+     * code soumis l'occupation du noteur. Mesuré dans les images : sous ce parent, statvfs et
+     * stat du tmpfs rendent EACCES à un autre UID, et réussissent pour le noteur
+     * (RunnerSandboxIntegrationTest.grader_fs_cannot_be_probed_by_the_submitted_code).
      * {@code exec} : le binaire du noteur s'y exécute. Non compté parmi les points d'écriture de
      * l'UID étudiant, mais compté dans la mémoire du conteneur comme les trois autres.
      */
-    static final String GRADER_FS = "/noteur";
+    static final String GRADER_FS = "/opt/moodit/prive/noteur";
 
     /**
      * {@code oom_score_adj} du conteneur, donc du superviseur (PID 1) : -1000, « jamais tué par

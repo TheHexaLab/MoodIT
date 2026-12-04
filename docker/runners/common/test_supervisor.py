@@ -10,6 +10,7 @@ système Linux (UID, /proc, signaux) sont ignorés.
 
 import atexit
 import contextlib
+import errno
 import json
 import os
 import subprocess
@@ -28,8 +29,9 @@ import unittest.mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import supervisor  # noqa: E402
 
-# tmpfs du noteur (/noteur dans le conteneur) : hors conteneur, un dossier temporaire. Sans ce
-# détournement, un runner appelé par un test créait /noteur à la racine du disque de la machine.
+# tmpfs du noteur (/opt/moodit/prive/noteur dans le conteneur) : hors conteneur, un dossier
+# temporaire. Sans ce détournement, un runner appelé par un test (ou execute_case, qui crée le
+# dossier privé du cas) écrivait sous /opt du disque de la machine.
 _GRADER_FS = tempfile.mkdtemp(prefix="noteur-")
 supervisor.GRADER_PRIVATE = _GRADER_FS
 atexit.register(shutil.rmtree, _GRADER_FS, ignore_errors=True)
@@ -180,7 +182,7 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
 
     def test_passed_case_is_not_contradicted(self):
         # « perdue » est pose des qu'une sortie de compilation ou d'outil (pompes) n'a pu etre
-        # ecrite, ou que grader.err ne s'est pas ferme, or le verdict a pu conclure « reussi » :
+        # ecrite, ou que student.err ne s'est pas ferme, or le verdict a pu conclure « reussi » :
         # le nonce etait bien sur grader.err. Un cas vert accompagne de « notation impossible »
         # etait un message contradictoire, qui imputait au code une panne du noteur.
         issue = self._run_case(supervisor.CaseOutcome(True, None, ran=True), lost=True)
@@ -608,15 +610,17 @@ class BoxExhaustedTest(unittest.TestCase):
 
     def test_box_keeps_room_for_the_grader_build(self):
         # /box rempli à 566 Mo (ancien seuil de 48 Mo libres) par le cache Go de l'étudiant : le
-        # noteur Go à cache froid y écrivait 48 Mo et ne laissait qu'1 Mo libre, au bord d'un
-        # « no space left on device » présenté comme « Le harnais ne compile pas ». Le seuil
-        # réserve sa place.
+        # noteur Go à cache froid y écrivait alors 48 Mo et ne laissait qu'1 Mo libre, au bord
+        # d'un « no space left on device » présenté comme « Le harnais ne compile pas ». Le
+        # noteur compile aujourd'hui sur son propre tmpfs (GRADER_PRIVATE) ; la marge, gardée,
+        # ne doit pas redescendre sous cette mesure.
         self.assertGreaterEqual(supervisor.BOX_MIN_FREE_BYTES, 96 * 1024 * 1024)
         self.assertTrue(supervisor.free_bytes_under(
             (64 * 1024 * 1024) // 4096, 4096, supervisor.BOX_MIN_FREE_BYTES))
 
     def test_go_grader_cache_does_not_grow_with_the_cases(self):
-        # Le cache Go du NOTEUR (/box/gocache), partagé par les cas, recevait à chaque cas le
+        # Le cache Go du NOTEUR (/box/gocache à l'époque, sur le tmpfs du noteur aujourd'hui),
+        # partagé par les cas, recevait à chaque cas le
         # paquet du noteur recompilé (nonce différent) : +13,6 Mo par cas mesurés sous les bornes
         # (moodit-runner-go, 1 CPU, 1 Go) — /box saturé bien avant 100 cas, cas sautés pour
         # « espace » imputés à l'étudiant. Une fois chaud, ce qu'une compilation ajoute est retiré
@@ -2379,7 +2383,9 @@ class Review26Test(unittest.TestCase):
 
     def test_grader_exit_zero_without_token_is_lost_output(self):
         # Les noteurs ne rendent 0 qu'apres avoir ecrit le jeton : 0 sans jeton = ecriture
-        # perdue chez le noteur (stderr sur un /box plein), pas un harnais qui renvoie faux.
+        # perdue chez le noteur (grader.err sur son tmpfs plein), pas un harnais qui renvoie
+        # faux. Ce tmpfs n'est ecrit que par root et le noteur : panne de PLATEFORME
+        # (grader_lost, evenement noteur_sature), jamais imputee a l'etudiant (lost).
         self.assertTrue(supervisor.grader_output_lost(0, False))
         self.assertFalse(supervisor.grader_output_lost(0, True))      # jeton recu
         self.assertFalse(supervisor.grader_output_lost(1, False))     # harnais faux
@@ -2390,10 +2396,34 @@ class Review26Test(unittest.TestCase):
             supervisor.EXIT_STATE = supervisor.ExitState(3)
             supervisor.note_grader_output_lost(1, False)
             self.assertFalse(supervisor.EXIT_STATE.lost)
+            self.assertFalse(supervisor.EXIT_STATE.grader_lost)
             supervisor.note_grader_output_lost(0, False)
-            self.assertTrue(supervisor.EXIT_STATE.lost)
-            self.assertEqual(supervisor.EVENTS[-1]["type"], "espace_sature")
+            self.assertFalse(supervisor.EXIT_STATE.lost)
+            self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+            self.assertEqual(supervisor.EVENTS[-1]["type"], "noteur_sature")
             self.assertEqual(supervisor.EVENTS[-1]["case"], 3)
+            # grader.err arrive a la rlimit du noteur : c'est le HARNAIS qui a trop ecrit
+            # (EFBIG), pas une saturation du tmpfs — sortie perdue, comme avant.
+            supervisor.EXIT_STATE = supervisor.ExitState(4)
+            with tempfile.TemporaryDirectory() as d:
+                err_path = os.path.join(d, "grader.err")
+                with open(err_path, "wb") as f:
+                    f.truncate(supervisor.FSIZE_LIMIT)
+                supervisor.note_grader_output_lost(0, False, err_path)
+                self.assertTrue(supervisor.EXIT_STATE.lost)
+                self.assertFalse(supervisor.EXIT_STATE.grader_lost)
+                self.assertEqual(supervisor.EVENTS[-1]["type"], "espace_sature")
+                # Un octet sous le plafond : saturation du tmpfs du noteur.
+                supervisor.EXIT_STATE = supervisor.ExitState(5)
+                with open(err_path, "wb") as f:
+                    f.truncate(supervisor.FSIZE_LIMIT - 1)
+                supervisor.note_grader_output_lost(0, False, err_path)
+                self.assertFalse(supervisor.EXIT_STATE.lost)
+                self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+            # grader.err absent (illisible) : saturation du tmpfs du noteur.
+            supervisor.EXIT_STATE = supervisor.ExitState(6)
+            supervisor.note_grader_output_lost(0, False, os.path.join("absent", "grader.err"))
+            self.assertTrue(supervisor.EXIT_STATE.grader_lost)
         finally:
             supervisor.EXIT_STATE = saved_state
             supervisor.EVENTS[:] = saved_events
@@ -3040,9 +3070,10 @@ class NamedLimitsTest(unittest.TestCase):
 
 
 class GraderNonceWriteTest(unittest.TestCase):
-    """Le stderr du noteur est un FICHIER de /box : sur un tmpfs plein, l'écriture du nonce
-    échoue. Le noteur doit quand même sortir en 0 (grader_output_lost → « Espace de travail
-    saturé ») : `eprintln!` (Rust) paniquait, sortie 101 ; mono (C#) levait une IOException,
+    """Le stderr du noteur est un FICHIER, `grader.err`, sur le tmpfs du noteur (GRADER_PRIVATE),
+    ouvert par root et passé au noteur en descripteur : sur ce tmpfs plein, l'écriture du nonce
+    échoue. Le noteur doit quand même sortir en 0 (grader_output_lost → cas interrompu, panne de
+    plateforme) : `eprintln!` (Rust) paniquait, sortie 101 ; mono (C#) levait une IOException,
     sortie 1. Mesuré dans les images ; Java, Go et C/C++ sortaient déjà en 0."""
 
     def test_rust_nonce_path_never_panics(self):
@@ -3070,10 +3101,11 @@ class GraderNonceWriteTest(unittest.TestCase):
         # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Chaque partie ne
         # s'exécute que si son compilateur est présent : la CI lance ce fichier sur l'HÔTE, qui a
         # rustc (partie Rust exécutée) mais pas mcs/mono (partie C# ignorée). Dans le conteneur,
-        # le stderr du noteur est un tube vers le superviseur, qui l'écrit sur le tmpfs du noteur
-        # (GRADER_PRIVATE), hors d'atteinte du code soumis : ce n'est plus lui qui peut remplir le
-        # disque sous ce jeton (cf. RunnerSandboxIntegrationTest.full_workspace_does_not_cost_the_verdict*).
-        # Défense en profondeur, gardée pour la partie C# là où mono est présent.
+        # le stderr du noteur est `grader.err`, un fichier du tmpfs du noteur (GRADER_PRIVATE)
+        # ouvert par root et passé en descripteur — pas un tube —, hors d'atteinte du code
+        # soumis : ce n'est plus lui qui peut remplir le disque sous ce jeton (cf.
+        # RunnerSandboxIntegrationTest.full_workspace_does_not_cost_the_verdict*). Reste une
+        # saturation de ce tmpfs par la plateforme : le noteur sort en 0, le cas est interrompu.
         checks = []
         if shutil.which("rustc"):
             checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),
@@ -3412,9 +3444,15 @@ class GraderPrivateDirTest(unittest.TestCase):
             self.assertEqual([], os.listdir(case_dir))
 
     def test_grader_fs_root_is_closed_to_the_student(self):
+        # Le PARENT d'abord fermé à l'UID étudiant (0710 root:<gid du noteur>) : stat(2) et
+        # statfs(2) n'exigent que la traversée des parents, et une racine en 0710 sous `/`
+        # laissait le code soumis lire les blocs et inodes libres du noteur (statfs).
         with unittest.mock.patch.object(supervisor, "set_owner_mode") as owner:
             supervisor.grader_fs_ready()
-        owner.assert_called_once_with(self.fs, 0, supervisor.grader_uid(), 0o710, 0o710)
+        self.assertEqual(
+            [unittest.mock.call(os.path.dirname(self.fs), 0, supervisor.grader_uid(), 0o710, 0o710),
+             unittest.mock.call(self.fs, 0, supervisor.grader_uid(), 0o710, 0o710)],
+            owner.call_args_list)
         # Sans le montage (tests hors conteneur), rien à faire.
         with unittest.mock.patch.object(supervisor, "GRADER_PRIVATE",
                                         os.path.join(self.fs, "absent")), \
@@ -3486,6 +3524,216 @@ class GraderPrivateDirTest(unittest.TestCase):
     def test_main_closes_the_grader_fs_before_the_cases(self):
         source = inspect.getsource(supervisor.main)
         self.assertLess(source.index("grader_fs_ready()"), source.index("for case in order:"))
+
+    def test_grader_fs_is_mounted_under_a_closed_parent(self):
+        # La valeur du CONTENEUR (le module de test la détourne vers un dossier temporaire) :
+        # monté directement sous `/`, que tout le monde traverse, le tmpfs restait sondable par
+        # statfs/stat. Son parent est celui que grader_fs_ready ferme, et que les images
+        # livrent en root 0700 (Dockerfiles) ; miroir Java : DockerSandbox.GRADER_FS.
+        [mounted] = re.findall(r'^GRADER_PRIVATE = "([^"]+)"$', inspect.getsource(supervisor),
+                               re.M)
+        self.assertEqual("/opt/moodit/prive/noteur", mounted)
+        with unittest.mock.patch.object(supervisor, "GRADER_PRIVATE", mounted):
+            self.assertEqual("/opt/moodit/prive", supervisor.grader_fs_parent().replace("\\", "/"))
+        self.assertNotEqual("/", os.path.dirname(mounted))
+
+    def test_private_dir_exists_before_the_runner_for_canaries_and_real_cases(self):
+        # Créé au MÊME point pour tous les cas : la sonde des noms réservés C/C++ (cas réels
+        # seulement) le créait AVANT le chantier du code soumis, la compilation du noteur APRÈS
+        # pour un canari — un ordre lisible dans les dates (mtime de la racine du tmpfs du
+        # noteur contre ctime de etu_build).
+        seen = {}
+
+        def runner(case_dir, env, timeout_s, case_index):
+            seen[case_index] = (os.path.isdir(supervisor.grader_private_path(case_dir)),
+                                os.listdir(supervisor.grader_private_path(case_dir)))
+            return supervisor.CaseOutcome(False, "faux", ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                for case in ({"index": 0}, {"index": 1, "canary": "pass"},
+                             {"index": 2, "canary": "fail"}):
+                    supervisor.execute_case("essai", case, 5)
+        self.assertEqual({0: (True, []), 1: (True, []), 2: (True, [])}, seen)
+        source = inspect.getsource(supervisor.execute_case)
+        self.assertLess(source.index("grader_private_dir(case_dir)"), source.index("runner(case_dir"))
+
+
+class GraderFsSaturationTest(unittest.TestCase):
+    """Saturation du tmpfs du NOTEUR (GRADER_PRIVATE) : seuls root et le noteur y écrivent,
+    jamais l'UID étudiant. Un ENOSPC/EDQUOT y est une panne de PLATEFORME — cas interrompu,
+    non noté, détail neutre —, et non « Espace de travail saturé : le code écrit trop de
+    fichiers », cause « espace » imputée à l'étudiant."""
+
+    def setUp(self):
+        self.fs = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.fs, ignore_errors=True)
+        patcher = unittest.mock.patch.object(supervisor, "GRADER_PRIVATE", self.fs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        saved_state, saved_events = supervisor.EXIT_STATE, list(supervisor.EVENTS)
+        self.addCleanup(setattr, supervisor, "EXIT_STATE", saved_state)
+        self.addCleanup(lambda: supervisor.EVENTS.__setitem__(slice(None), saved_events))
+        supervisor.EXIT_STATE = supervisor.ExitState(7)
+
+    def full(self, path=None):
+        return OSError(errno.ENOSPC, "No space left on device", path)
+
+    def test_on_grader_fs(self):
+        self.assertTrue(supervisor.on_grader_fs(self.fs))
+        self.assertTrue(supervisor.on_grader_fs(os.path.join(self.fs, "cas", "grader.err")))
+        self.assertFalse(supervisor.on_grader_fs(self.fs + "x"))            # voisin homonyme
+        self.assertFalse(supervisor.on_grader_fs(os.path.join("box", "cases", "student.err")))
+        self.assertFalse(supervisor.on_grader_fs(None))
+        self.assertFalse(supervisor.on_grader_fs(3))                        # descripteur
+
+    def test_grader_fs_full_needs_a_saturation_on_the_grader_fs(self):
+        inside = os.path.join(self.fs, "cas", "cc.err")
+        self.assertTrue(supervisor.grader_fs_full(self.full(inside)))
+        self.assertTrue(supervisor.grader_fs_full(self.full(), inside))     # chemin donné à part
+        if hasattr(errno, "EDQUOT"):
+            self.assertTrue(supervisor.grader_fs_full(OSError(errno.EDQUOT, "quota", inside)))
+        self.assertFalse(supervisor.grader_fs_full(self.full("/box/cases/x/student.err")))
+        self.assertFalse(supervisor.grader_fs_full(OSError(errno.EACCES, "refus", inside)))
+        self.assertFalse(supervisor.grader_fs_full(self.full()))            # chemin inconnu
+        self.assertFalse(supervisor.grader_fs_full(ValueError("fermé"), inside))
+
+    def test_exception_on_the_grader_fs_interrupts_the_case(self):
+        # write_private d'une source du noteur, makedirs de son dossier : OSError qui remontait
+        # en « environnement » (« espace de travail épuisé ou modifié par le code soumis »).
+        self.assertEqual("interrompu", supervisor.exception_cause(
+            self.full(os.path.join(self.fs, "cas", "noteur.c"))))
+        self.assertEqual("environnement", supervisor.exception_cause(
+            self.full(os.path.join("box", "x"))))
+
+    def test_execute_case_interrupts_on_grader_fs_saturation(self):
+        def runner(case_dir, env, timeout_s, case_index):
+            supervisor.note_grader_fs_full(supervisor.EXIT_STATE, "essai")
+            supervisor.EXIT_STATE.lost = True          # /box AUSSI saturé : la plateforme d'abord
+            return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 4}, 5)
+        self.assertFalse(outcome.passed)
+        self.assertEqual("interrompu", outcome.cause)
+        self.assertTrue(outcome.skipped)                # jamais une accusation (canary_verdict)
+        self.assertTrue(supervisor.inconclusive(outcome))
+        self.assertEqual(supervisor.GRADER_FS_FULL_DETAIL, outcome.detail)
+        self.assertNotIn("code écrit", outcome.detail)
+        # Non noté : le job est « incomplet », la tentative à reprendre.
+        self.assertTrue(supervisor.job_incomplete("ok", [outcome]))
+        self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
+        self.assertEqual(4, supervisor.EVENTS[-1]["case"])
+
+    def test_green_case_is_left_alone(self):
+        def runner(case_dir, env, timeout_s, case_index):
+            supervisor.note_grader_fs_full(supervisor.EXIT_STATE, "essai")
+            return supervisor.CaseOutcome(True, None, ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 4}, 5)
+        self.assertTrue(outcome.passed)
+        self.assertIsNone(outcome.cause)
+        self.assertFalse(outcome.skipped)
+
+    def test_run_proc_open_failure_on_the_grader_fs(self):
+        outputs = (os.path.join(self.fs, "cc.out"), os.path.join(self.fs, "cc.err"))
+
+        def refuse(path):
+            raise self.full(path)
+
+        with unittest.mock.patch.object(supervisor, "open_output", refuse):
+            self.assertEqual((None, False), supervisor.run_proc(
+                ["true"], self.fs, {}, 5, *outputs, None))
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        self.assertFalse(supervisor.EXIT_STATE.lost)
+        self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
+        # Sur /box (sorties d'un outil du cas) : perte imputable, comme avant.
+        supervisor.EXIT_STATE = supervisor.ExitState(8)
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "open_output", refuse):
+                supervisor.run_proc(["true"], box, {}, 5, os.path.join(box, "a.out"),
+                                    os.path.join(box, "a.err"), None)
+        self.assertTrue(supervisor.EXIT_STATE.lost)
+        self.assertFalse(supervisor.EXIT_STATE.grader_lost)
+        self.assertEqual("espace_sature", supervisor.EVENTS[-1]["type"])
+
+    def test_pump_write_failure_on_the_grader_fs(self):
+        class Full(io.BytesIO):
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        chunks = [b"diagnostic\n"]
+
+        class Source:
+            def read(self, _n):
+                return chunks.pop(0) if chunks else b""
+
+        state = supervisor.ExitState(9)
+        supervisor.drain_pipe(Source(), Full(), state=state, grader_fs=True)
+        self.assertTrue(state.grader_lost)
+        self.assertFalse(state.lost)
+        # Même erreur sur un fichier de /box : perte imputable.
+        chunks.append(b"diagnostic\n")
+        state = supervisor.ExitState(10)
+        supervisor.drain_pipe(Source(), Full(), state=state)
+        self.assertTrue(state.lost)
+        self.assertFalse(state.grader_lost)
+
+    def test_run_pair_grader_err_open_failure(self):
+        g_err = os.path.join(self.fs, "grader.err")
+
+        def refuse(path):
+            raise self.full(path)
+
+        with tempfile.TemporaryDirectory() as box, \
+                unittest.mock.patch.object(supervisor, "open_output", refuse):
+            self.assertEqual((None, False, "", ""), supervisor.run_pair(
+                ["true"], ["true"], box, {}, {}, 5, g_err, os.path.join(box, "student.err")))
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        self.assertFalse(supervisor.EXIT_STATE.lost)
+        self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
+
+    def test_main_reports_a_grader_fs_exception_as_interrupted(self):
+        # Une OSError de saturation du tmpfs du noteur qui remonte du cas (write_private d'une
+        # source du noteur) : cas interrompu, job « incomplet », détail neutre.
+        cases = [{"index": 0, "name": "a"}, {"index": 1, "canary": "pass"},
+                 {"index": 2, "canary": "fail"}]
+        fs = self.fs
+
+        def execute(language, case, timeout_s):
+            if case["index"] == 0:
+                raise OSError(errno.ENOSPC, "No space left on device",
+                              os.path.join(fs, "cas", "noteur.c"))
+            return supervisor.CaseOutcome(case.get("canary") == "pass", None, ran=True), 5
+
+        out = io.StringIO()
+        self.addCleanup(supervisor.TOKENS.clear)
+        with tempfile.TemporaryDirectory() as box:
+            with open(os.path.join(box, "job.json"), "w", encoding="utf-8") as f:
+                json.dump({"language": "c", "timeout_ms": 1000, "cases": cases}, f)
+            patches = {"BOX": box, "randomize_student_uid": lambda: None,
+                       "wait_for_files": lambda: True, "student_filter_available": lambda: True,
+                       "announce_submitted_code_stage": lambda: None,
+                       "grader_fs_ready": lambda: None, "hide_case_dirs": lambda cs: None,
+                       "substitute_placeholders": lambda d, m: None,
+                       "lock_src_dir": lambda d: None, "box_exhausted": lambda: False,
+                       "execute_case": execute, "after_case_cleanup": lambda lang, c: None}
+            with contextlib.redirect_stdout(out),                     unittest.mock.patch.multiple(supervisor, **patches),                     unittest.mock.patch.object(supervisor.os, "chown", lambda *a, **k: None,
+                                               create=True):
+                supervisor.main()
+        reply = json.loads(out.getvalue().strip().splitlines()[-1])
+        [result] = reply["results"]
+        self.assertFalse(result["passed"])
+        self.assertEqual(supervisor.GRADER_FS_FULL_DETAIL, result["detail"])
+        self.assertTrue(reply["incomplet"])
+        self.assertEqual("ok", reply["canaries"])
+        self.assertIn("noteur_sature", [e["type"] for e in reply["events"]])
 
 
 class MainRedactsTokensTest(unittest.TestCase):

@@ -8,21 +8,28 @@ entre deux cas, cf. purge_shared_dirs).
 Le code étudiant, lui, ne tourne JAMAIS en root : chaque cas est exécuté sous l'UID `student`,
 le harnais du prof tournant dans un AUTRE processus (le noteur), sources verrouillées en 700 root.
 Les fichiers du noteur (sources, binaire, sorties de compilation, grader.err) vivent sur un
-quatrième tmpfs, /noteur, fermé à l'UID étudiant et à compteur d'inodes séparé (GRADER_PRIVATE).
+quatrième tmpfs, /opt/moodit/prive/noteur, sous un parent que l'UID étudiant ne traverse pas, à
+compteur d'inodes séparé (GRADER_PRIVATE).
 
 Modèle de confiance :
   - INTÉGRITÉ  : un cas est RÉUSSI si, et seulement si, le NONCE du cas paraît sur le stderr du
     NOTEUR — un programme séparé, sous un UID séparé, dans lequel aucun code soumis ne tourne.
-    Tout le reste vaut échec (fail-closed). Deux CANARIS par soumission (un qui doit réussir, un
-    qui doit échouer, valeurs tirées au sort à l'exécution, position mélangée) vérifient que la
-    chaîne tranche encore dans les deux sens.
+    Tout le reste vaut échec (fail-closed). C'est LA garantie : sans le nonce, que le code
+    soumis ne détient pas, aucun verdict « réussi » ne se forge.
+  - CANARIS : défense en PROFONDEUR. Deux par soumission (un qui doit réussir, un qui doit
+    échouer, valeurs tirées au sort à l'exécution) : ils attrapent un forgeage AVEUGLE et
+    vérifient que la chaîne tranche encore dans les deux sens. Les distinguer d'un cas réel est
+    rendu COÛTEUX (ordre mélangé, noms et inodes des dossiers de cas aléatoires, fichiers du
+    noteur hors de portée), pas impossible : un code qui tourne dans le même conteneur garde
+    des canaux résiduels connus (cf. canary_verdict). Un code qui reconnaît un canari n'y gagne
+    au mieux que « indetermines », jamais un « réussi » forgé.
   - CONFIDENTIALITÉ : le harnais et le nonce ne sont PAS dans le processus du code soumis. Les
     sources appartiennent de plus à root en 700 dès leur extraction, et le processus étudiant
     reçoit EACCES s'il tente de les lire.
   - DÉTECTION  : il n'y en a pas, et c'est le propos. Le harnais et le nonce n'entrent dans
     aucun processus ni fichier que le code soumis puisse atteindre : il n'y a rien à
     surveiller. Les événements restants portent sur l'INFRASTRUCTURE (budget_depasse,
-    espace_sature, erreur_superviseur), sur les canaris, plus la trace de routine des
+    espace_sature, noteur_sature, erreur_superviseur), sur les canaris, plus la trace de routine des
     compilations rejouées (compilation_rejouee, echec_compilation_rejoue).
 
 Deux MODES (job.json) :
@@ -47,6 +54,7 @@ Le protocole côté Java vit dans execution-service/…/sandbox/ ; garder les de
 
 import bisect
 import collections
+import errno
 import functools
 import hashlib
 import json
@@ -114,11 +122,15 @@ class ExitState:
     """Capture des sorties d'UN cas : des octets ont-ils été perdus (tmpfs saturé) ?
 
     `lost` est posé quand une sortie de COMPILATION ou d'OUTIL (pompes de run_proc) n'a pas pu
-    être écrite, quand le `grader.err` du couple ne s'est pas fermé proprement (run_pair), ou
-    quand le noteur est sorti en 0 sans que son nonce paraisse sur `grader.err`
-    (note_grader_output_lost). Le verdict, lui, ne passe pas par les pompes : il est le nonce
-    sur `grader.err`, fichier que seul le noteur écrit. Sans cet état, un cas tombé sur un
-    /box plein sortait « Le harnais a renvoyé faux » — et, sur un canari, en accusation de
+    être écrite, ou quand le stderr de l'étudiant du couple n'a pas pu être ouvert ou fermé
+    (run_pair) : des fichiers de /box, que le code soumis peut remplir — cause « espace ».
+    `grader_lost` est posé quand la perte a eu lieu sur le tmpfs du NOTEUR (GRADER_PRIVATE) :
+    ENOSPC/EDQUOT sur ses sorties de compilation ou sur `grader.err`, ou noteur sorti en 0
+    sans que son nonce paraisse sur `grader.err` (note_grader_output_lost). Seuls root et le
+    noteur écrivent sur ce tmpfs : c'est une panne de PLATEFORME, cause « interrompu »
+    (cf. note_grader_fs_full). Le verdict, lui, ne passe pas par les pompes : il est le nonce
+    sur `grader.err`, fichier que seul le noteur écrit. Sans ces états, un cas tombé sur un
+    tmpfs plein sortait « Le harnais a renvoyé faux » — et, sur un canari, en accusation de
     falsification pour une simple saturation.
 
     C'est un OBJET remplacé à chaque cas, et non un drapeau global : les pompes de sortie
@@ -128,6 +140,7 @@ class ExitState:
 
     def __init__(self, case_index=None):
         self.lost = False
+        self.grader_lost = False
         self.case = case_index
         # Un processus du cas est mort PAR SIGNAL (OOM du cgroup, SIGSEGV…). Posé ici plutôt
         # que dans chacun des six runners : run_proc est le seul endroit qui voie le code brut.
@@ -615,16 +628,12 @@ def canary_verdict(cases, outcomes):
          (il a tourné et n'a pas été sauté) ; si l'autre est confirmé de façon concluante, pas
          d'accusation et le verdict est « indetermines ». Le canari n'appelle aucune fonction soumise et son noteur tourne sous un autre UID : sur un
          hôte chargé, il expire (limite d'une seconde possible) ou meurt de l'OOM du cgroup
-         pendant qu'un cas réel passe, et la soumission honnête était accusée. Le code soumis
-         ne distinguant pas le canari « pass » du canari « fail » (ordre d'exécution mélangé ;
-         dossiers de cas recopiés sous un nom aléatoire, dans un ordre tiré au sort — inodes
-         sans rapport avec l'index —, dans un cases/ non listable : hide_case_dirs ; fichiers
-         du noteur sur un tmpfs à part, ni visibles ni comptés dans les inodes de /box :
-         GRADER_PRIVATE — au démarrage, il ne sait pas non plus s'il tourne dans un canari ;
-         après coup seulement, faute d'appel reçu, ce qui ne lui sert plus), un gel
-         VOLONTAIRE les gèle
-         tous les deux — et un canari « fail » gelé ne confirme rien : la détection du gel
-         sélectif (les deux canaris gelés, un cas réel vert) est conservée. Si l'autre n'a
+         pendant qu'un cas réel passe, et la soumission honnête était accusée. Rien
+         n'empêche de geler les deux canaris — et un canari « fail » gelé ne confirme rien :
+         la détection du gel sélectif (les deux canaris gelés, un cas réel vert) est
+         conservée. Un code qui SAIT reconnaître le canari « pass » peut, lui, ne geler que
+         celui-là : il obtient « indetermines », jamais « incoherents » ni un « réussi »
+         forgé (cf. plus bas). Si l'autre n'a
          pas été JUGÉ (sauté faute de budget ou d'espace, avant ou après avoir tourné — sortie
          perdue —, compilation non concluante, cas interrompu), le verdict est
          « indetermines » : un hôte chargé où un canari lent expire
@@ -636,6 +645,25 @@ def canary_verdict(cases, outcomes):
          (sauté, non compilé pour une cause non concluante, interrompu, ou « pass » expiré ou
          tué sans être retenu par la règle 3) : on n'accuse pas, mais on ne prétend pas non
          plus avoir tout vérifié.
+
+    PORTÉE des canaris. La garantie de la notation est le NONCE (un « réussi » ne se forge pas
+    sans lui, et le code soumis ne le détient pas) ; les canaris sont une défense en
+    profondeur qui attrape un forgeage AVEUGLE et vérifie que la chaîne tranche dans les deux
+    sens. Ils ne sont pas indiscernables d'un cas réel, et ne prétendent pas l'être : un code
+    qui tourne dans le même conteneur garde des canaux. Ceux qui étaient bon marché sont
+    fermés — ordre d'exécution mélangé ; dossiers de cas recopiés sous un nom aléatoire, dans
+    un ordre tiré au sort (inodes sans rapport avec l'index), dans un cases/ non listable
+    (hide_case_dirs) ; fichiers du noteur sur un tmpfs à part, ni visibles, ni comptés dans
+    les inodes de /box, ni sondables par stat/statfs (GRADER_PRIVATE) ; dossier privé du
+    noteur créé au même moment pour tous les cas (execute_case). Restent, CONNUS : les DURÉES
+    et HORODATAGES (les étapes du noteur d'un cas réel — sondes C/C++, compilation d'un noteur
+    plus gros — s'intercalent entre les créations du cas et décalent mtime/ctime) ; le
+    /proc/<pid>/statm et autres compteurs publics du processus noteur (taille du binaire, qui
+    suit le harnais) ; en C#, la classe principale du serveur, qui porte la classe que nomme
+    le harnais ; et ce que nous n'avons pas encore trouvé. Un code qui distingue un canari
+    échappe aux canaris, rien de plus : en gelant le seul canari « pass », il gagne au mieux
+    « indetermines » (rien n'est vérifié, rien n'est accusé), jamais un « réussi » forgé,
+    puisque ses cas réels restent tranchés par le nonce.
 
     Cette règle unique remplace quatre conditions accumulées, chacune ayant révélé l'angle
     mort de la suivante. Elle est vérifiée par un ORACLE explicite (verdict attendu pour chacune des
@@ -670,8 +698,9 @@ def canary_verdict(cases, outcomes):
     # concluante, cas interrompu —, un canari expiré ou tué sur un hôte chargé est exactement
     # ce que produit une soumission honnête : pas d'accusation (cf. canary_reserve_seconds).
     # « Tourné » ne suffit pas : un canari SAUTÉ APRÈS AVOIR TOURNÉ (sortie perdue sur un
-    # tmpfs saturé, noteur sorti en 0 sans jeton : ran=True ET skipped=True) n'a pas été jugé
-    # non plus, et le compter accusait une soumission honnête qui remplit /box sur hôte chargé.
+    # tmpfs saturé, noteur sorti en 0 sans jeton — cas interrompu : ran=True ET skipped=True)
+    # n'a pas été jugé non plus, et le compter accusait une soumission honnête qui remplit /box
+    # sur hôte chargé.
     all_judged = all(outcomes[c["index"]].ran and not outcomes[c["index"]].skipped
                      for c in canary_cases)
     if not solid and all_judged:
@@ -696,43 +725,33 @@ def canary_verdict(cases, outcomes):
     return "ok"
 
 
-# En dessous de ce seuil, /box ne peut plus accueillir une compilation : on le traite comme une
+# En dessous de ce seuil, /box ne peut plus accueillir un cas : on le traite comme une
 # saturation plutôt que de laisser échouer les cas suivants avec un diagnostic trompeur.
 #
-# Ce qui occupe /box pendant la compilation du NOTEUR (tmpfs compté dans la mémoire du
-# conteneur) : entre deux cas, le dossier du cas est supprimé et /tmp, /dev/shm et /dev/mqueue sont vidés
-# (after_case_cleanup) ; survivent les artefacts gardés (≤ STUDENT_ARTIFACT_CAP chacun) — UN
-# seul en général, mais en C# un par classe DISTINCTE que nomme un harnais, canaris compris
-# (le serveur porte cette classe, cf. STUDENT_BUILDS) — et, en Go, le cache de compilation de
-# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil ; le cache du noteur
-# (bibliothèque standard, gardé chaud d'un cas à l'autre, ~48 Mo) était aussi dans /box, il est
-# aujourd'hui sur le tmpfs du noteur (GRADER_PRIVATE). La marge reste juste avec cet
-# inventaire : les deux gardes mesurent l'espace LIBRE, quoi qu'il l'occupe, et l'artefact du
-# cas courant est sauvé (compile_student) AVANT la seconde ; ce que la marge doit couvrir, c'est
-# la compilation du noteur, dont le pire cas mesuré est Go (48 Mo de cache), pas mcs. S'y
-# ajoute, DANS le cas, ce que vient d'écrire la compilation SOUMISE (sans RLIMIT_FSIZE :
-# binaire, objets, cache Go) : une grosse donnée statique la fait passer sous le seuil APRÈS
-# la garde d'avant-cas. D'où la seconde garde, require_box_room, entre la compilation soumise
-# et celle du noteur (mesuré en Go : 234 Mo libres avant, 22 Mo après une donnée de 196 Mo,
-# puis « no space left on device » à la compilation du noteur, rendu « Le harnais ne compile
-# pas »). Mesuré dans les images (conteneur à 1 024 Mo et tmpfs de DockerSandbox,
-# /box 614 Mo), /box rempli à 566 Mo puis le pire noteur sous les bornes : Go à cache froid
-# 32 s et 238 Mo, aucun OOM (oom_kill 0) — mais il a écrit 48 Mo de cache dans /box et n'en
-# laissait plus que 1 Mo, au bord du « no space left on device » (« Le harnais ne compile
-# pas », trompeur). D'où 96 Mo et non 48 : la compilation du noteur garde sa place, et un code
-# qui remplit /box au-delà fait sauter les cas suivants avec la cause « espace », imputable.
-# (Rust, sans cache étudiant persistant, n'atteint pas ce remplissage ; même à 566 Mo, son pire
-# noteur passe : 383 Mo, aucun OOM.) Depuis, la compilation du noteur — cache Go, fichiers
-# temporaires, binaire — écrit sur son propre tmpfs (GRADER_PRIVATE) et non plus dans /box : la
-# marge est gardée telle quelle, plus large que nécessaire.
+# HISTORIQUE de la marge. Elle a été taillée quand la compilation du NOTEUR écrivait dans /box
+# (tmpfs compté dans la mémoire du conteneur) : son pire cas mesuré, Go à cache froid, y
+# laissait 48 Mo de cache ; /box rempli à 566 Mo (conteneur à 1 024 Mo, /box 614 Mo), il ne
+# restait qu'1 Mo libre, au bord d'un « no space left on device » rendu « Le harnais ne compile
+# pas » — d'où 96 Mo et non 48. Depuis, TOUT ce que fait le noteur — sources, binaire, cache Go,
+# fichiers temporaires, grader.err — vit sur son propre tmpfs (GRADER_PRIVATE) : /box ne porte
+# plus que le cas (sources du prof verrouillées, chantier et binaire du code soumis, serveur RPC
+# Java/C#, work/, sorties du code soumis) et ce qui survit d'un cas à l'autre — les artefacts
+# gardés (≤ STUDENT_ARTIFACT_CAP chacun ; un en général, en C# un par classe distincte que nomme
+# un harnais, canaris compris, cf. STUDENT_BUILDS) et, en Go, le cache de compilation de
+# l'étudiant, qu'il peut remplir À L'EXÉCUTION. La marge est gardée telle quelle, plus large que
+# nécessaire : un code qui remplit /box au-delà fait sauter les cas suivants avec la cause
+# « espace », imputable. La compilation SOUMISE du cas (sans RLIMIT_FSIZE : binaire, objets,
+# cache Go) peut aussi faire passer /box sous le seuil APRÈS la garde d'avant-cas (mesuré en
+# Go : 234 Mo libres avant, 22 Mo après une donnée statique de 196 Mo) : d'où la seconde garde,
+# require_box_room, avant les étapes du cas qui écrivent encore dans /box.
 BOX_MIN_FREE_BYTES = 96 * 1024 * 1024
 # ... et en INODES : /box est borné à 32 768 (DockerSandbox.BOX_INODES), et le cache Go de
 # l'étudiant (UID étudiant, gardé tout le job) peut s'en remplir de fichiers VIDES à
-# l'exécution — l'espace en octets reste intact, et le `go build` du noteur du cas suivant
-# échouait en ENOSPC, rendu « Le harnais ne compile pas ». Mesuré dans les images (tmpfs
-# nr_inodes=32768) : compilation du noteur Go à cache froid, PIC de 1 059 inodes (773 restent
-# dans son cache ; la plus gourmande : rustc 2, gcc 1, javac 3, mcs 2) ; 764 inodes libres →
-# « no space left on device ». 2 048 couvre ce pic et les fichiers du cas.
+# l'exécution — l'espace en octets reste intact. Quand la compilation du noteur écrivait dans
+# /box, le `go build` du noteur du cas suivant échouait en ENOSPC, rendu « Le harnais ne compile
+# pas » (mesuré, tmpfs nr_inodes=32768 : noteur Go à cache froid, PIC de 1 059 inodes ; rustc 2,
+# gcc 1, javac 3, mcs 2 ; 764 inodes libres → « no space left on device »). Le noteur n'y écrit
+# plus ; le seuil reste, et couvre largement les fichiers du cas (chantier, work/, sorties).
 BOX_MIN_FREE_INODES = 2048
 
 
@@ -748,23 +767,25 @@ def box_exhausted():
 
 
 class BoxExhausted(Exception):
-    """/box saturé ENTRE la compilation du code soumis et celle du noteur (require_box_room)."""
+    """/box saturé par la compilation du code soumis, avant la suite du cas (require_box_room)."""
 
 
 # Détail du cas dont la compilation SOUMISE a rempli /box : cause « espace », imputable, et
-# jamais une accusation (le cas est sauté pour canary_verdict).
+# jamais une accusation (le cas est sauté pour canary_verdict). Texte montré à l'étudiant.
 BOX_FILLED_BY_COMPILE = ("Espace de travail saturé : la compilation du code soumis a rempli "
-                         "l'espace de travail (fichiers produits trop gros) — le programme de "
-                         "correction ne peut plus être compilé.")
+                         "l'espace de travail (fichiers produits trop gros) — le cas ne peut "
+                         "plus être exécuté.")
 
 
 def require_box_room():
-    """Garde d'espace APRÈS la compilation du code soumis, AVANT celle du noteur. Testée.
+    """Garde d'espace APRÈS la compilation du code soumis, avant la suite du cas. Testée.
 
     La compilation soumise tourne sans RLIMIT_FSIZE et peut remplir /box (donnée statique
-    géante) : le « no space left on device » du noteur était présenté comme « Le harnais ne
-    compile pas », au prof comme à l'étudiant. Lève BoxExhausted, qu'execute_case rend avec
-    la cause « espace »."""
+    géante). Ce qui suit écrit encore dans /box — serveur RPC Java (javac par root dans le
+    dossier du cas), work/ et sorties du couple —, et un « no space left on device » y serait
+    rendu en diagnostic trompeur. La compilation du NOTEUR, elle, n'y écrit plus
+    (GRADER_PRIVATE) : la garde reste placée juste avant, par commodité, au même point pour
+    tous les cas. Lève BoxExhausted, qu'execute_case rend avec la cause « espace »."""
     if box_exhausted():
         raise BoxExhausted()
 
@@ -1444,7 +1465,7 @@ def open_output(path):
 
 
 def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
-               state=None):
+               state=None, grader_fs=False):
     """Recopie un tube du processus exécuté vers son fichier de sortie, côté ROOT.
 
     MIROIR de read_capped : au-delà du plafond, on garde la TÊTE puis la QUEUE. Les pompes
@@ -1455,7 +1476,8 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
 
     On ne cesse JAMAIS de lire avant l'EOF, et on ne ferme pas le tube : le remplir bloquerait
     le processus, le fermer le tuerait par SIGPIPE. Une erreur d'écriture (tmpfs saturé) fait
-    donc passer en lecture seule, pas en fermeture."""
+    donc passer en lecture seule, pas en fermeture. `grader_fs` : `dst` est sur le tmpfs du
+    NOTEUR, où une saturation est une panne de plateforme (cf. write_lost)."""
     written = 0
     tail = collections.deque(maxlen=tail_bytes)
     dropped = 0
@@ -1485,11 +1507,10 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
                 try:
                     dst.write(part)
                     written += len(part)
-                except (OSError, ValueError):
+                except (OSError, ValueError) as e:
                     writable = False      # tmpfs saturé / fichier refermé : on continue à LIRE
                     part = b""
-                    if state is not None:
-                        state.lost = True
+                    write_lost(state, e, grader_fs)
                 chunk = chunk[len(part):]
             if chunk:
                 dropped += len(chunk)
@@ -1504,11 +1525,21 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
             try:
                 dst.write(marker)
                 dst.write(kept)
-            except (OSError, ValueError):
-                if state is not None:
-                    state.lost = True
+            except (OSError, ValueError) as e:
+                write_lost(state, e, grader_fs)
     except (OSError, ValueError):
         pass          # tube rompu : le processus est mort, rien de plus à lire
+
+
+def write_lost(state, e, grader_fs):
+    """Une pompe n'a pas pu écrire : sortie perdue (`lost`, cause « espace »), sauf saturation
+    du tmpfs du NOTEUR (`grader_fs`), panne de plateforme (note_grader_fs_full)."""
+    if state is None:
+        return
+    if grader_fs and isinstance(e, OSError) and e.errno in FULL_ERRNOS:
+        note_grader_fs_full(state, "écriture des sorties du noteur impossible")
+    else:
+        state.lost = True
 
 
 def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=None):
@@ -1532,6 +1563,9 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
     # de falsification pour une simple saturation. On ferme donc soi-même, en avalant l'erreur.
     out = err = None
     state = EXIT_STATE          # état DU CAS en cours, capturé une fois pour toutes
+    # Sorties d'un outil du NOTEUR (compilation, sonde) : sur son tmpfs, une saturation y est
+    # une panne de plateforme (grader_fs_full), pas une perte imputable.
+    grader_fs = on_grader_fs(out_path) or on_grader_fs(err_path)
     try:
         out, err = open_output(out_path), open_output(err_path)
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -1541,10 +1575,10 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
             stdin.close()
         pumps = [threading.Thread(target=drain_pipe,
                                   args=(proc.stdout, out, OUTPUT_FILE_CAP,
-                                        PUMP_TAIL_BYTES, state), daemon=True),
+                                        PUMP_TAIL_BYTES, state, grader_fs), daemon=True),
                  threading.Thread(target=drain_pipe,
                                   args=(proc.stderr, err, OUTPUT_FILE_CAP,
-                                        PUMP_TAIL_BYTES, state), daemon=True)]
+                                        PUMP_TAIL_BYTES, state, grader_fs), daemon=True)]
         for pump in pumps:
             pump.start()
         try:
@@ -1607,19 +1641,28 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
         # O_CREAT), et Popen peut lever (fork ENOMEM). Laisser remonter aurait rendu le cas
         # « Erreur interne du noteur » — accusation sur une saturation. On dégrade : pas de
         # sortie, donc pas de verdict « réussi » possible, mais rien d'imputable.
-        state.lost = True
-        event("espace_sature", case=state.case,
-              detail="ouverture des sorties impossible : %r" % e)
+        if grader_fs_full(e):
+            note_grader_fs_full(state, "ouverture des sorties du noteur impossible : %r" % e)
+        else:
+            state.lost = True
+            event("espace_sature", case=state.case,
+                  detail="ouverture des sorties impossible : %r" % e)
         return None, False
     finally:
-        saturated = False
-        for stream in (out, err):
+        saturated = grader_saturated = False
+        for stream, stream_path in ((out, out_path), (err, err_path)):
             if stream is None:
                 continue
             try:
                 stream.close()
-            except OSError:
-                saturated = True      # une saturation est UNE condition, pas une par flux
+            except OSError as e:
+                # Une saturation est UNE condition, pas une par flux.
+                if grader_fs_full(e, stream_path):
+                    grader_saturated = True
+                else:
+                    saturated = True
+        if grader_saturated:
+            note_grader_fs_full(state, "écriture des sorties du noteur impossible")
         if saturated:
             state.lost = True
             event("espace_sature", case=state.case,
@@ -1655,7 +1698,8 @@ def student_dir(case_dir, name):
     return path
 
 
-# tmpfs DÉDIÉ au noteur (monté par DockerSandbox, root 0700, borné en taille et en inodes) :
+# tmpfs DÉDIÉ au noteur (monté par DockerSandbox, root 0700, borné en taille et en inodes, sous
+# un parent fermé à l'UID étudiant : grader_fs_parent) :
 # il porte TOUT ce qui dépend du harnais ou du noteur — sources et binaire du noteur, sondes des
 # noms réservés, sorties de sa compilation et fichiers temporaires de ses outils (TMPDIR, HOME,
 # cache Go du noteur), `grader.err`, ses HOME/TMP d'exécution —, un dossier par cas
@@ -1675,18 +1719,37 @@ def student_dir(case_dir, name):
 # soumission égale, la suite des créations dans /box est la même pour un canari et un cas réel.
 #
 # Le dossier du cas sur ce tmpfs est root 0700 à sa création, root:<gid du noteur> en 0710 au
-# lancement (grader_private_ready) : le noteur le traverse sans le lister ni le modifier. La
-# racine du tmpfs est root:<gid du noteur> en 0710 (grader_fs_ready) : l'UID étudiant ne la
-# traverse pas, et n'en voit que le `stat` de la racine (taille et liens : ses entrées de
-# premier niveau, les mêmes pour tous les cas — le dossier du cas en cours, le cache Go).
-GRADER_PRIVATE = "/noteur"
+# lancement (grader_private_ready) : le noteur le traverse sans le lister ni le modifier. Il est
+# créé au DÉBUT de chaque cas, au même point pour un canari et un cas réel (execute_case) : créé
+# à la première étape qui en avait besoin — la sonde des noms réservés C/C++, cas réels
+# seulement, avant le chantier du code soumis ; la compilation du noteur, après lui, pour un
+# canari —, son ordre de création se lisait dans les dates (mtime de la racine du tmpfs contre
+# ctime de etu_build).
+#
+# Le tmpfs est monté SOUS un parent, grader_fs_parent, que l'UID étudiant ne traverse pas
+# (root:<gid du noteur> en 0710, posé par grader_fs_ready ; root 0700 dans les images). Monté à
+# la racine (/noteur), il restait sondable malgré une racine en 0710 : stat(2) et statfs(2)
+# n'exigent que la TRAVERSÉE des dossiers parents, et `/` l'est — statfs("/noteur") donnait au
+# code soumis les blocs et inodes libres du noteur (taille de son binaire, de sa compilation),
+# stat("/noteur") la date de sa dernière création. Mesuré dans les images (noyau 6.6) : parent
+# en 0710 root:<gid du noteur>, statvfs et stat du tmpfs rendent EACCES à un autre UID, et
+# réussissent pour le noteur. La racine du tmpfs est aussi root:<gid du noteur> en 0710.
+GRADER_PRIVATE = "/opt/moodit/prive/noteur"
+
+
+def grader_fs_parent():
+    """Dossier parent du tmpfs du noteur (cf. GRADER_PRIVATE). FONCTION PURE (testée)."""
+    return os.path.dirname(os.path.normpath(GRADER_PRIVATE))
 
 
 def grader_fs_ready():
-    """Racine du tmpfs du noteur : root:<gid du noteur>, 0710, avant le premier cas — le noteur
-    la traverse jusqu'à son dossier, l'UID étudiant ne la traverse pas. Sans ce montage (tests
-    unitaires hors conteneur), rien à faire."""
+    """Parent et racine du tmpfs du noteur : root:<gid du noteur>, 0710, avant le premier cas —
+    le noteur les traverse jusqu'à son dossier, l'UID étudiant ne traverse pas le parent, et ne
+    peut donc ni stat ni statfs le tmpfs. Le gid du noteur est tiré au sort à chaque conteneur
+    (randomize_student_uid) : l'image ne peut pas le poser, elle livre le parent en root 0700.
+    Sans ce montage (tests unitaires hors conteneur), rien à faire."""
     if os.path.isdir(GRADER_PRIVATE) and not os.path.islink(GRADER_PRIVATE):
+        set_owner_mode(grader_fs_parent(), 0, grader_uid(), 0o710, 0o710)
         set_owner_mode(GRADER_PRIVATE, 0, grader_uid(), 0o710, 0o710)
 
 
@@ -1745,10 +1808,11 @@ def grader_dir(parent, name):
 
 
 def base_env(case_dir):
-    """Environnement de BASE d'un cas. Il sert tel quel aux compilations et aux outils lancés par
-    root (javap, javac du serveur Java), et il est DÉRIVÉ, avec un HOME et un TMPDIR propres, en
-    g_env (noteur) et s_env (étudiant) pour run_pair ; la compilation du code soumis prend
-    student_build_env."""
+    """Environnement de BASE d'un cas. Il sert tel quel aux outils lancés par root pour le CAS
+    (javap, javac du serveur Java), et il est DÉRIVÉ, avec un HOME et un
+    TMPDIR propres, en g_env (noteur, dans son dossier privé) et s_env (étudiant) pour
+    run_pair. La compilation du noteur et les sondes des noms réservés prennent
+    grader_build_env (tout sur le tmpfs du noteur), celle du code soumis student_build_env."""
     return {
         # PATH de l'IMAGE (toolchains sous /opt/java, /usr/local/go…), pas une liste codée en dur.
         "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
@@ -1849,7 +1913,13 @@ def exception_cause(e):
     exception est un bogue de LOGIQUE du superviseur : seule celle-la rend la notation incomplete
     (502, tentative a reprendre). Ce bogue se declenche en traitant le code soumis (extraction des
     signatures, bouchons), qui peut donc le provoquer : execution-service le compte « sans
-    verdict » (#116, S4), et un bogue deterministe sur une soumission honnete finit « a revoir »."""
+    verdict » (#116, S4), et un bogue deterministe sur une soumission honnete finit « a revoir ».
+
+    Exception : une SATURATION du tmpfs du noteur (grader_fs_full — ecriture d'une source du
+    noteur, creation de son dossier) n'est pas l'environnement de l'etudiant, qui n'y ecrit pas :
+    cause « interrompu », panne de plateforme (cf. note_grader_fs_full)."""
+    if grader_fs_full(e):
+        return "interrompu"
     return "environnement" if isinstance(e, OSError) else "erreur"
 
 
@@ -1875,22 +1945,85 @@ def grader_output_lost(code, passed):
 
     Les noteurs ne rendent 0 qu'apres avoir TENTE d'ecrire le jeton sur leur stderr, et ils
     rendent 0 MEME si cette ecriture echoue : un code 0 sans jeton veut dire que l'ecriture a
-    echoue CHEZ LUI — son stderr est un fichier de /box, et le tmpfs etait plein. Chaque noteur
-    doit donc ignorer l'echec de cette ecriture : en Rust, `eprintln!` paniquait (mesure :
-    stderr sur un tmpfs plein, sortie 101 ; avec `let _ = writeln!`, sortie 0) et le cas
-    echappait a ce diagnostic. Aucune erreur ne remonte au superviseur dans ce cas (la fermeture du
-    fichier reussit), et le cas sortait en « Le harnais a renvoye faux », sans evenement
-    `espace_sature` : l'etudiant et le prof cherchaient un bogue de logique inexistant. Le cas
-    reste en echec (fail-closed) ; seul le diagnostic change."""
+    echoue CHEZ LUI. Son stderr est `grader.err`, un fichier du tmpfs du NOTEUR
+    (GRADER_PRIVATE), ouvert par root et passe au noteur en descripteur : seuls root et le
+    noteur y ecrivent, l'echec est donc une saturation de ce tmpfs (panne de plateforme,
+    cf. note_grader_output_lost) — ou la rlimit de fichier du noteur, si le harnais a ecrit
+    FSIZE_LIMIT octets sur son stderr. Chaque noteur doit ignorer l'echec de cette ecriture :
+    en Rust, `eprintln!` paniquait (mesure : stderr sur un tmpfs plein, sortie 101 ; avec
+    `let _ = writeln!`, sortie 0) et le cas echappait a ce diagnostic. Aucune erreur ne remonte
+    au superviseur dans ce cas (la fermeture du fichier reussit), et le cas sortait en « Le
+    harnais a renvoye faux » : l'etudiant et le prof cherchaient un bogue de logique
+    inexistant. Le cas reste en echec (fail-closed) ; seul le diagnostic change."""
     return code == 0 and not passed
 
 
-def note_grader_output_lost(code, passed):
-    """Pose l'etat « sortie perdue » du cas si le noteur est sorti en 0 sans jeton."""
-    if grader_output_lost(code, passed):
+def note_grader_output_lost(code, passed, err_path=None):
+    """Pose l'etat du cas si le noteur est sorti en 0 sans jeton (cf. grader_output_lost).
+
+    `err_path` : le `grader.err` du couple. Arrive a FSIZE_LIMIT, c'est le HARNAIS qui a trop
+    ecrit (EFBIG, rlimit du noteur) : sortie perdue, comme avant (« espace »). Sinon, l'ecriture
+    a echoue sur le tmpfs du noteur, que le code soumis n'atteint pas : panne de plateforme
+    (note_grader_fs_full, cause « interrompu »)."""
+    if not grader_output_lost(code, passed):
+        return
+    if err_path is not None and grader_err_at_cap(err_path):
         EXIT_STATE.lost = True
         event("espace_sature", case=EXIT_STATE.case,
-              detail="noteur sorti en 0 sans jeton : sortie perdue")
+              detail="noteur sorti en 0 sans jeton : grader.err au plafond de taille")
+        return
+    note_grader_fs_full(EXIT_STATE, "noteur sorti en 0 sans jeton : écriture perdue sur son tmpfs")
+
+
+def grader_err_at_cap(err_path):
+    """`grader.err` a-t-il atteint la rlimit de fichier du noteur (FSIZE_LIMIT) ? Testée."""
+    try:
+        return os.path.getsize(err_path) >= FSIZE_LIMIT
+    except OSError:
+        return False
+
+
+# Erreurs de SATURATION d'un système de fichiers (EDQUOT n'existe pas partout : tests Windows).
+FULL_ERRNOS = frozenset(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None))
+                        if n is not None)
+
+# Détail d'un cas interrompu par la saturation du tmpfs du NOTEUR (note_grader_fs_full). Neutre :
+# ni l'étudiant ni le prof n'y sont pour rien. Texte montré.
+GRADER_FS_FULL_DETAIL = ("Notation interrompue : l'espace de travail du programme de correction "
+                         "est saturé (incident de la plateforme, sans rapport avec le code "
+                         "soumis) — la correction est à reprendre.")
+
+
+def on_grader_fs(path):
+    """`path` est-il sur le tmpfs du noteur (GRADER_PRIVATE) ? FONCTION PURE (testée).
+    Un descripteur (entier) ou None : non."""
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    target = os.path.normpath(os.fsdecode(path))
+    root = os.path.normpath(GRADER_PRIVATE)
+    return target == root or target.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def grader_fs_full(e, path=None):
+    """`e` est-elle une SATURATION (ENOSPC, EDQUOT) du tmpfs du noteur ? FONCTION PURE (testée).
+
+    `path` : le fichier en cause quand l'exception ne le porte pas (écriture ou fermeture d'un
+    flux) ; sinon `e.filename` (ouverture, création). Seuls root et le noteur écrivent sur ce
+    tmpfs — jamais l'UID étudiant, qui ne le traverse pas —, et ce qu'ils y écrivent est borné
+    (sources et binaire d'un noteur, dont les bouchons suivent l'API soumise bornée, cache Go,
+    grader.err plafonné par la rlimit du noteur) : sa saturation est une panne de PLATEFORME.
+    Rendue « espace » (« le code écrit trop de fichiers »), elle était imputée à l'étudiant."""
+    return (isinstance(e, OSError) and e.errno in FULL_ERRNOS
+            and on_grader_fs(path if path is not None else e.filename))
+
+
+def note_grader_fs_full(state, detail):
+    """Le tmpfs du noteur a saturé pendant ce cas : panne de PLATEFORME. execute_case en fait
+    un cas INTERROMPU (cause « interrompu », GRADER_FS_FULL_DETAIL), non noté — le job est
+    « incomplet » et la tentative est à reprendre (cf. grading_incomplete) —, et un canari
+    ainsi interrompu n'accuse personne (sauté, et inconclusive)."""
+    state.grader_lost = True
+    event("noteur_sature", case=state.case, detail=detail)
 
 
 def grading_incomplete(real_cases):
@@ -2115,9 +2248,11 @@ def hide_case_dirs(cases):
 
 
 def prep_run(case_dir, src):
-    """Après compilation : sources ET caches de build verrouillés — gocache, dépôt cargo,
-    target, HOME/TMP de compilation contiennent des copies des sources substituées (jeton,
-    canaris), leur lecture par l'étudiant serait une extraction silencieuse. Les artefacts à
+    """Après compilation : sources ET caches de build verrouillés. Les sources du cas (harnais
+    du prof, valeurs des canaris substituées) sont fermées à l'étudiant ; les caches de /box
+    (gocache, dépôt cargo, target, HOME/TMP des outils root du cas) ne reçoivent plus rien du
+    noteur — sa compilation, son cache et ses fichiers temporaires vivent sur son tmpfs
+    (GRADER_PRIVATE) —, et sont verrouillés quand même, en défense en profondeur. Les artefacts à
     exécuter ne sont pas touchés ici : leurs appelants (finish_rpc_pair ; run_java_rpc pour les
     dossiers de classes) leur donnent propriétaire et mode juste AVANT (set_owner_mode,
     set_owner_mode_tree)."""
@@ -5943,10 +6078,11 @@ fn main() {
     }));
     let ok = ::std::panic::catch_unwind(moodit_harnais).unwrap_or(false);
     if ok {
-        // Le nonce est écrit SANS paniquer : son stderr est un fichier de /box, et sur un tmpfs
-        // plein la macro d'écriture sur stderr panique — sortie 101, jamais 0, donc grader_output_lost ne voyait
-        // pas la sortie perdue et le cas sortait « Le harnais a renvoyé faux ». Ici l'échec
-        // d'écriture est ignoré et le noteur sort en 0 : « Espace de travail saturé ».
+        // Le nonce est écrit SANS paniquer : son stderr est `grader.err`, un fichier du tmpfs
+        // du noteur, et sur un tmpfs plein la macro d'écriture sur stderr panique — sortie
+        // 101, jamais 0, donc grader_output_lost ne voyait pas la sortie perdue et le cas
+        // sortait « Le harnais a renvoyé faux ». Ici l'échec d'écriture est ignoré et le
+        // noteur sort en 0 : le superviseur en fait un cas interrompu (panne de plateforme).
         let mut moodit_err = ::std::io::stderr();
         let _ = writeln!(moodit_err);
         let _ = writeln!(moodit_err, "%s");
@@ -6310,9 +6446,9 @@ public static class MooditRpc {
             ok = false;
         }
         if (ok) {
-            // Echec d ecriture IGNORE (stderr sur un /box plein) : mono leve une IOException
-            // non attrapee, sortie 1 au lieu de 0, et le cas sortait « Le harnais a renvoye
-            // faux » au lieu de « Espace de travail sature » (cf. grader_output_lost).
+            // Echec d ecriture IGNORE (stderr, grader.err, sur le tmpfs plein du noteur) : mono
+            // leve une IOException non attrapee, sortie 1 au lieu de 0, et le cas sortait « Le
+            // harnais a renvoye faux » au lieu d un cas interrompu (cf. grader_output_lost).
             try {
                 Console.Error.WriteLine();
                 Console.Error.WriteLine(nonce);
@@ -7100,16 +7236,25 @@ def run_pair(grader_cmd, student_cmd, cwd, g_env, s_env, timeout_s, g_err_path, 
                 proc.wait(timeout=PUMP_SWEEP_JOIN_S)
             except subprocess.TimeoutExpired:
                 pass
-        EXIT_STATE.lost = True
-        event("espace_sature", case=EXIT_STATE.case, detail="lancement du couple impossible : %r" % e)
+        # `grader.err` est sur le tmpfs du NOTEUR : son ouverture en ENOSPC est une panne de
+        # plateforme (grader_fs_full) ; celle de `student.err` (/box), une perte imputable.
+        if grader_fs_full(e):
+            note_grader_fs_full(EXIT_STATE, "ouverture de grader.err impossible : %r" % e)
+        else:
+            EXIT_STATE.lost = True
+            event("espace_sature", case=EXIT_STATE.case,
+                  detail="lancement du couple impossible : %r" % e)
         return None, False, "", ""
     finally:
-        for stream in (g_err, s_err):
+        for stream, stream_path in ((g_err, g_err_path), (s_err, s_err_path)):
             if stream is not None:
                 try:
                     stream.close()
-                except OSError:
-                    EXIT_STATE.lost = True
+                except OSError as e:
+                    if grader_fs_full(e, stream_path):
+                        note_grader_fs_full(EXIT_STATE, "fermeture de grader.err impossible")
+                    else:
+                        EXIT_STATE.lost = True
 
 
 # Classes produites par la compilation du code soumis, au plus (fichiers .class, imbriquées et
@@ -7376,7 +7521,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # accuser de falsification une soumission dont un vrai cas avait reussi (regle 3 de
     # canary_verdict : il n'accuse plus tant que l'autre canari est confirme).
     grader_dead = grader_killed(code, passed)
-    note_grader_output_lost(code, passed)
+    note_grader_output_lost(code, passed, os.path.join(private, "grader.err"))
     return CaseOutcome(passed, detail, ran=True, killed=grader_dead), None
 
 
@@ -7584,7 +7729,7 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
     # « pass » tue par manque de memoire passait pour un canari en echec, et faisait
     # accuser de falsification une soumission dont un vrai cas avait reussi.
     grader_dead = grader_killed(code, passed)
-    note_grader_output_lost(code, passed)
+    note_grader_output_lost(code, passed, os.path.join(private, "grader.err"))
     return CaseOutcome(passed, detail, ran=True, killed=grader_dead), None
 
 
@@ -8007,6 +8152,11 @@ def execute_case(language, case, timeout_s):
     EXIT_STATE = ExitState(case["index"])
     case_dir = case_dir_of(case["index"])
     runner = RUNNERS[language]
+    # Dossier privé du noteur (GRADER_PRIVATE) créé ICI, au même point pour un canari et un cas
+    # réel, avant toute étape qui dépend du harnais : créé à la première étape qui en avait
+    # besoin (sonde des noms réservés C/C++, cas réels seulement, avant le chantier du code
+    # soumis), son ordre de création se lisait dans les dates.
+    grader_private_dir(case_dir)
     env = base_env(case_dir)
     os.makedirs(env["HOME"], exist_ok=True)
     os.makedirs(env["TMPDIR"], exist_ok=True)
@@ -8037,14 +8187,24 @@ def execute_case(language, case, timeout_s):
         # Vaut aussi pour une COMPILATION expirée, que les runners rapportent en simple
         # « Échec de compilation » : c'est une cause NON CONCLUANTE, pas un sabotage.
         outcome.timed_out = True
-    if EXIT_STATE.lost and not outcome.passed:
+    if EXIT_STATE.grader_lost and not outcome.passed:
+        # Saturation du tmpfs du NOTEUR (note_grader_fs_full) : panne de PLATEFORME, que le code
+        # soumis ne peut pas provoquer — il n'y écrit pas. Cas INTERROMPU, sans note (job
+        # « incomplet », tentative à reprendre), sauté pour canary_verdict ; et un détail
+        # neutre : « le code écrit trop de fichiers » accusait l'étudiant. Avant la saturation
+        # de /box : si les deux ont eu lieu, c'est la plateforme qui a manqué la première à
+        # son rôle, et un cas interrompu ne coûte rien à l'étudiant.
+        outcome.skipped = True
+        outcome.cause = "interrompu"
+        outcome.detail = GRADER_FS_FULL_DETAIL
+    elif EXIT_STATE.lost and not outcome.passed:
         # Saturation du tmpfs : NON IMPUTABLE, exactement comme une erreur interne. Sans ce
         # marquage, un canari tombé sur une saturation échouait, et canary_verdict concluait
         # « incoherents » → bandeau « falsification probable » et mise à zéro de TOUTE la
         # soumission, pour un disque plein. Ne pas accuser le noteur ni l'étudiant.
         #
         # SEULEMENT sur un cas en ÉCHEC : « perdue » est posé dès qu'une sortie de compilation
-        # ou d'outil n'a pu être écrite, ou que la fermeture de `grader.err` échoue, or le
+        # ou d'outil n'a pu être écrite, ou que la fermeture de `student.err` échoue, or le
         # verdict a pu conclure « réussi » — le nonce était alors bien sur `grader.err`. Un cas
         # vert n'a rien à protéger, et il recevait un détail qui le contredisait.
         outcome.skipped = True
@@ -8449,14 +8609,17 @@ def main():
             # reprendre). Une OSError vient de l'ENVIRONNEMENT — disque, liens, processus — que
             # l'etudiant partage et peut provoquer : en faire un 502 lui offrait un reessai a
             # volonte. Elle reste skipped (aucune accusation de falsification), mais elle note.
-            environmental = exception_cause(e) == "environnement"
+            # Une saturation du tmpfs du NOTEUR, que le code soumis n'atteint pas, est une
+            # panne de plateforme : cas interrompu, non noté (cf. note_grader_fs_full).
+            cause = exception_cause(e)
             outcome, ms = CaseOutcome(
                 False,
-                ("Notation impossible : espace de travail épuisé ou modifié par le code soumis"
-                 if environmental else "Erreur interne du noteur"),
-                ran=False, skipped=True,
-                cause="environnement" if environmental else "erreur"), 0
-            event("erreur_superviseur", case=case["index"], detail=repr(e))
+                {"environnement": "Notation impossible : espace de travail épuisé ou modifié "
+                                  "par le code soumis",
+                 "interrompu": GRADER_FS_FULL_DETAIL}.get(cause, "Erreur interne du noteur"),
+                ran=False, skipped=True, cause=cause), 0
+            event("noteur_sature" if cause == "interrompu" else "erreur_superviseur",
+                  case=case["index"], detail=repr(e))
         outcomes[case["index"]] = outcome
         timings[case["index"]] = ms
         # Nettoyage d'après-cas (after_case_cleanup) protégé : une exception ici, hors du try du cas, tuait le

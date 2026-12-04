@@ -236,8 +236,6 @@ export function QuizEditor({
       setOpeningQuizId(quiz.id); // spinner sur le crayon de CE quiz pendant le fetch
       try {
         full = await handlers.onFetchQuiz(quiz.id);
-        invalidateListRead();
-        upsertQuiz(full);
       } catch {
         // Échec : on NE navigue PAS vers le formulaire (sinon message inline). On reste sur la
         // liste et on remonte un popup d'erreur (avec « Réessayer ») — sauf si l'enseignant est
@@ -248,12 +246,28 @@ export function QuizEditor({
         // Spinner d'une ouverture plus récente (autre crayon) : laissé en place.
         if (gen === openGenRef.current) setOpeningQuizId(null);
       }
+      // Ouverture abandonnée : le détail ne sert qu'au formulaire, on le jette sans toucher à la
+      // liste — invalider sa lecture en cours (dont celle demandée par markRegraded pour recaler
+      // la pastille) y laisserait des données périmées.
       if (!stillOpening()) return;
+      invalidateListRead();
+      upsertQuiz(full);
     }
     setView({ kind: 'form', quizId: full.id, isNew: false });
   }
 
+  /**
+   * L'enseignant quitte la liste (création, pastille « à revoir ») : l'ouverture en cours (crayon)
+   * est abandonnée tout de suite, spinner compris. Sinon le crayon restait désactivé au retour
+   * jusqu'à la réponse du détail, qui n'ouvrait alors plus rien.
+   */
+  function abandonOpening() {
+    openGenRef.current += 1;
+    setOpeningQuizId(null);
+  }
+
   function openCreate() {
+    abandonOpening();
     setDirty(false); // nouvelle session : le quiz vierge n'est pas « modifié » tant qu'on ne saisit rien
     snapshotRef.current = quizzes; // état SANS le nouveau quiz : « Annuler » le retire
     const draft: Quiz = {
@@ -611,7 +625,10 @@ export function QuizEditor({
             onDelete={(quiz) => setPendingDelete({ kind: 'quiz', id: quiz.id, title: quiz.title })}
             onReview={
               handlers.onFetchReviewAttempts && handlers.onRegradeAttempt
-                ? (quiz) => setView({ kind: 'review', quizId: quiz.id })
+                ? (quiz) => {
+                    abandonOpening();
+                    setView({ kind: 'review', quizId: quiz.id });
+                  }
                 : undefined
             }
             onReorder={reorderQuizzes}

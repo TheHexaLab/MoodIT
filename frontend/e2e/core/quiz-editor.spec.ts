@@ -404,7 +404,8 @@ test('modifier un quiz, annuler, supprimer une question puis le quiz', async ({ 
   await fillPrompt(page, 'Première question modifiée');
   await page.getByRole('button', { name: 'Enregistrer' }).click();
   await expect(page.getByText('Première question modifiée')).toBeVisible();
-  // Titre modifié après le passage par l'éditeur de question (cf. test « méta conservées »).
+  // Titre modifié après le passage par l'éditeur de question (cf. le test « les méta du quiz
+  // survivent à l'ajout d'une question »).
   await page.getByRole('textbox', { name: 'Titre' }).fill(renamed);
   await page.getByRole('button', { name: 'Supprimer la question' }).nth(1).click();
   await expect(page.getByRole('heading', { name: 'Supprimer la question ?' })).toBeVisible();

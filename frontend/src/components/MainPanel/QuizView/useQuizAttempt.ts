@@ -63,7 +63,8 @@ type PendingSubmission = {
   /**
    * Instant de l'envoi d'ORIGINE (ms), quand `submittedAt` a été repoussé (409 « en_cours » sans
    * id : l'échéance part du 409). Borne inférieure des verdicts acceptés (cf. outcomeMatches) : un
-   * verdict reçu pendant le POST reste celui de la correction attendue.
+   * verdict reçu pendant le POST reste celui de la correction attendue. `0` : borne désactivée,
+   * l'horodatage de l'envoi n'étant pas fiable (daté dans le futur : horloge reculée depuis).
    */
   sentAt?: number;
 };
@@ -504,13 +505,17 @@ export function useQuizAttempt({
         // ramenée à maintenant ET réécrite dans le marqueur — gardé au plafond avec sa date
         // future, il relançait toute l'attente à chaque retour.
         const now = Date.now();
-        if (pending.submittedAt != null && pending.submittedAt > now) {
-          pending = { ...pending, submittedAt: now };
+        // Envoi d'origine (borne des verdicts, cf. outcomeMatches) daté dans le futur : il écartait
+        // tous les verdicts, et le ramener à maintenant écarterait encore ceux reçus vue fermée
+        // après le recul d'horloge (avant ce remontage). L'horodatage n'est pas fiable : borne
+        // désactivée (`sentAt` à 0), on s'en tient aux tentatives connues.
+        const sent = pending.sentAt ?? pending.submittedAt;
+        if (sent != null && sent > now) {
+          pending = { ...pending, sentAt: 0 };
           writePending(quizId, pending);
         }
-        // Idem pour l'envoi d'origine : dans le futur, il écartait tous les verdicts (outcomeMatches).
-        if (pending.sentAt != null && pending.sentAt > now) {
-          pending = { ...pending, sentAt: now };
+        if (pending.submittedAt != null && pending.submittedAt > now) {
+          pending = { ...pending, submittedAt: now };
           writePending(quizId, pending);
         }
         const started = pending.submittedAt ?? 0;

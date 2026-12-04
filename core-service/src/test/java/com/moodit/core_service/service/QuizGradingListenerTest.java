@@ -29,7 +29,10 @@ import org.springframework.core.task.TaskRejectedException;
 /**
  * Aiguillage de la correction (#116) : une tentative avec du code à exécuter (question Code avec
  * harnais et code soumis) part sur le pool du code, une tentative sans rien à exécuter sur le pool
- * rapide, et une tâche refusée abandonne la tentative au lieu de la laisser pending pour toujours.
+ * rapide. Une tâche refusée par un pool plein abandonne la tentative au lieu de la laisser pending
+ * pour toujours ; refusée par un pool arrêté (arrêt de core), elle reste pending et sera reprise au
+ * démarrage. Un envoi reçu pendant la correction de la même tentative n'en lance pas une seconde en
+ * parallèle : il est rejoué une fois après, sauf interruption ou arrêt.
  */
 class QuizGradingListenerTest {
 

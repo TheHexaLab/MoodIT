@@ -96,18 +96,26 @@ qui en porte le marqueur est refusé avec un diagnostic, avant toute prise de pl
 fichier que le code soumis puisse atteindre : il n'y a rien à surveiller. La capacité `SYS_PTRACE`
 n'est plus accordée au conteneur et `strace` a quitté les images — elles ne servaient qu'à repérer
 une lecture du harnais, nécessaire quand il vivait dans un fichier ouvrable. Les événements
-restants portent sur l'infrastructure (`budget_depasse`, `espace_sature`, `erreur_superviseur`) et
-sur les canaris (`canari_incoherent`). Deux canaris, au résultat connu du seul superviseur (l'un
-doit réussir, l'autre échouer), que le code soumis ne peut pas distinguer d'un cas réel avant de
-tourner ni à son démarrage, pas plus que le canari « pass » du « fail » — ordre d'exécution
-mélangé, dossiers de cas recopiés sous un nom aléatoire dans un ordre tiré au sort (ni le nom ni
-l'inode ne trahissent l'index), `cases/` en 0711, fichiers du noteur sur un tmpfs à part
-(`/noteur`) que l'UID étudiant ne traverse pas et dont le compteur d'inodes n'est pas celui de
-`/box` (à soumission égale, les fichiers du cas ont les mêmes écarts d'inodes dans un canari et
-dans un cas réel). Après coup seulement, il peut constater qu'aucune de ses fonctions n'a été
-appelée (le harnais d'un canari n'appelle rien), ce qui ne lui sert plus : le verdict du cas est
-déjà fixé par le noteur. Ces canaris vérifient que la chaîne tranche encore
-dans les deux sens et attrapent un forgeage AVEUGLE, qui finit par rendre vert le canari qui doit
+restants portent sur l'infrastructure (`budget_depasse`, `espace_sature`, `noteur_sature`,
+`erreur_superviseur`) et sur les canaris (`canari_incoherent`).
+
+**Ce qui est garanti, et ce qui ne l'est pas.** La garantie est le NONCE : un cas n'est réussi que
+si le nonce paraît sur le stderr du noteur, et le code soumis ne le détient pas — aucun « réussi »
+ne se forge sans lui. Les deux canaris, au résultat connu du seul superviseur (l'un doit réussir,
+l'autre échouer), sont une défense en PROFONDEUR : ils attrapent un forgeage aveugle et vérifient
+que la chaîne tranche dans les deux sens. Ils ne sont pas indiscernables d'un cas réel — ce n'est
+pas atteignable contre du code qui tourne dans le même conteneur —, mais les distinguer est rendu
+coûteux : ordre d'exécution mélangé, dossiers de cas recopiés sous un nom aléatoire dans un ordre
+tiré au sort (ni le nom ni l'inode ne trahissent l'index), `cases/` en 0711, fichiers du noteur
+sur un tmpfs à part (`/opt/moodit/prive/noteur`) monté sous un parent que l'UID étudiant ne
+traverse pas — ni lecture, ni `stat`, ni `statfs` — et dont le compteur d'inodes n'est pas celui
+de `/box`, dossier privé du noteur créé au même moment pour tous les cas. Restent des canaux
+résiduels CONNUS : durées et horodatages (les étapes du noteur d'un cas réel s'intercalent entre
+les créations du cas), `/proc/<pid>/statm` et autres compteurs publics du processus noteur (la
+taille de son binaire suit le harnais), en C# la classe principale du serveur (qui porte la
+classe que nomme le harnais) — et, après coup, l'absence de tout appel. Un code qui reconnaît un
+canari ne gagne au mieux que `indetermines` (en gelant le seul canari « pass »), jamais un
+« réussi » forgé. Ces canaris attrapent donc un forgeage AVEUGLE, qui finit par rendre vert le canari qui doit
 échouer, ou un gel sélectif (les deux canaris gelés pendant qu'un cas réel passe) : un canari
 contredit, ou les deux gelés, avec un cas réel vert donnent le verdict `incoherents` —
 falsification probable, cas verts mis à zéro (« Incohérence détectée ») ; un canari seul expiré ou
@@ -158,10 +166,12 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
   (`nr_inodes` : 32 768 / 4 096 / 1 024, cf. `DockerSandbox.BOX_INODES` — un fichier vide coûte de
   la mémoire noyau que la taille du tmpfs ne compte pas), plus les files POSIX de `/dev/mqueue`
   (montée d'office par Docker, bornée par `RLIMIT_MSGQUEUE` — 800 Kio par UID, fixés par `DockerSandbox` dans le HostConfig plutôt qu'hérités du démon —, vidée entre deux cas). Un
-  quatrième tmpfs, `/noteur` (15 % de la mémoire, plancher 128 Mo, 4 096 inodes —
-  `DockerSandbox.graderSizeMb()`, `GRADER_INODES` ; 153 Mo avec 1 Go), porte les fichiers du
-  noteur des compilés : monté en 0700, root:<gid du noteur> en 0710 ensuite, l'UID étudiant ne
-  le traverse ni n'y écrit, mais il compte dans la mémoire du conteneur comme les trois autres — les
+  quatrième tmpfs, `/opt/moodit/prive/noteur` (15 % de la mémoire, plancher 128 Mo, 4 096
+  inodes — `DockerSandbox.graderSizeMb()`, `GRADER_INODES` ; 153 Mo avec 1 Go), porte les
+  fichiers du noteur des compilés : monté en 0700 sous un parent livré root 0700 par les images,
+  parent et racine root:<gid du noteur> en 0710 ensuite, l'UID étudiant n'en traverse pas le
+  parent (ni `stat` ni `statfs` du tmpfs) ni n'y écrit — une saturation de ce tmpfs est une panne
+  de plateforme, cas interrompu —, mais il compte dans la mémoire du conteneur comme les trois autres — les
   images verrouillent leurs répertoires monde-inscriptibles (`/var/tmp`, `/go`, cargo…), le disque
   de l'hôte est donc hors d'atteinte du code étudiant — ; toutes les capacités retirées sauf le
   minimum du superviseur (chown/droits, setuid étudiant, kill, et `SYS_RESOURCE` pour l'ordre

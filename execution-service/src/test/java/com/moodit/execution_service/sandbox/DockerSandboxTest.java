@@ -857,12 +857,14 @@ class DockerSandboxTest {
         // Les trois tmpfs, points d'écriture de l'UID étudiant : bornés, nosuid, et noexec
         // partout sauf /box (qui porte les binaires de test compilés). Le quatrième point,
         // /dev/mqueue (files POSIX), est monté par Docker : borné par l'ulimit msgqueue
-        // ci-dessous et vidé entre deux cas par le superviseur. Le tmpfs du NOTEUR, /noteur,
-        // fermé à l'UID étudiant dès le montage (mode=0700), a son propre compteur d'inodes :
-        // les fichiers du noteur ne décalent plus ceux du code soumis dans /box.
+        // ci-dessous et vidé entre deux cas par le superviseur. Le tmpfs du NOTEUR, fermé à
+        // l'UID étudiant dès le montage (mode=0700) et monté sous un parent qu'il ne traverse
+        // pas (stat/statfs refusés), a son propre compteur d'inodes : les fichiers du noteur ne
+        // décalent plus ceux du code soumis dans /box.
         assertThat(hostConfig.getTmpFs())
-                .containsOnlyKeys("/box", "/tmp", "/dev/shm", "/noteur")
-                .containsEntry("/noteur", "rw,nosuid,exec,mode=0700,size=153m,nr_inodes=4096")
+                .containsOnlyKeys("/box", "/tmp", "/dev/shm", "/opt/moodit/prive/noteur")
+                .containsEntry("/opt/moodit/prive/noteur",
+                        "rw,nosuid,exec,mode=0700,size=153m,nr_inodes=4096")
                 // nr_inodes : `size=` ne borne que les octets, pas le NOMBRE de fichiers, dont
                 // chacun coûte de la mémoire noyau comptée dans le cgroup.
                 .containsEntry("/box", "rw,nosuid,exec,size=614m,nr_inodes=32768")

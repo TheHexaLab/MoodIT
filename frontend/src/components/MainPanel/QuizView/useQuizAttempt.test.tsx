@@ -1473,8 +1473,9 @@ describe('réconciliation via polling de secours', () => {
     expect(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)).toBeNull();
   });
 
-  it('envoi d’origine daté dans le futur (horloge reculée) : ramené à maintenant, le verdict conclut', async () => {
-    // Sans ce recalage, `sentAt` futur écartait tous les verdicts (reçus « avant » l'envoi).
+  it('envoi d’origine daté dans le futur (horloge reculée) : borne désactivée, le verdict conclut', async () => {
+    // Sans ce recalage, `sentAt` futur écartait tous les verdicts (reçus « avant » l'envoi) : la
+    // borne de réception est désactivée (`sentAt` à 0), l'horodatage de l'envoi n'étant pas fiable.
     const future = Date.now() + 60 * 60_000;
     localStorage.setItem(
       `moodit:quiz-pending-submission:${QUIZ_ID}`,
@@ -1492,10 +1493,34 @@ describe('réconciliation via polling de secours', () => {
     );
     await waitFor(() => expect(result.current.reconciling).toBe(true));
     const marker = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
-    expect(marker.sentAt).toBeLessThanOrEqual(Date.now());
+    expect(marker.sentAt).toBe(0);
+    expect(marker.submittedAt).toBeLessThanOrEqual(Date.now());
     outcome = { quizId: QUIZ_ID, attemptId: 5, ok: false, receivedAt: Date.now() + 1 };
     rerender();
     await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+  });
+
+  it('envoi daté dans le futur, verdict reçu vue fermée AVANT le remontage : il conclut', async () => {
+    // Revue #246 : ramener l'envoi à l'instant du remontage écartait encore le vrai verdict, reçu
+    // après le recul d'horloge mais avant ce remontage (`receivedAt` < maintenant).
+    const future = Date.now() + 60 * 60_000;
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({ answers: {}, attemptsBefore: 1, knownAttemptIds: [1], submittedAt: future })
+    );
+    const outcome: AttemptOutcome = { quizId: QUIZ_ID, attemptId: 5, ok: false, receivedAt: Date.now() - 5_000 };
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [summary(1)]),
+        attemptOutcome: outcome,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+    expect(result.current.reconciling).toBe(false);
+    expect(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)).toBeNull();
   });
 
   it('409 « en_cours » sans id : un verdict reçu PENDANT le POST conclut l’attente', async () => {

@@ -1485,16 +1485,26 @@ describe('Dashboard — compléments', () => {
       );
       await openGlo();
       fireEvent.click(screen.getByText('Quiz intro'));
-      // Quiz 7 ouvert : le verdict de 8 arrive (fermé), puis celui de 7.
-      act(() => programsWs().onQuizAttemptFailed(8, 200));
-      act(() => programsWs().onQuizAttemptGraded(7, 100));
-      fireEvent.click(screen.getByText('Quiz deux'));
-      await waitFor(() => expect(screen.getByTestId('quiz-view').textContent).toBe('Quiz deux'));
+      // Quiz 7 ouvert : le verdict de 8 arrive (fermé) à T1, puis celui de 7.
+      // `receivedAt` est l'heure de RÉCEPTION WS, pas celle de la remise à la vue (ouverture à
+      // T2) : un verdict reçu avant un envoi dont l'id est inconnu doit rester écartable.
+      const T1 = 1_700_000_000_000;
+      const T2 = T1 + 60_000;
+      const now = vi.spyOn(Date, 'now').mockReturnValue(T1);
+      try {
+        act(() => programsWs().onQuizAttemptFailed(8, 200));
+        act(() => programsWs().onQuizAttemptGraded(7, 100));
+        now.mockReturnValue(T2);
+        fireEvent.click(screen.getByText('Quiz deux'));
+        await waitFor(() => expect(screen.getByTestId('quiz-view').textContent).toBe('Quiz deux'));
+      } finally {
+        now.mockRestore();
+      }
       expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
         quizId: 8,
         attemptId: 200,
         ok: false,
-        receivedAt: expect.any(Number),
+        receivedAt: T1,
       });
     });
 

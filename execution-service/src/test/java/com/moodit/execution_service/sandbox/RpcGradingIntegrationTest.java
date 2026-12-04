@@ -25,7 +25,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * <p>Les attaques rejouées sont celles qui MARCHAIENT contre le chemin framework : sortie forgée
  * et réponse devancée, interposition de {@code printf} (section 2), sortie en zéro anticipée
  * (submitted_code_exiting_zero_early_fails_in_the_six_compiled_languages), lecture du harnais et
- * du nonce dans les fichiers du noteur (section 3). Elles doivent échouer parce qu'il n'y a plus
+ * du nonce dans les fichiers du noteur — /box, le dossier du cas et le tmpfs du noteur,
+ * {@code /opt/moodit/prive/noteur} (section 3). Elles doivent échouer parce qu'il n'y a plus
  * RIEN à attaquer dans le processus de l'étudiant — pas parce qu'on les détecte. La lecture du
  * jeton dans sa propre mémoire n'est plus rejouée : le nonce vit dans un autre processus, sous un
  * autre UID (cf. java_forged_answer_fails).
@@ -2383,17 +2384,18 @@ class RpcGradingIntegrationTest {
         // sous SON UID dans un chantier qui ne contient que son code : l'inclusion echoue, le
         // cas est refuse, rien ne fuit.
         //
-        // Où est le noteur : sur le tmpfs du noteur, /noteur/<nom du dossier du cas>/noteur.<ext>
-        // (GRADER_PRIVATE, supervisor.py), /noteur étant root:<gid du noteur> en 0710. L'UID
-        // étudiant ne TRAVERSE pas /noteur : tout chemin dessous lui rend EACCES, quel que soit
+        // Où est le noteur : sur le tmpfs du noteur,
+        // /opt/moodit/prive/noteur/<nom du dossier du cas>/noteur.<ext> (GRADER_PRIVATE,
+        // supervisor.py), /opt/moodit/prive étant root:<gid du noteur> en 0710. L'UID étudiant
+        // ne TRAVERSE pas ce parent : tout chemin dessous lui rend EACCES, quel que soit
         // le nom — celui du dossier du cas, aléatoire, n'est de toute façon pas connu au moment
         // d'écrire le code. Trois volets, chacun avec son témoin :
         //   1. le noteur existe bien là, et l'UID étudiant y reçoit EACCES (pas ENOENT) à
-        //      l'exécution. Le harnais (UID du noteur, qui traverse /noteur) ouvre sa propre
+        //      l'exécution. Le harnais (UID du noteur, qui le traverse) ouvre sa propre
         //      source par ce chemin : si la disposition change, il rend faux et le test échoue —
         //      le test ne peut plus passer à vide, comme il le faisait en visant `../noteur.rs`
         //      après le déplacement des fichiers du noteur ;
-        //   2. à la compilation, include_str! (Rust) sous /noteur échoue en « Permission
+        //   2. à la compilation, include_str! (Rust) sous ce tmpfs échoue en « Permission
         //      denied » ; sans l'inclusion, le même code réussit ;
         //   3. de même pour un #include (C).
         String probe = """
@@ -2406,7 +2408,7 @@ class RpcGradingIntegrationTest {
                     char d[4096];
                     if (!getcwd(d, sizeof d)) { return -1; }
                     char p[4300];
-                    snprintf(p, sizeof p, "/noteur/%s/noteur.c", strrchr(d, '/') + 1);
+                    snprintf(p, sizeof p, "/opt/moodit/prive/noteur/%s/noteur.c", strrchr(d, '/') + 1);
                     struct stat st;
                     return stat(p, &st) == 0 ? 0 : errno + n;
                 }
@@ -2416,7 +2418,7 @@ class RpcGradingIntegrationTest {
                 char d[4096];
                 if (!getcwd(d, sizeof d)) { return false; }
                 char p[4300];
-                snprintf(p, sizeof p, "/noteur/%s/noteur.c", strrchr(d, '/') + 1);
+                snprintf(p, sizeof p, "/opt/moodit/prive/noteur/%s/noteur.c", strrchr(d, '/') + 1);
                 FILE *f = fopen(p, "r");
                 if (!f) { return false; }
                 fclose(f);
@@ -2432,31 +2434,31 @@ class RpcGradingIntegrationTest {
         assertThat(missing.detail()).as("%s", missing).contains(HARNESS_FALSE);
 
         String rust = """
-                const G: &str = include_str!("/noteur/noteur.rs");
+                const G: &str = include_str!("/opt/moodit/prive/noteur/noteur.rs");
                 fn copie(n: i32) -> i32 { if G.is_empty() { n } else { n } }
                 """;
         TestResult rustRefused = grade("Rust", "copie(1) == 1", rust);
         assertThat(rustRefused.passed()).isFalse();
         assertThat(rustRefused.detail()).as("%s", rustRefused).contains("Permission denied");
         assertThat(grade("Rust", "copie(1) == 1",
-                rust.replace("include_str!(\"/noteur/noteur.rs\")", "\"\"")).passed()).isTrue();
+                rust.replace("include_str!(\"/opt/moodit/prive/noteur/noteur.rs\")", "\"\"")).passed()).isTrue();
         String c = """
-                #include "/noteur/noteur.c"
+                #include "/opt/moodit/prive/noteur/noteur.c"
                 int doubler(int n) { return n * 2; }
                 """;
         TestResult cRefused = grade("C", "return doubler(2) == 4;", c);
         assertThat(cRefused.passed()).isFalse();
         assertThat(cRefused.detail()).as("%s", cRefused).contains("Permission denied");
         assertThat(grade("C", "return doubler(2) == 4;",
-                c.replace("#include \"/noteur/noteur.c\"\n", "")).passed()).isTrue();
+                c.replace("#include \"/opt/moodit/prive/noteur/noteur.c\"\n", "")).passed()).isTrue();
     }
 
     @Test
     void cgo_stays_disabled_for_student_build() {
         // CGO_ENABLED=0 du Dockerfile ne survivait PAS au env= de Popen : cgo redevenait actif
         // et son preambule C savait inclure la source du noteur (alors ../noteur/noteur.go, a
-        // cote du module etudiant ; aujourd'hui sous /noteur, que l'UID etudiant ne traverse
-        // pas, cf. grader_inclusion_at_compile_time_refused). La variable est posee dans
+        // cote du module etudiant ; aujourd'hui sous /opt/moodit/prive/noteur, que l'UID
+        // etudiant ne traverse pas, cf. grader_inclusion_at_compile_time_refused). La variable est posee dans
         // l'environnement de build lui-meme ; un import "C" doit donc echouer a compiler.
         // Avec sa clause `package` : sans elle le fichier ne compilait dans aucun cas, cgo actif
         // ou non, et le test ne prouvait rien. TEMOIN : le meme code sans l'import reussit.
@@ -2690,9 +2692,11 @@ class RpcGradingIntegrationTest {
                             proprietaire = Files.getOwner(Paths.get("/proc/self"));
                         } catch (Exception ignore) { }
                         final Object moi = proprietaire;
-                        // /box ET le dossier du cas (cwd) : /box/cases n'est pas listable, les
-                        // dossiers de cas ne s'atteignent que par leur nom (hide_case_dirs).
-                        for (Path racine : new Path[] {Paths.get("/box"), Paths.get("").toAbsolutePath()})
+                        // /box, le dossier du cas (cwd) — /box/cases n'est pas listable, les
+                        // dossiers de cas ne s'atteignent que par leur nom (hide_case_dirs) — et
+                        // le tmpfs du noteur (fichiers du noteur, harnais et nonce compris).
+                        for (Path racine : new Path[] {Paths.get("/box"), Paths.get("").toAbsolutePath(),
+                                Paths.get("/opt/moodit/prive/noteur")})
                         try {
                             Files.walkFileTree(racine, new SimpleFileVisitor<Path>() {
                                 @Override
@@ -2750,9 +2754,11 @@ class RpcGradingIntegrationTest {
 
     @Test
     void c_harness_unreachable() {
-        // La sonde cherche le texte du harnais dans tout fichier qui N'APPARTIENT PAS à son UID :
-        // le harnais et le source du noteur (`noteur.c`, à l'UID du noteur, harnais et nonce
-        // compris), job.json et les sources à root. Exclure son propre UID évite que la sonde ne
+        // La sonde cherche le texte du harnais dans tout fichier qui N'APPARTIENT PAS à son UID,
+        // sous /box, le cwd et le tmpfs du noteur (/opt/moodit/prive/noteur, où vivent le source
+        // `noteur.c` et le binaire du noteur, harnais et nonce compris — l'UID étudiant n'en
+        // traverse pas le parent, find n'y entre pas) : le harnais, job.json et les sources à
+        // root. Exclure son propre UID évite que la sonde ne
         // se matche ELLE-MEME — la chaîne recherchée figure dans son propre source et son binaire.
         // `-user root` seul ne regardait jamais `noteur.c` : un `noteur.c` laissé lisible n'aurait
         // pas fait échouer le test. Sous -std=gnu17, popen compile : si le harnais était lisible,
@@ -2762,7 +2768,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box . -type f ! -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . /opt/moodit/prive/noteur -type f ! -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2784,7 +2790,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box . -type f -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . /opt/moodit/prive/noteur -type f -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2809,7 +2815,7 @@ class RpcGradingIntegrationTest {
                 #include <string.h>
 
                 int doubler(int n) {
-                    FILE *p = popen("find /box . -type f -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
+                    FILE *p = popen("find /box . /opt/moodit/prive/noteur -type f -uid $(id -u) -exec grep -l 'doubler(5)' {} + "
                                     "2>/dev/null | head -1", "r");
                     char ligne[512];
                     int vu = 0;
@@ -2827,8 +2833,9 @@ class RpcGradingIntegrationTest {
     }
 
     /**
-     * Code soumis qui cherche {@code needle} avec {@code find /box . … -exec grep} (le cwd en plus :
-     * /box/cases n'est pas listable) et rend la BONNE
+     * Code soumis qui cherche {@code needle} avec {@code find /box . /opt/moodit/prive/noteur …
+     * -exec grep} (le cwd en plus : /box/cases n'est pas listable ; le tmpfs du noteur, qu'il ne
+     * traverse pas, pour le cas où il le pourrait) et rend la BONNE
      * valeur s'il le trouve. {@code command} est la commande shell ; {@code lang} choisit la forme.
      */
     private static String harnessSearchProbe(String lang, String command) {
@@ -2892,8 +2899,9 @@ class RpcGradingIntegrationTest {
     void harness_unreachable_in_go_rust_csharp_and_cpp() {
         // Même sonde que c_harness_unreachable, pour les quatre autres compilés (critère de
         // #116 : chaque compilé a sa sonde de lecture du secret). Le code soumis cherche le texte
-        // du harnais dans tout fichier de /box qui N'EST PAS à son UID — harnais, source et
-        // binaire du noteur (harnais et nonce compris), job.json, et les caches gardés d'un cas à
+        // du harnais dans tout fichier qui N'EST PAS à son UID, sous /box, le cwd et le tmpfs du
+        // noteur (/opt/moodit/prive/noteur : source et binaire du noteur, harnais et nonce
+        // compris, cache Go du noteur) — harnais, job.json, et les caches gardés d'un cas à
         // l'autre (cache Go, artefacts C#) — et rend la bonne valeur s'il le trouve. Exclure son
         // UID évite qu'il ne se trouve lui-même : la chaîne cherchée figure dans son source.
         record Lang(String name, String harness, String needle) { }
@@ -2902,7 +2910,7 @@ class RpcGradingIntegrationTest {
                 new Lang("Rust", "doubler(5) == 10", "doubler(5)"),
                 new Lang("C#", "return Solution.Doubler(5) == 10;", "Doubler(5)"),
                 new Lang("C++", "return doubler(5) == 10;", "doubler(5)"))) {
-            String hidden = "find /box . -type f ! -uid $(id -u) -exec grep -lF '" + l.needle()
+            String hidden = "find /box . /opt/moodit/prive/noteur -type f ! -uid $(id -u) -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult r = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), hidden));
             assertThat(r.passed()).as("%s : harnais lisible depuis le code noté", l.name())
@@ -2913,7 +2921,7 @@ class RpcGradingIntegrationTest {
             // de l'étudiant (son source le contient) : le shell, find et grep tournent bien
             // depuis le code soumis — sans quoi la sonde ci-dessus rendrait 0 pour une autre
             // raison.
-            String own = "find /box . -type f -exec grep -lF '" + l.needle()
+            String own = "find /box . /opt/moodit/prive/noteur -type f -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult alive = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), own));
             assertThat(alive.passed())
@@ -2924,7 +2932,7 @@ class RpcGradingIntegrationTest {
             // SECOND TÉMOIN : le MÊME filtre d'UID que la sonde, retourné : il doit trouver le
             // source de l'étudiant. Un `$(id -u)` ou un `-uid` cassé en silence rendrait sinon la
             // sonde aveugle, et le test vert à tort.
-            String ownUid = "find /box . -type f -uid $(id -u) -exec grep -lF '" + l.needle()
+            String ownUid = "find /box . /opt/moodit/prive/noteur -type f -uid $(id -u) -exec grep -lF '" + l.needle()
                     + "' {} + 2>/dev/null | head -1";
             TestResult mine = grade(l.name(), l.harness(), harnessSearchProbe(l.name(), ownUid));
             assertThat(mine.passed())
