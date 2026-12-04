@@ -368,6 +368,76 @@ class QuizGradingListenerTest {
   }
 
   @Test
+  @DisplayName("ThreadPoolTaskExecutor ACTIF saturé (bean d'AsyncConfig) qui refuse un envoi → abandon de la tentative")
+  void saturatedActiveTaskExecutor_rejects_abandonsAttempt() throws Exception {
+    // Pool du code tel que construit en production, réduit à un fil et sans file d'attente : une
+    // fois son fil occupé, tout nouvel envoi est refusé alors que le pool est bien en marche.
+    org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor saturated =
+        (org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor)
+            new com.moodit.core_service.AsyncConfig().quizCodeExecutor(1, 0);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      saturated.execute(() -> {
+        started.countDown();
+        try {
+          release.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+      QuizGradingListener full = new QuizGradingListener(quizService, quickExecutor, saturated);
+
+      full.onAttemptSubmitted(new AttemptSubmittedEvent(14, true));
+
+      // Refus d'un pool actif = file pleine : la tentative est abandonnée, pas laissée pending.
+      verify(quizService)
+          .abandonGrading(org.mockito.ArgumentMatchers.eq(14), any(TaskRejectedException.class));
+      verify(quizService, never()).gradeAttempt(any());
+    } finally {
+      release.countDown();
+      saturated.shutdown();
+      assertThat(saturated.getThreadPoolExecutor().awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
+  @DisplayName("ExecutorService ACTIF à file bornée saturé qui refuse un envoi → abandon de la tentative")
+  void saturatedActiveExecutorService_rejects_abandonsAttempt() throws Exception {
+    // Un fil, aucune file (SynchronousQueue) : le second envoi est refusé par un pool en marche.
+    java.util.concurrent.ThreadPoolExecutor saturated =
+        new java.util.concurrent.ThreadPoolExecutor(
+            1, 1, 0, TimeUnit.SECONDS, new java.util.concurrent.SynchronousQueue<>());
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      saturated.execute(() -> {
+        started.countDown();
+        try {
+          release.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+      QuizGradingListener full = new QuizGradingListener(quizService, saturated, codeExecutor);
+
+      full.onAttemptSubmitted(new AttemptSubmittedEvent(15, false));
+
+      verify(quizService)
+          .abandonGrading(
+              org.mockito.ArgumentMatchers.eq(15),
+              any(java.util.concurrent.RejectedExecutionException.class));
+      verify(quizService, never()).gradeAttempt(any());
+    } finally {
+      release.countDown();
+      saturated.shutdown();
+      assertThat(saturated.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+  }
+
+  @Test
   @DisplayName("Correction terminée → la même tentative peut repartir (relance de l'enseignant)")
   void dispatchAgain_afterCompletion_runs() {
     listener.onAttemptSubmitted(new AttemptSubmittedEvent(6, false));

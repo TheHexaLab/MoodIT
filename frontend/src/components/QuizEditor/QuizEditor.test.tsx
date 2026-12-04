@@ -575,6 +575,11 @@ describe('QuizEditor — réordonnancement (échec de persistance)', () => {
     // …et l'ordre a été REVERTÉ (dernier commit vers la sidebar = ordre initial [1, 2]).
     const lastCommit = onQuizzesChange.mock.calls.at(-1)?.[0] as Quiz[];
     expect(lastCommit.map((q) => q.id)).toEqual([1, 2]);
+    // …et la liste affichée aussi.
+    const ids = [...document.querySelectorAll('[data-reorder-id]')].map((el) =>
+      el.getAttribute('data-reorder-id')
+    );
+    expect(ids).toEqual(['1', '2']);
   });
 });
 
@@ -1104,10 +1109,9 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
   });
 
   it('crayon puis suppression confirmée, détail arrivé après : le quiz supprimé ne revient pas', async () => {
-    // Revue #246 : le détail réinsérait A dans la liste et ouvrait son formulaire ; « Enregistrer »
-    // faisait alors un PUT sur un quiz supprimé.
-    const onUpdateQuiz = vi.fn(async (_id: number, quiz: Quiz) => quiz);
-    const { onDeleteQuiz, resolveDetail } = renderWithSlowDetail({ onUpdateQuiz });
+    // Revue #246 : le détail réinsérait A dans la liste et ouvrait son formulaire (d'où un
+    // « Enregistrer » sur un quiz supprimé). On vérifie que ni A ni son formulaire ne reviennent.
+    const { onDeleteQuiz, resolveDetail } = renderWithSlowDetail();
     fireEvent.click(screen.getByLabelText(listT.editAria('A')));
     fireEvent.click(screen.getByLabelText(listT.deleteAria('A')));
     fireEvent.click(screen.getByText('Supprimer'));
@@ -1118,7 +1122,8 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
     expect(screen.queryByText('A')).toBeNull();
     expect(screen.getByText('B')).toBeTruthy();
-    expect(onUpdateQuiz).not.toHaveBeenCalled();
+    // Aucun formulaire ouvert : pas de bouton « Enregistrer » à cliquer.
+    expect(screen.queryByText(formT.save)).toBeNull();
   });
 
   it('confirmation de suppression annulée : le crayon est libre et rouvre le quiz', async () => {
@@ -1157,6 +1162,80 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
       el.getAttribute('data-reorder-id')
     );
     expect(ids).toEqual(['2', '1']);
+  });
+
+  /**
+   * Crayon de A (détail en vol), réordre [2, 1] (PATCH en vol), détail arrivé (formulaire de A
+   * avec sa question), puis PATCH refusé. Revue #246 : le retour arrière remettait la liste
+   * capturée au réordre (méta seulement) et effaçait les questions du quiz ouvert.
+   */
+  async function openThenRejectReorder(onUpdateQuiz = vi.fn(async (_id: number, quiz: Quiz) => quiz)) {
+    let rejectReorder: (e: Error) => void = () => {};
+    const onReorderQuizzes = vi.fn(
+      () => new Promise<void>((_res, rej) => (rejectReorder = rej))
+    );
+    const utils = renderWithSlowDetail({ onReorderQuizzes, onUpdateQuiz });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    dragRow('1', '2');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    await utils.resolveDetail();
+    expect(await screen.findByText(editorT.editQuizTitle)).toBeTruthy();
+    expect(screen.getByText('Énoncé de A')).toBeTruthy();
+    await act(async () => rejectReorder(new Error('403')));
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    return { ...utils, onUpdateQuiz };
+  }
+
+  it('réordre refusé après l’arrivée du détail : le formulaire garde ses questions et les enregistre', async () => {
+    const { onUpdateQuiz, onQuizzesChange } = await openThenRejectReorder();
+    expect(screen.getByText('Énoncé de A')).toBeTruthy();
+    // Sidebar : ordre initial, sans la copie de travail du formulaire.
+    const lastCommit = onQuizzesChange.mock.calls.at(-1)?.[0] as Quiz[];
+    expect(lastCommit.map((q) => q.id)).toEqual([1, 2]);
+    expect(lastCommit[0].questions ?? []).toEqual([]);
+    fireEvent.click(screen.getByText(formT.save));
+    await waitFor(() => expect(onUpdateQuiz).toHaveBeenCalled());
+    expect(onUpdateQuiz.mock.calls[0][1].questions!.map((q) => q.id)).toEqual([7]);
+  });
+
+  it('réordre refusé après l’arrivée du détail : « Annuler » rend l’ordre initial', async () => {
+    await openThenRejectReorder();
+    fireEvent.click(screen.getByText(formT.cancel));
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    const ids = [...document.querySelectorAll('[data-reorder-id]')].map((el) =>
+      el.getAttribute('data-reorder-id')
+    );
+    expect(ids).toEqual(['1', '2']);
+  });
+
+  it('détail en échec, suppression puis réordre refusé : la sidebar ne reçoit pas le quiz supprimé', async () => {
+    // L'instantané « Annuler » pris au clic restait en place après un détail en échec ; le retour
+    // arrière d'un réordre refusé le remontait à la sidebar, quiz supprimé depuis compris.
+    const onReorderQuizzes = vi.fn().mockRejectedValue(new Error('403'));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [
+        makeQuiz({ id: 1, title: 'A' }),
+        makeQuiz({ id: 2, title: 'B' }),
+        makeQuiz({ id: 3, title: 'C' }),
+      ],
+      handlers: {
+        onFetchQuiz: vi.fn().mockRejectedValue(new Error('503')),
+        onDeleteQuiz: vi.fn(async () => {}),
+        onReorderQuizzes,
+      },
+      onQuizzesChange,
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    expect(await screen.findByText(editorT.loadError)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('B')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(screen.queryByText('B')).toBeNull());
+    dragRow('3', '1');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [3, 1]));
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    const lastCommit = onQuizzesChange.mock.calls.at(-1)?.[0] as Quiz[];
+    expect(lastCommit.map((q) => q.id)).toEqual([1, 3]);
   });
 
   it('deux nouvelles questions reçoivent des identifiants distincts (aucune n’écrase l’autre)', async () => {

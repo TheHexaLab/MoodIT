@@ -128,12 +128,13 @@ class ExitState:
     `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost) : c'est alors le HARNAIS
     qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit.
     `grader_lost` est posé quand la perte a eu lieu sur le tmpfs du NOTEUR (GRADER_PRIVATE) :
-    ENOSPC/EDQUOT sur ses sorties de compilation, sur `grader.err` ou sur une de ses sources
-    (write_private), compilation du noteur en échec sur ce tmpfs saturé
-    (note_grader_build_saturation), ou noteur sorti en 0 sans que son nonce paraisse sur
-    `grader.err` sous le plafond (note_grader_output_lost). Seuls root et le
-    noteur écrivent sur ce tmpfs : c'est une panne de PLATEFORME, cause « interrompu »
-    (cf. note_grader_fs_full). Le verdict, lui, ne passe pas par les pompes : il est le nonce
+    ENOSPC/EDQUOT sur ses sorties de compilation ou sur `grader.err`, compilation du noteur
+    en échec sur ce tmpfs saturé (note_grader_build_saturation), ou noteur sorti en 0 sans
+    que son nonce paraisse sur `grader.err` sous le plafond (note_grader_output_lost). Seuls
+    root et le noteur écrivent sur ce tmpfs : c'est une panne de PLATEFORME, cause
+    « interrompu » (cf. note_grader_fs_full). L'écriture d'une de ses SOURCES (write_private)
+    ne pose pas cet état : elle lève une OSError portant son chemin, que exception_cause rend
+    « interrompu » dans la boucle de main. Le verdict, lui, ne passe pas par les pompes : il est le nonce
     sur `grader.err`, fichier que seul le noteur écrit. Sans ces états, un cas tombé sur un
     tmpfs plein sortait « Le harnais a renvoyé faux » — et, sur un canari, en accusation de
     falsification pour une simple saturation.

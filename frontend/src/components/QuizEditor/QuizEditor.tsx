@@ -73,6 +73,24 @@ type Pending =
   | { kind: 'question'; quizId: number; id: number };
 
 /**
+ * Remet `list` dans l'ordre d'ids `ids` (retour arrière d'un réordre refusé) en gardant ses
+ * PROPRES entrées : un quiz complet chargé entre-temps (détail du formulaire, avec ses questions)
+ * n'est pas remplacé par la version de la liste. Un quiz retiré entre-temps reste absent ; un quiz
+ * ajouté entre-temps (absent de `ids`) garde sa place relative, après ceux de `ids`.
+ */
+function restoreQuizOrder(list: Quiz[], ids: number[]): Quiz[] {
+  const byId = new Map(list.map((q) => [q.id, q]));
+  const known = new Set(ids);
+  return [
+    ...ids.flatMap((id) => {
+      const q = byId.get(id);
+      return q ? [q] : [];
+    }),
+    ...list.filter((q) => !known.has(q.id)),
+  ];
+}
+
+/**
  * Orchestrateur de l'éditeur de quiz (enseignant) : empile les popups
  * liste → formulaire de quiz → éditeur de question (+ harnais) et les
  * confirmations de suppression. Conserve une copie de travail des quiz pour que
@@ -225,7 +243,10 @@ export function QuizEditor({
     setError(null);
     setLoadFailedQuiz(null);
     setDirty(false); // nouvelle session d'édition : rien de modifié encore
-    snapshotRef.current = quizzes; // état à restaurer si « Annuler »
+    // Instantané « Annuler » : pris seulement quand le formulaire s'ouvre (ici sans chargement,
+    // plus bas à l'arrivée du détail). Pris au clic, il restait en place après un détail en échec
+    // ou abandonné, et le retour arrière d'un réordre l'aurait remonté à la sidebar (périmé).
+    if (!handlers.onFetchQuiz) snapshotRef.current = quizzes;
     // AUCUN cache : on refetch le détail (questions) du quiz à CHAQUE ouverture.
     let full = quiz;
     if (handlers.onFetchQuiz) {
@@ -254,8 +275,8 @@ export function QuizEditor({
       // la pastille) y laisserait des données périmées.
       if (!stillOpening()) return;
       invalidateListRead();
-      // Instantané repris sur la liste ACTUELLE : pendant le chargement, la liste a pu changer
-      // (réordre des quiz) ; celui pris au clic l'aurait défait à l'« Annuler ».
+      // Instantané pris sur la liste ACTUELLE : pendant le chargement, la liste a pu changer
+      // (réordre des quiz) ; un instantané pris au clic l'aurait défait à l'« Annuler ».
       snapshotRef.current = quizzesRef.current;
       upsertQuiz(full);
     }
@@ -289,8 +310,10 @@ export function QuizEditor({
   }
 
   function reorderQuizzes(quizIds: number[]) {
-    // Ordre AVANT réordre : sert à ANNULER l'affichage optimiste si la persistance échoue.
-    const prev = quizzes;
+    // Ordre AVANT réordre (ids seulement) : sert à ANNULER l'affichage optimiste si la persistance
+    // échoue. Pas la liste elle-même : ses entrées (méta seulement) écraseraient un quiz complet
+    // chargé pendant le PATCH (crayon), et « Enregistrer » enverrait alors un quiz sans questions.
+    const prevIds = quizzes.map((q) => q.id);
     const next = quizIds.map((id) => quizzes.find((q) => q.id === id)!).filter(Boolean);
     setQuizzes(next);
     onQuizzesChange?.(next); // commit optimiste : la sidebar reflète le nouvel ordre
@@ -301,8 +324,14 @@ export function QuizEditor({
       } catch {
         // Échec (ex. 403 : pas les droits) : on REVIENT à l'ordre précédent (liste + sidebar) et
         // on remonte l'erreur en POPUP, plutôt que de laisser un réordre fantôme non persisté.
-        setQuizzes(prev);
-        onQuizzesChange?.(prev);
+        // Seul l'ORDRE revient, sur l'état COURANT (cf. restoreQuizOrder) ; l'instantané
+        // « Annuler » d'un formulaire ouvert entre-temps aussi, sinon il rétablirait l'ordre refusé.
+        setQuizzes((list) => restoreQuizOrder(list, prevIds));
+        if (snapshotRef.current) snapshotRef.current = restoreQuizOrder(snapshotRef.current, prevIds);
+        // Sidebar : l'état enregistré, pas la copie de travail. Formulaire ouvert (instantané non
+        // nul seulement pendant une session d'édition), c'est l'instantané : sans le brouillon d'un
+        // quiz en création ni les questions modifiées en mémoire. Sinon, la liste courante.
+        onQuizzesChange?.(snapshotRef.current ?? restoreQuizOrder(quizzesRef.current, prevIds));
         setError(t.reorderError);
       }
     })();

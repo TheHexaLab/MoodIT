@@ -36,6 +36,23 @@ _GRADER_FS = tempfile.mkdtemp(prefix="noteur-")
 supervisor.GRADER_PRIVATE = _GRADER_FS
 atexit.register(shutil.rmtree, _GRADER_FS, ignore_errors=True)
 
+# Ce dossier est sur le DISQUE de la machine : un échec de compilation du noteur ou d'une sonde
+# des noms réservés (note_grader_build_saturation) y lisait le vrai statvfs, et un /tmp btrfs
+# (f_favail=0) ou presque plein faisait tomber ces tests en ToolAborted. Hors de
+# GraderFsSaturationTest, qui rétablit la vraie fonction et simule statvfs, le tmpfs du noteur
+# n'est donc jamais saturé.
+# Simple setattr, et non un patcher démarré : des tests appellent mock.patch.stopall, qui
+# l'aurait arrêté pour tous les tests suivants.
+_REAL_GRADER_FS_EXHAUSTED = supervisor.grader_fs_exhausted
+
+
+def setUpModule():
+    supervisor.grader_fs_exhausted = lambda: False
+
+
+def tearDownModule():
+    supervisor.grader_fs_exhausted = _REAL_GRADER_FS_EXHAUSTED
+
 
 def outcome(passed, ran=True, timed_out=False, skipped=False):
     return supervisor.CaseOutcome(passed, None, ran=ran, timed_out=timed_out, skipped=skipped)
@@ -3572,6 +3589,11 @@ class GraderFsSaturationTest(unittest.TestCase):
         patcher = unittest.mock.patch.object(supervisor, "GRADER_PRIVATE", self.fs)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # La vraie fonction (cf. setUpModule) : ces tests simulent statvfs eux-mêmes.
+        real = unittest.mock.patch.object(supervisor, "grader_fs_exhausted",
+                                          _REAL_GRADER_FS_EXHAUSTED)
+        real.start()
+        self.addCleanup(real.stop)
         saved_state, saved_events = supervisor.EXIT_STATE, list(supervisor.EVENTS)
         self.addCleanup(setattr, supervisor, "EXIT_STATE", saved_state)
         self.addCleanup(lambda: supervisor.EVENTS.__setitem__(slice(None), saved_events))
@@ -3647,11 +3669,33 @@ class GraderFsSaturationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as box:
             error = self.write_private_error(os.path.join(box, "x.c"))
             self.assertEqual("environnement", supervisor.exception_cause(error))
-        # Une OSError qui porte déjà son chemin (ouverture : EACCES…) n'est pas réécrite.
+        # L'ouverture (os.open, hors du try) lève déjà avec son chemin : rien à relever.
         missing = os.path.join(self.fs, "absent", "noteur.c")
         with self.assertRaises(OSError) as raised:
             supervisor.write_private(missing, "x")
         self.assertEqual(missing, raised.exception.filename)
+        self.assertIsNone(raised.exception.__cause__)
+        # Une OSError de l'ÉCRITURE qui porte déjà un chemin n'est pas réécrite : relevée telle
+        # quelle, sans chaînage (branche `e.filename is not None` de write_private).
+        class PathedFile:
+            def __init__(self, fd, *args, **kwargs):
+                self.fd = fd
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                os.close(self.fd)
+                return False
+
+            def write(self, text):
+                raise OSError(errno.EACCES, "Permission denied", "autre")
+
+        with unittest.mock.patch.object(supervisor.os, "fdopen", PathedFile):
+            with self.assertRaises(OSError) as raised:
+                supervisor.write_private(source, "x")
+        self.assertEqual("autre", raised.exception.filename)
+        self.assertEqual(errno.EACCES, raised.exception.errno)
         self.assertIsNone(raised.exception.__cause__)
         self.assertEqual("interrompu", supervisor.exception_cause(
             self.full(os.path.join(self.fs, "cas", "noteur.c"))))

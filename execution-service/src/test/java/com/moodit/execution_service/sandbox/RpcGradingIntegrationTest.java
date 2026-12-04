@@ -3246,7 +3246,8 @@ class RpcGradingIntegrationTest {
         TestResult withoutApi = grade("Java", "return true;",
                 "public class Solution { private static int cache = 1; }");
         assertThat(withoutApi.passed()).isFalse();
-        assertThat(withoutApi.detail()).isNotEmpty();
+        // Motif EXACT du superviseur : le code soumis n'expose rien d'appelable.
+        assertThat(withoutApi.detail()).contains("Aucune méthode statique ni objet exploitable");
 
         TestResult brokenCode = grade("Rust", "doubler(5) == 10", "fn doubler(n: i32) -> i32 { n *");
         assertThat(brokenCode.passed()).isFalse();

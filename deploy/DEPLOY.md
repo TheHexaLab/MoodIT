@@ -673,7 +673,8 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
     plafond »). Le second est « indisponible » et ne compte pas. Un runner mort sans verdict
     (muet ou illisible) après avoir pris en charge le code soumis compte aussi, comme une
     notation compilée « incomplète » (erreur interne du superviseur en traitant le code
-    soumis). Des canaris
+    soumis, ou cas interrompu par la plateforme : outil du noteur expiré ou tué, tmpfs du
+    noteur saturé). Des canaris
     incohérents (falsification) l'emportent toujours : jamais de 502 dans ce cas. `EXEC_INTERPRETED_BUDGET_MS` est lue par execution-service **et**
   par core-service (son miroir de délai de lecture, cf. #216) : elle vient du `.env` commun, et
   la changer pour un seul des deux ferait abandonner des corrections encore en cours.
