@@ -8,7 +8,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  *   - l’URL / la méthode / le corps appelés,
  *   - le MAPPING des réponses (toQuiz / toQuizMeta, forums, votes…),
  *   - les chemins d’erreur (res.ok=false → throw),
- *   - le cas 202 (submitQuiz → { attemptId }) et 409 (établissement → DUPLICATE_DOMAIN).
+ *   - le cas 202 (submitQuiz → { attemptId }) et 409 (établissement → DUPLICATE_DOMAIN),
+ *   - les trois 409 de submitQuiz : « en_cours » (→ SubmissionInProgressError, attemptId
+ *     numérique seulement), « relance » et « déjà soumis » (→ SubmissionRejectedError), puis
+ *     ses 400 (refus métier de core) et 413 (limite du gateway),
+ *   - fetchAttemptStatus (pending / done / review, 404 → gone), fetchReviewAttempts et
+ *     regradeAttempt (tentatives à revoir par l’enseignant).
  */
 
 // Mock du helper réseau : chaque test contrôle la Response renvoyée.
@@ -400,6 +405,22 @@ describe('submitQuiz', () => {
     expect((error as SubmissionInProgressError).attemptId).toBe(6);
   });
 
+  it.each([
+    ['chaîne', '"6"'],
+    ['null', 'null'],
+  ])('409 « en_cours » avec attemptId non numérique (%s) → SubmissionInProgressError sans id', async (_kind, raw) => {
+    // Un id mal typé ne doit pas passer pour celui de la tentative en correction : l'attente
+    // retombe alors sur sa reconnaissance sans id.
+    mockedApiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      text: async () => `{"cause":"en_cours","message":"…","attemptId":${raw}}`,
+    } as Response);
+    const error = await submitQuiz({ quizId: 5, answers: [] }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SubmissionInProgressError);
+    expect((error as SubmissionInProgressError).attemptId).toBeUndefined();
+  });
+
   it('409 JSON de cause « en_cours » (correction déjà en cours) → SubmissionInProgressError', async () => {
     mockedApiFetch.mockResolvedValueOnce({
       ok: false,
@@ -670,7 +691,7 @@ describe('updateQuiz', () => {
   });
 });
 
-describe('createQuiz / updateQuiz — refus métier (400)', () => {
+describe('createQuiz / updateQuiz — refus métier (400, 413)', () => {
   const save = [
     ['createQuiz', () => createQuiz(9, {} as never), 'Échec création du quiz'],
     ['updateQuiz', () => updateQuiz(5, {} as never), 'Échec modification du quiz'],

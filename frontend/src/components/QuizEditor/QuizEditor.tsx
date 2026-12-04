@@ -90,6 +90,17 @@ function restoreQuizOrder(list: Quiz[], ids: number[]): Quiz[] {
   ];
 }
 
+/** Insère/remplace un quiz dans une liste (pur) — réutilisé par l'état ET la notif parent. */
+function upsertInList(list: Quiz[], quiz: Quiz): Quiz[] {
+  const i = list.findIndex((q) => q.id === quiz.id);
+  if (i < 0) return [...list, quiz];
+  const next = [...list];
+  // Le détail d'édition et la réponse d'enregistrement ne portent pas le compteur « à revoir »
+  // (#116), propre à la liste : on garde celui de l'entrée remplacée.
+  next[i] = { reviewAttemptCount: list[i].reviewAttemptCount, ...quiz };
+  return next;
+}
+
 /**
  * Orchestrateur de l'éditeur de quiz (enseignant) : empile les popups
  * liste → formulaire de quiz → éditeur de question (+ harnais) et les
@@ -118,27 +129,33 @@ export function QuizEditor({
   const [view, setView] = useState<View>({ kind: 'list' });
   // Vue courante lue par les rappels asynchrones (réponse d'une relance arrivée après un retour).
   const viewRef = useRef(view);
-  // Liste courante lue au retour du détail d'un quiz (instantané « Annuler », cf. openEdit).
-  const quizzesRef = useRef(quizzes);
   useEffect(() => {
     viewRef.current = view;
-    quizzesRef.current = quizzes;
   });
+  // Liste COURANTE des quiz, en avance sur l'état tant que le rendu n'a pas eu lieu. Écrite
+  // UNIQUEMENT par applyQuizzes (jamais recopiée depuis l'état dans un effet : un effet en retard
+  // y remettrait la liste d'un rendu antérieur, effaçant une écriture faite entre-temps).
+  const quizzesRef = useRef(quizzes);
   /**
-   * Applique `change` à la liste COURANTE (pas à celle capturée au clic) et renvoie le résultat,
-   * pour que la sidebar reçoive exactement ce qu'affiche l'éditeur. Sert aux suites asynchrones
-   * (enregistrement, suppression, retour arrière d'un réordre) : partir de la liste capturée avant
-   * l'`await` écrasait ce qu'une autre suite avait fait entre-temps (ex. l'ordre rétabli après un
-   * réordre refusé). La ref est mise à jour tout de suite : deux suites qui se suivent sans rendu
-   * entre elles voient chacune le résultat de l'autre. Calcul hors updater `setState` (StrictMode
-   * l'appellerait deux fois), l'appelant émet ensuite la sidebar.
+   * SEUL chemin d'écriture de la liste des quiz : applique `change` à la liste COURANTE (la ref,
+   * pas l'état du dernier rendu ni une liste capturée avant un `await`), met la ref ET l'état à
+   * jour ensemble, et renvoie le résultat (pour que la sidebar reçoive exactement ce qu'affiche
+   * l'éditeur). Toute écriture passe par ici : deux suites asynchrones du même lot, sans rendu
+   * entre elles (détail d'un quiz puis réordre refusé, compteur « à revoir » puis retour arrière,
+   * lecture de liste puis réordre…), voient chacune le résultat de l'autre. Une seule écriture
+   * hors de ce chemin (`setQuizzes(prev => …)` ou partir de `quizzes`) suffit à faire perdre une
+   * mise à jour — jusqu'à un quiz sans ses questions, que « Enregistrer » viderait au serveur.
+   * Calcul hors updater `setState` (StrictMode l'appellerait deux fois). Stable (ne lit que la
+   * ref et le setter), donc utilisable dans un effet.
    */
-  const applyQuizzes = (change: (list: Quiz[]) => Quiz[]): Quiz[] => {
+  const applyQuizzes = useCallback((change: (list: Quiz[]) => Quiz[]): Quiz[] => {
     const next = change(quizzesRef.current);
     quizzesRef.current = next;
     setQuizzes(next);
     return next;
-  };
+  }, []);
+  /** Quiz `id` dans la liste COURANTE (la ref) : pour les gestionnaires, jamais pendant le rendu. */
+  const currentQuiz = (id: number) => quizzesRef.current.find((q) => q.id === id);
   // Quiz dont le détail est en cours de chargement (clic sur le crayon) : pilote le
   // spinner du crayon dans la liste, le temps de `onFetchQuiz`.
   const [openingQuizId, setOpeningQuizId] = useState<number | null>(null);
@@ -208,18 +225,15 @@ export function QuizEditor({
           // affiché, déjà remonté à la sidebar, et l'ordre confirmé rétabli en cas de refus.
           // Dans ce cas on prend le contenu lu (méta, compteurs « à revoir ») dans l'ordre
           // courant ; la réponse du PATCH (ou du suivant) dira l'ordre retenu.
-          // Dans les deux cas, la ref suit la liste lue tout de suite (cf. applyQuizzes) : une
-          // suite asynchrone du même lot (PATCH refusé, suppression, création) repartirait sinon
-          // de la liste d'avant la lecture et effacerait le contenu lu.
+          // Dans les deux cas, via applyQuizzes : la ref suit la liste lue tout de suite, sinon une
+          // suite asynchrone du même lot (PATCH refusé, suppression, création) repartirait de la
+          // liste d'avant la lecture et effacerait le contenu lu.
           if (startReorderGen === reorderGenRef.current) {
-            quizzesRef.current = all;
-            setQuizzes(all);
+            applyQuizzes(() => all);
             confirmedOrderRef.current = all.map((q) => q.id);
           } else {
-            // Liste COURANTE lue via la ref, pour garder l'ordre affiché.
-            const next = restoreQuizOrder(all, quizzesRef.current.map((q) => q.id));
-            quizzesRef.current = next;
-            setQuizzes(next);
+            // Liste COURANTE (ref), pour garder l'ordre affiché.
+            applyQuizzes((list) => restoreQuizOrder(all, list.map((q) => q.id)));
           }
         }
       })
@@ -232,7 +246,7 @@ export function QuizEditor({
     return () => {
       cancelled = true;
     };
-  }, [courseId, fetchQuizzes, showingList, listReload]);
+  }, [courseId, fetchQuizzes, showingList, listReload, applyQuizzes]);
 
   // Langages : AUCUN cache. Chaque accès à une question Code refetch les langages
   // (« fetch tout le temps »). `effectiveLanguages` = langages chargés > prop ; sinon
@@ -275,18 +289,9 @@ export function QuizEditor({
    */
   const snapshotRef = useRef<Quiz[] | null>(null);
 
+  /** Quiz `id` dans l'état RENDU : pour le rendu seulement (les gestionnaires lisent currentQuiz). */
   const quizById = (id: number) => quizzes.find((q) => q.id === id);
-  /** Insère/remplace un quiz dans une liste (pur) — réutilisé par l'état ET la notif parent. */
-  const upsertInList = (list: Quiz[], quiz: Quiz): Quiz[] => {
-    const i = list.findIndex((q) => q.id === quiz.id);
-    if (i < 0) return [...list, quiz];
-    const next = [...list];
-    // Le détail d'édition et la réponse d'enregistrement ne portent pas le compteur « à revoir »
-    // (#116), propre à la liste : on garde celui de l'entrée remplacée.
-    next[i] = { reviewAttemptCount: list[i].reviewAttemptCount, ...quiz };
-    return next;
-  };
-  const upsertQuiz = (quiz: Quiz) => setQuizzes((prev) => upsertInList(prev, quiz));
+  const upsertQuiz = (quiz: Quiz) => applyQuizzes((list) => upsertInList(list, quiz));
 
   // ───────────────────────────── Quiz (liste) ─────────────────────────────
 
@@ -300,7 +305,7 @@ export function QuizEditor({
     // Instantané « Annuler » : pris seulement quand le formulaire s'ouvre (ici sans chargement,
     // plus bas à l'arrivée du détail). Pris au clic, il restait en place après un détail en échec
     // ou abandonné, et le retour arrière d'un réordre l'aurait remonté à la sidebar (périmé).
-    if (!handlers.onFetchQuiz) snapshotRef.current = quizzes;
+    if (!handlers.onFetchQuiz) snapshotRef.current = quizzesRef.current;
     // AUCUN cache : on refetch le détail (questions) du quiz à CHAQUE ouverture.
     let full = quiz;
     if (handlers.onFetchQuiz) {
@@ -351,7 +356,7 @@ export function QuizEditor({
   function openCreate() {
     abandonOpening();
     setDirty(false); // nouvelle session : le quiz vierge n'est pas « modifié » tant qu'on ne saisit rien
-    snapshotRef.current = quizzes; // état SANS le nouveau quiz : « Annuler » le retire
+    snapshotRef.current = quizzesRef.current; // liste SANS le nouveau quiz : « Annuler » le retire
     const draft: Quiz = {
       id: nextTmpId(),
       title: '',
@@ -364,8 +369,12 @@ export function QuizEditor({
   }
 
   function reorderQuizzes(quizIds: number[]) {
-    const next = quizIds.map((id) => quizzes.find((q) => q.id === id)!).filter(Boolean);
-    setQuizzes(next);
+    // Entrées de la liste COURANTE (ref) : ce rappel est celui du dernier rendu (lu par ref au
+    // relâchement du glissement), et une lecture de liste ou un détail appliqués depuis, sans
+    // rendu, seraient sinon écrasés par les entrées de ce rendu.
+    const next = applyQuizzes((list) =>
+      quizIds.map((id) => list.find((q) => q.id === id)!).filter(Boolean)
+    );
     onQuizzesChange?.(next); // commit optimiste : la sidebar reflète le nouvel ordre
     if (!handlers.onReorderQuizzes) return;
     const persist = handlers.onReorderQuizzes;
@@ -409,7 +418,7 @@ export function QuizEditor({
     setSaving(true);
     setError(null);
     try {
-      const current = quizById(quizId);
+      const current = currentQuiz(quizId);
       // UN SEUL appel : méta du formulaire + questions éditées en mémoire pendant
       // la session. C'est le point de centralisation de la persistance. On estampille
       // `orderIndex` (= Question.order_index) selon la position FINALE dans le tableau :
@@ -468,7 +477,7 @@ export function QuizEditor({
         onQuizzesChange?.(next); // commit : retire le quiz de la sidebar
       } else {
         // Suppression EN MÉMOIRE : persistée à l'« Enregistrer » du quiz.
-        const quiz = quizById(target.quizId);
+        const quiz = currentQuiz(target.quizId);
         if (quiz) {
           upsertQuiz({ ...quiz, questions: (quiz.questions ?? []).filter((x) => x.id !== target.id) });
           setDirty(true); // suppression de question en mémoire → session modifiée
@@ -499,7 +508,7 @@ export function QuizEditor({
   // fait en un seul coup à l'« Enregistrer » du quiz (cf. saveQuizMeta), qui envoie
   // méta + questions. « Annuler » du formulaire défait donc proprement ces édits.
   function saveQuestion(quizId: number, quizIsNew: boolean, draft: QuestionDraft) {
-    const quiz = quizById(quizId);
+    const quiz = currentQuiz(quizId);
     if (!quiz) return;
     // `effectiveLanguages` (langages chargés > prop) et `questionTypes` (chargés via
     // l'API) permettent de résoudre le langage ET le `qTypeId` (Q_Type.id) du payload.
@@ -521,7 +530,7 @@ export function QuizEditor({
 
   // Réordonne EN MÉMOIRE : le nouvel ordre est persisté à l'« Enregistrer » du quiz.
   function reorderQuestions(quizId: number, questionIds: number[]) {
-    const quiz = quizById(quizId);
+    const quiz = currentQuiz(quizId);
     if (!quiz) return;
     const map = new Map((quiz.questions ?? []).map((q) => [q.id, q]));
     upsertQuiz({ ...quiz, questions: questionIds.map((id) => map.get(id)!).filter(Boolean) });
@@ -535,8 +544,9 @@ export function QuizEditor({
    * revient à la liste, sans fermer l'éditeur. Identique en création et en édition.
    */
   function cancelForm() {
-    if (snapshotRef.current) {
-      setQuizzes(snapshotRef.current);
+    const snapshot = snapshotRef.current;
+    if (snapshot) {
+      applyQuizzes(() => snapshot);
       snapshotRef.current = null;
     }
     setDirty(false); // session abandonnée → plus rien de « modifié »
@@ -559,7 +569,7 @@ export function QuizEditor({
       if (viewRef.current.kind === 'list') setListReload((n) => n + 1);
       return;
     }
-    setQuizzes((list) =>
+    applyQuizzes((list) =>
       list.map((q) =>
         q.id === quizId
           ? { ...q, reviewAttemptCount: Math.max(0, (q.reviewAttemptCount ?? 0) - 1) }
@@ -570,7 +580,9 @@ export function QuizEditor({
 
   /** Liste « à revoir » chargée : la pastille se recale sur ce que le serveur renvoie. */
   function setReviewCount(quizId: number, count: number) {
-    setQuizzes((list) => list.map((q) => (q.id === quizId ? { ...q, reviewAttemptCount: count } : q)));
+    applyQuizzes((list) =>
+      list.map((q) => (q.id === quizId ? { ...q, reviewAttemptCount: count } : q))
+    );
   }
 
   // ─────────────────────────────────── Rendu ───────────────────────────────────
@@ -773,7 +785,10 @@ export function QuizEditor({
             onSaveMeta={(meta) => saveQuizMeta(view.quizId, view.isNew, meta)}
             // Méta saisies gardées EN MÉMOIRE pendant l'édition d'une question (le formulaire
             // est démonté) ; « Annuler » les défait via l'instantané, comme les questions.
-            onStashMeta={(meta) => upsertQuiz({ ...activeQuiz, ...meta })}
+            // Entrée COURANTE (ref) plutôt que celle du rendu, comme toute écriture de la liste.
+            onStashMeta={(meta) =>
+              upsertQuiz({ ...(currentQuiz(view.quizId) ?? activeQuiz), ...meta })
+            }
             onAddQuestion={() => openAddQuestion(view.quizId, view.isNew)}
             onEditQuestion={(q) => openEditQuestion(view.quizId, view.isNew, q)}
             onDeleteQuestion={(q) => setPendingDelete({ kind: 'question', quizId: view.quizId, id: q.id })}

@@ -130,7 +130,9 @@ class ExitState:
     PID du conteneur), classé « espace » comme le reste, avec un détail qui le dit.
     Il l'est aussi, avec `grader_err_capped`, quand le noteur est sorti en 0 sans jeton et que
     `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost) : c'est alors le HARNAIS
-    qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit.
+    qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit. Le noteur
+    ignore SIGXFSZ (demote_grader) : l'écriture échoue en EFBIG au lieu de le tuer, dans tous
+    les langages.
     `grader_lost` est posé quand la perte a eu lieu sur le tmpfs du NOTEUR (GRADER_PRIVATE) :
     ENOSPC/EDQUOT sur ses sorties de compilation ou sur `grader.err`, compilation du noteur
     en échec sur ce tmpfs saturé (note_grader_build_saturation), ou noteur sorti en 0 sans
@@ -1978,7 +1980,8 @@ def grader_output_lost(code, passed):
     (GRADER_PRIVATE), ouvert par root et passe au noteur en descripteur : seuls root et le
     noteur y ecrivent, l'echec est donc une saturation de ce tmpfs (panne de plateforme,
     cf. note_grader_output_lost) — ou la rlimit de fichier du noteur, si le harnais a ecrit
-    FSIZE_LIMIT octets sur son stderr. Chaque noteur doit ignorer l'echec de cette ecriture :
+    FSIZE_LIMIT octets sur son stderr (EFBIG : SIGXFSZ est ignore, cf. demote_grader, sans
+    quoi un noteur C/C++/Rust en mourait). Chaque noteur doit ignorer l'echec de cette ecriture :
     en Rust, `eprintln!` paniquait (mesure : stderr sur un tmpfs plein, sortie 101 ; avec
     `let _ = writeln!`, sortie 0) et le cas echappait a ce diagnostic. Aucune erreur ne remonte
     au superviseur dans ce cas (la fermeture du fichier reussit), et le cas sortait en « Le
@@ -2216,11 +2219,16 @@ def harness_build_failure(expired, code, against, diagnostic):
     build, l'éditeur de liens sous collect2, y compris derrière le `= note:` de rustc ; liste
     exacte : TOOL_KILLED) n'est pas un diagnostic du
     compilateur : elle reçoit HARNESS_BUILD_ABORTED, jamais HARNESS_BUILD_ERROR. Le stderr du
-    noteur ne vient pas du code soumis : la signature ne peut pas y être forgée."""
+    noteur ne vient pas du code soumis : la signature ne peut pas y être forgée.
+
+    Les jetons sont caviardés AVANT la troncature : tronqué d'abord, un nonce coupé à la
+    frontière des 1 500 caractères laissait jusqu'à 12 de ses chiffres, que redact_tokens (qui ne
+    reconnaît que des jetons entiers) ne retirait plus. La jonction tête/queue de read_capped ne
+    se pose pas ici : la tête relue fait OUTPUT_CAP // 2 octets, bien plus que les 1 500 gardés."""
     if expired or tool_killed(code, diagnostic):
         return (HARNESS_BUILD_ABORTED + " (temps limite de compilation dépassé ou compilateur "
                 "arrêté) : rejouer la correction.")
-    return HARNESS_BUILD_ERROR + " " + against + " :\n" + (diagnostic or "")[:1500]
+    return HARNESS_BUILD_ERROR + " " + against + " :\n" + redact_tokens(diagnostic or "")[:1500]
 
 
 # Début du message d'un OUTIL de la notation qui n'a pas abouti dans son délai (inventaire javap,
@@ -2703,14 +2711,14 @@ def java_object_stub(source_name, ctors, method_list, statics=()):
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
         args = ", ".join("a%d" % i for i in range(len(types)))
         body += ["        public %s(%s) {" % (simple, params),
-                  "            this.__h = MooditRpc.nouvelle(\"%s\", new Object[]{%s});"
+                  "            this.__h = MooditRpc.nouvelle(\"%s\", new java.lang.Object[]{%s});"
                   % (rpc_name(source_name, types), args),
                   "        }"]
     for ret, ident, types in method_list:
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
         args = ", ".join("a%d" % i for i in range(len(types)))
         body += ["        public %s %s(%s) {" % (ret, ident, params),
-                  "            return MooditRpc.%s(__h, \"%s\", new Object[]{%s});"
+                  "            return MooditRpc.%s(__h, \"%s\", new java.lang.Object[]{%s});"
                   % ("m" + JSON_TYPES[ret].lower(), rpc_name(ident, types), args),
                   "        }"]
     for ret, ident, types in statics:
@@ -2720,7 +2728,7 @@ def java_object_stub(source_name, ctors, method_list, statics=()):
         # d'abord dans la classe principale, et une statique homonyme `Solution.calcul` y était
         # exécutée à la place d'`Aide.calcul` — faux verdict, sans diagnostic.
         body += ["        public static %s %s(%s) {" % (ret, ident, params),
-                  "            return MooditRpc.%s(\"%s#%s\", new Object[]{%s});"
+                  "            return MooditRpc.%s(\"%s#%s\", new java.lang.Object[]{%s});"
                   % (JAVA_RPC_FN[JSON_TYPES[ret]], source_name, rpc_name(ident, types), args),
                   "        }"]
     body.append("    }")
@@ -2906,14 +2914,14 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
             params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
             args = ", ".join("a%d" % i for i in range(len(types)))
             src_lines += ["    public %s(%s) {" % (class_name, params),
-                       "        this.__h = MooditRpc.nouvelle(\"%s\", new Object[]{%s});"
+                       "        this.__h = MooditRpc.nouvelle(\"%s\", new java.lang.Object[]{%s});"
                        % (rpc_name(class_name, types), args),
                        "    }"]
         for ret, ident, types in self_instance:
             params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
             args = ", ".join("a%d" % i for i in range(len(types)))
             src_lines += ["    public %s %s(%s) {" % (ret, ident, params),
-                       "        return MooditRpc.%s(__h, \"%s\", new Object[]{%s});"
+                       "        return MooditRpc.%s(__h, \"%s\", new java.lang.Object[]{%s});"
                        % ("m" + JSON_TYPES[ret].lower(), rpc_name(ident, types), args),
                        "    }"]
     else:
@@ -2936,7 +2944,7 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
         args = ", ".join("a%d" % i for i in range(len(types)))
         src_lines += ["    public static %s %s(%s) {" % (ret, ident, params),
-                   "        return MooditRpc.%s(\"%s\", new Object[]{%s});"
+                   "        return MooditRpc.%s(\"%s\", new java.lang.Object[]{%s});"
                    % (JAVA_RPC_FN[JSON_TYPES[ret]], rpc_name(ident, types), args),
                    "    }"]
     src_lines.append("}")
@@ -3022,7 +3030,13 @@ def java_grader_source(harness_code, nonce):
     # paquet, et un import à nom simple l'emporte sur eux. Une classe soumise `PrintStream` ou
     # `BufferedReader` devenait, dans le harnais, celle de java.io — « le harnais ne compile
     # pas » sur une réponse juste. Les quatre classes sont donc nommées en entier.
-    return """
+    # Les types de java.lang du RUNTIME (MooditRpc, main) sont qualifiés (java_qualify_lang)
+    # pour la même raison : le bouchon de la classe principale est TOUJOURS écrit, et une
+    # `class Exception {}` soumise en tête, sans classe publique (`klass` = Exception), masquait
+    # java.lang.Exception pour `catch (Exception e)` — « Le harnais ne compile pas » sur une
+    # réponse juste. Le HARNAIS, inséré après, n'est pas touché : un nom de java.lang qu'il
+    # emploie fait refuser la classe homonyme (java_shadowed_names).
+    return java_qualify_lang("""
 final class MooditRpc {
     private static final java.io.BufferedReader ENTREE = new java.io.BufferedReader(
             new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
@@ -3196,7 +3210,7 @@ __CORPS__
         System.exit(ok ? 0 : 1);
     }
 }
-""".replace("__CORPS__", indent_java(harness_code)).replace("__NONCE__", nonce)
+""").replace("__CORPS__", indent_java(harness_code)).replace("__NONCE__", nonce)
 
 
 def indent_java(body):
@@ -7298,7 +7312,15 @@ def grader_uid():
 def demote_grader():
     """preexec_fn du processus NOTEUR des compilés : son propre UID, son propre groupe de
     processus. Victime de l'OOM APRÈS le code soumis (OOM_ADJ_TRUSTED), jamais intuable : le
-    -1000 hérité du superviseur aurait bloqué l'OOM du cgroup."""
+    -1000 hérité du superviseur aurait bloqué l'OOM du cgroup.
+
+    SIGXFSZ est IGNORÉ (ignore_file_size_signal) : Popen (restore_signals=True) le remet à
+    SIG_DFL avant ce preexec, et un noteur C/C++/Rust dont le harnais écrivait au-delà de
+    FSIZE_LIMIT sur `grader.err` était TUÉ (mesuré : -25 dans moodit-runner-c et -rust) — cas
+    classé « tué par signal », jamais « grader.err au plafond » (note_grader_output_lost),
+    atteint seulement en Java/Go. Ignoré, le signal laisse l'écriture échouer en EFBIG, que le
+    noteur ignore : il sort en 0 sans jeton, et le plafond est reconnu. SIG_IGN survit à exec.
+    L'étudiant (demote_student) n'est pas touché : il garde SIG_DFL, comme avant."""
     mark_oom_victim(OOM_ADJ_TRUSTED)
     os.setsid()
     os.setgroups([])
@@ -7306,6 +7328,14 @@ def demote_grader():
     os.setuid(grader_uid())
     resource.setrlimit(resource.RLIMIT_FSIZE, (FSIZE_LIMIT, FSIZE_LIMIT))
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+    ignore_file_size_signal()
+
+
+def ignore_file_size_signal():
+    """SIGXFSZ ignoré (cf. demote_grader). Sans SIGXFSZ (tests hors Linux), rien à faire."""
+    sigxfsz = getattr(signal, "SIGXFSZ", None)
+    if sigxfsz is not None:
+        signal.signal(sigxfsz, signal.SIG_IGN)
 
 
 def run_pair(grader_cmd, student_cmd, cwd, g_env, s_env, timeout_s, g_err_path, s_err_path):

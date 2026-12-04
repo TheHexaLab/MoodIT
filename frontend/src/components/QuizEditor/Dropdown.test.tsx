@@ -154,6 +154,16 @@ describe('Dropdown', () => {
     expect(screen.getByRole('listbox')).toBeTruthy();
   });
 
+  it('défilement horizontal (seul `left` du contrôle change) ferme le menu', () => {
+    mockControlRect({ top: 100, bottom: 130, left: 20, width: 200 });
+    renderDropdown();
+    fireEvent.click(control());
+    // Même hauteur, décalé de 30 px vers la gauche : c'est un vrai défilement, pas un « fantôme ».
+    mockControlRect({ top: 100, bottom: 130, left: -10, width: 200 });
+    fireEvent.scroll(document);
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
   it('place le menu sous le contrôle quand il y a la place', () => {
     mockControlRect({ top: 100, bottom: 130, left: 20, width: 200 });
     renderDropdown();

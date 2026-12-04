@@ -450,6 +450,29 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void java_first_class_named_like_java_lang_is_graded() {
+        // Revue #246 : sans classe publique, la PREMIÈRE classe soumise donne son nom au fichier
+        // du bouchon, toujours écrit. Une `class Exception {}` en tête masquait donc
+        // java.lang.Exception pour le runtime du noteur (`catch (Exception e)`) — « Le harnais
+        // ne compile pas » et 0 sur une réponse juste. Le runtime nomme java.lang en entier.
+        String h = "return new Rectangle(3, 4).aire() == 12;";
+        String code = """
+                class Exception {
+                }
+
+                class Rectangle {
+                    private final int l;
+                    private final int h;
+                    Rectangle(int l, int h) { this.l = l; this.h = h; }
+                    int aire() { return l * h; }
+                }
+                """;
+        TestResult right = grade("Java", h, code);
+        assertThat(right.passed()).as(String.valueOf(right.detail())).isTrue();
+        assertThat(grade("Java", h, code.replace("l * h", "l + h")).passed()).isFalse();
+    }
+
+    @Test
     void csharp_long_type_names_graded_correctly() {
         // `String` EST `string`, `Int32` EST `int` : aucun bouchon n'etait genere et une reponse
         // juste etait notee 0. Garde l'APPEL : l'extraction C# passe par cs_canonical_types.
@@ -470,6 +493,21 @@ class RpcGradingIntegrationTest {
     void c_static_function_and_const_parameter_graded_correctly() {
         assertThat(grade("C", "return doubler(5) == 10;",
                 "static int doubler(const int n) { return n * 2; }").passed()).isTrue();
+    }
+
+    @Test
+    void c_harness_flooding_its_stderr_is_reported_as_saturated_not_killed() {
+        // Revue #246 : Popen remettait SIGXFSZ à SIG_DFL chez le noteur, et un noteur C dont le
+        // harnais écrivait au-delà de la rlimit de fichier sur grader.err mourait (-25) — cas
+        // classé « tué par signal ». SIGXFSZ ignoré, l'écriture échoue en EFBIG, le noteur sort
+        // en 0 sans jeton et le plafond de grader.err est reconnu.
+        TestResult r = grade("C", """
+                static char bloc[1 << 20];
+                for (int i = 0; i < 40; i++) { fwrite(bloc, 1, sizeof bloc, stderr); }
+                return doubler(5) == 10;""",
+                "int doubler(int n) { return n * 2; }");
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
     }
 
     // ───────── Formes courantes qui valaient 0 (28e passe) : la juste passe, la fausse non ─────────
@@ -727,6 +765,13 @@ class RpcGradingIntegrationTest {
                         + "func (b *Boite) Valeur() int { return b.v }\n");
         assertThat(r.passed()).isFalse();
         assertThat(r.detail()).contains("réservé").contains("« max »");
+        // Et un NOM DE TYPE prédéclaré (`any`, hors GO_SERVER_PREDECLARED) que le harnais nomme :
+        // son bouchon masquerait `any` dans le noteur.
+        TestResult type = grade("Go", "return any{v: 2}.Valeur() == 2",
+                "package main\n\ntype any struct{ v int }\n\n"
+                        + "func (b any) Valeur() int { return b.v }\n");
+        assertThat(type.passed()).isFalse();
+        assertThat(type.detail()).contains("réservé").contains("« any »");
     }
 
     @Test

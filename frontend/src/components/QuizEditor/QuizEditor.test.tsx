@@ -789,8 +789,8 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     ).elementFromPoint = () => el;
   }
 
-  /** Glisse la rangée `from` (par sa poignée) sur la rangée `over`, puis relâche. */
-  function dragRow(from: string, over: string) {
+  /** Saisit la rangée `from` (par sa poignée) et la glisse sur la rangée `over`, sans relâcher. */
+  function startDrag(from: string, over: string): HTMLElement {
     const src = document.querySelector(`[data-reorder-id="${from}"]`) as HTMLElement;
     const dst = document.querySelector(`[data-reorder-id="${over}"]`) as HTMLElement;
     const grip = src.querySelector('span') as HTMLElement;
@@ -800,6 +800,12 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     act(() => {
       window.dispatchEvent(Object.assign(new Event('pointermove'), { clientX: 0, clientY: 30 }));
     });
+    return grip;
+  }
+
+  /** Glisse la rangée `from` (par sa poignée) sur la rangée `over`, puis relâche. */
+  function dragRow(from: string, over: string) {
+    const grip = startDrag(from, over);
     act(() => {
       window.dispatchEvent(new Event('pointerup'));
     });
@@ -1086,7 +1092,9 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
       questions: [{ id: 7, qType: 'true_false', prompt: 'Énoncé de A', totalScore: 1 }],
     });
     const resolveDetail = (i = 0) => act(async () => resolvers[i](detailA));
-    return { onFetchQuiz, onDeleteQuiz, onQuizzesChange, resolveDetail };
+    // Hors `act` : pour faire répondre le détail et une autre suite dans le même lot.
+    const answerDetail = (i = 0) => resolvers[i](detailA);
+    return { onFetchQuiz, onDeleteQuiz, onQuizzesChange, resolveDetail, answerDetail };
   }
 
   it('crayon puis corbeille du même quiz, détail arrivé pendant la confirmation : rien ne s’ouvre derrière', async () => {
@@ -1664,6 +1672,151 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(screen.getByText('A lu')).toBeTruthy();
     const sidebar = onQuizzesChange.mock.calls.at(-1)![0] as Quiz[];
     expect(sidebar.map((q) => q.title)).toEqual(['C', 'A lu']);
+  });
+
+  // ─── Toute écriture de la liste passe par applyQuizzes (revue #246) ───
+  // Chaque test fait arriver deux suites dans le même `act`, sans rendu entre elles : la seconde
+  // doit partir de la liste écrite par la première (ref), pas de celle du dernier rendu.
+
+  it('détail du crayon puis réordre refusé sans rendu entre les deux : le formulaire garde ses questions et les enregistre', async () => {
+    const reorder = deferredReorder();
+    const onUpdateQuiz = vi.fn(async (_id: number, quiz: Quiz) => quiz);
+    const { answerDetail } = renderWithSlowDetail({
+      onReorderQuizzes: reorder.onReorderQuizzes,
+      onUpdateQuiz,
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    dragRow('1', '2');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    await act(async () => {
+      answerDetail();
+      await flushTask();
+      reorder.rejectInBatch(0);
+      await flushTask();
+    });
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(screen.getByText(editorT.editQuizTitle)).toBeTruthy();
+    expect(screen.getByText('Énoncé de A')).toBeTruthy();
+    // « Enregistrer » envoie la question chargée, pas `questions: []` (qui la supprimerait).
+    fireEvent.click(screen.getByText(formT.save));
+    await waitFor(() => expect(onUpdateQuiz).toHaveBeenCalled());
+    expect(onUpdateQuiz.mock.calls[0][1].questions!.map((q) => q.id)).toEqual([7]);
+  });
+
+  const attemptOf = (attemptId: number, studentName: string): ReviewAttempt => ({
+    attemptId,
+    attemptNo: 1,
+    studentName,
+    submittedAt: '2026-09-02T08:30:00Z',
+    noVerdictFailures: 1,
+  });
+
+  /** A, puis B avec 3 « à revoir » ; réordre [2, 1] en vol, vue « à revoir » de B ouverte. */
+  async function reviewDuringReorder(onFetchReviewAttempts: () => Promise<ReviewAttempt[]>) {
+    const reorder = deferredReorder();
+    let resolveRegrade!: () => void;
+    const onRegradeAttempt = vi.fn(() => new Promise<void>((res) => (resolveRegrade = res)));
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [
+        makeQuiz({ id: 1, title: 'A' }),
+        makeQuiz({ id: 2, title: 'B', reviewAttemptCount: 3 }),
+      ],
+      handlers: {
+        onReorderQuizzes: reorder.onReorderQuizzes,
+        onFetchReviewAttempts: vi.fn(onFetchReviewAttempts),
+        onRegradeAttempt,
+      },
+      onQuizzesChange,
+    });
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    fireEvent.click(screen.getByLabelText(listT.reviewAria('B', 3)));
+    expect(await screen.findByText(editorT.reviewTitle)).toBeTruthy();
+    /** Pastille de B : dans la sidebar ET dans la liste, après retour. */
+    const expectBadge = async (count: number) => {
+      const sidebar = onQuizzesChange.mock.calls.at(-1)![0] as Quiz[];
+      expect(sidebar.find((q) => q.id === 2)!.reviewAttemptCount).toBe(count);
+      fireEvent.click(screen.getByLabelText(/retour/i));
+      expect(await screen.findByText(editorT.listTitle)).toBeTruthy();
+      expect(screen.getByText(listT.reviewBadge(count))).toBeTruthy();
+    };
+    return { reorder, resolveRegrade: () => resolveRegrade(), expectBadge };
+  }
+
+  it('compte « à revoir » lu puis réordre refusé sans rendu entre les deux : la pastille garde le compte lu', async () => {
+    let resolveAttempts!: (a: ReviewAttempt[]) => void;
+    const { reorder, expectBadge } = await reviewDuringReorder(
+      () => new Promise<ReviewAttempt[]>((res) => (resolveAttempts = res))
+    );
+    await act(async () => {
+      resolveAttempts([attemptOf(81, 'Éva Test')]); // le serveur n'en compte plus qu'une
+      await flushTask();
+      reorder.rejectInBatch(0);
+      await flushTask();
+    });
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    await expectBadge(1);
+  });
+
+  it('relance acceptée puis réordre refusé sans rendu entre les deux : la pastille garde le décompte', async () => {
+    const { reorder, resolveRegrade, expectBadge } = await reviewDuringReorder(async () => [
+      attemptOf(81, 'Éva'),
+      attemptOf(82, 'Léo'),
+      attemptOf(83, 'Zoé'),
+    ]);
+    fireEvent.click(await screen.findByLabelText(reviewT.regradeAria('Éva', 1)));
+    await act(async () => {
+      resolveRegrade();
+      await flushTask();
+      reorder.rejectInBatch(0);
+      await flushTask();
+    });
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    await expectBadge(2);
+  });
+
+  it('lecture de liste appliquée puis réordre relâché sans rendu entre les deux : les méta lues restent', async () => {
+    // Le rappel de réordre est celui du dernier rendu : il doit partir de la liste lue (ref),
+    // pas des entrées de ce rendu, qui effaceraient « B lu ».
+    const onReorderQuizzes = vi.fn(async () => {});
+    const { onQuizzesChange, relist, answerRead } = await renderWithRelist(onReorderQuizzes);
+    await relist(); // lecture en vol, aucun réordre : son ordre sera appliqué
+    const grip = startDrag('2', '1');
+    await act(async () => {
+      answerRead([
+        makeQuiz({ id: 1, title: 'A' }),
+        makeQuiz({ id: 2, title: 'B lu' }),
+        makeQuiz({ id: 3, title: 'C' }),
+      ]);
+      await flushTask();
+      window.dispatchEvent(new Event('pointerup'));
+      await flushTask();
+    });
+    fireEvent.click(grip);
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1, 3]));
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(screen.getByText('B lu')).toBeTruthy();
+    const sidebar = onQuizzesChange.mock.calls.at(-1)![0] as Quiz[];
+    expect(sidebar.map((q) => q.title)).toEqual(['B lu', 'A', 'C']);
+  });
+
+  it('« Annuler » d’une création puis suppression d’un quiz : le brouillon annulé ne revient pas', async () => {
+    // « Annuler » rétablit l'instantané dans la liste COURANTE aussi : une écriture suivante
+    // (suppression) qui en part ne doit pas y retrouver le brouillon abandonné.
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onDeleteQuiz: vi.fn(async () => {}) },
+      onQuizzesChange,
+    });
+    fireEvent.click(screen.getByText(listT.create));
+    fireEvent.click(screen.getByText(formT.cancel));
+    expect(shownIds()).toEqual(['1', '2']);
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('B')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(lastSidebar(onQuizzesChange)).toEqual([1]));
+    expect(shownIds()).toEqual(['1']);
   });
 
   it('exception du parent pendant un retour arrière : la file des réordres n’est pas bloquée', async () => {

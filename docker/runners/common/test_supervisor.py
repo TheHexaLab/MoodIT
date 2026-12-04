@@ -163,6 +163,16 @@ class RedactTokensTest(unittest.TestCase):
         self.assertEqual(supervisor.redact_tokens("expected: <12> but was: <0>"),
                          "expected: <12> but was: <0>")
 
+    def test_build_failure_redacts_before_truncating(self):
+        # Nonce à cheval sur la frontière des 1 500 caractères du diagnostic gardé : tronqué
+        # d'abord, ses premiers chiffres restaient, que redact_tokens ne reconnaissait plus.
+        for kept in range(1, len("6121964961777")):
+            with self.subTest(kept=kept):
+                diagnostic = "x" * (1500 - kept) + "6121964961777" + " suite"
+                detail = supervisor.harness_build_failure(False, 1, "contre le code soumis",
+                                                          diagnostic)
+                self.assertNotIn("6121964961777"[:kept], detail.split(":\n", 1)[1].strip("x"))
+
 
 class ExecuteCaseSaturationTest(unittest.TestCase):
     """Marquage « non imputable » d'un cas touche par une saturation du tmpfs."""
@@ -1123,6 +1133,49 @@ class IsolationInvariantsTest(unittest.TestCase):
                                            side_effect=lambda u: calls.append(("uid", u))):
             supervisor.demote_grader()
         self.assertEqual([("gid", supervisor.grader_uid()), ("uid", supervisor.grader_uid())], calls)
+
+    def signals_set_by(self, preexec):
+        """Appels de signal.signal faits par un preexec_fn, sans rien changer au processus de
+        test (setuid, setsid, rlimits et filtre remplacés ; SIGXFSZ créé hors Linux)."""
+        calls = []
+        with unittest.mock.patch.multiple(
+                supervisor.os, create=True, setsid=unittest.mock.DEFAULT,
+                setgroups=unittest.mock.DEFAULT, setgid=unittest.mock.DEFAULT,
+                setuid=unittest.mock.DEFAULT), \
+                unittest.mock.patch.object(supervisor, "resource", unittest.mock.Mock()), \
+                unittest.mock.patch.object(supervisor, "mark_oom_victim"), \
+                unittest.mock.patch.object(supervisor, "install_student_filter"), \
+                unittest.mock.patch.object(supervisor.signal, "SIGXFSZ", 25, create=True), \
+                unittest.mock.patch.object(supervisor.signal, "signal",
+                                           lambda *a: calls.append(a)):
+            preexec()
+        return calls
+
+    def test_grader_ignores_sigxfsz_student_does_not(self):
+        # Popen remet SIGXFSZ à SIG_DFL avant le preexec : sans ce SIG_IGN, un noteur C/C++/Rust
+        # qui dépassait FSIZE_LIMIT sur grader.err mourait (-25) au lieu de recevoir EFBIG.
+        self.assertEqual(self.signals_set_by(supervisor.demote_grader),
+                         [(25, supervisor.signal.SIG_IGN)])
+        self.assertEqual(self.signals_set_by(supervisor.demote_student), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("head"),
+                         "SIGXFSZ et RLIMIT_FSIZE : Linux ; couvert en CI")
+    def test_ignored_sigxfsz_turns_file_size_overflow_into_efbig(self):
+        # `head` (pas Python, qui ignore déjà SIGXFSZ à son démarrage) écrit au-delà de la
+        # rlimit : tué par SIGXFSZ sans ignore_file_size_signal, sorti en erreur EFBIG avec.
+        import resource
+
+        def capped(ignore):
+            def preexec():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+                if ignore:
+                    supervisor.ignore_file_size_signal()
+            with tempfile.TemporaryDirectory() as d, \
+                    open(os.path.join(d, "grader.err"), "wb") as err:
+                return subprocess.run(["head", "-c", "65536", "/dev/zero"], stdout=err,
+                                      stderr=subprocess.DEVNULL, preexec_fn=preexec).returncode
+        self.assertEqual(capped(False), -25)
+        self.assertEqual(capped(True), 1)
 
     @unittest.skipUnless(os.name == "posix", "modes POSIX ; couvert en CI (Linux)")
     def test_private_file_is_0600_from_creation(self):
@@ -4423,6 +4476,28 @@ class Review246bTest(unittest.TestCase):
         self.assertEqual(supervisor.java_grader_objects([long_class], "return new Long(1).get() == 1;"),
                          [long_class])
 
+    def test_java_grader_runtime_names_java_lang_types_in_full(self):
+        # Le bouchon de la classe principale est toujours écrit : une `class Exception {}`
+        # soumise en tête, sans classe publique, masquait java.lang.Exception pour le
+        # `catch (Exception e)` du runtime — « Le harnais ne compile pas » sur une réponse juste.
+        harness = "return new Rectangle(2, 3).aire() == 6 && Long.MAX_VALUE > 0;"
+        source = supervisor.java_grader_source(harness, "N")
+        self.assertIn("catch (java.lang.Exception e)", source)
+        self.assertIn("throws java.lang.Exception", source)
+        self.assertNotIn("java.lang.java.lang", source)
+        runtime = source.replace(supervisor.indent_java(harness), "")
+        bare = supervisor.blank_code(runtime)
+        for name in supervisor.JAVA_LANG_TYPES:
+            self.assertIsNone(re.search(r"(?<![\w.$@])%s(?![\w$])" % name, bare), name)
+        # Le harnais, lui, reste tel que le prof l'a écrit.
+        self.assertIn(supervisor.indent_java(harness), source)
+        # Les bouchons passent leurs arguments dans un java.lang.Object[] : une `class Object`
+        # soumise ne les détourne pas non plus.
+        stub = supervisor.java_stub_source("Object", [("int", "f", ["int"])],
+                                           [("Rectangle", [["int", "int"]], [("int", "aire", [])])])
+        self.assertNotIn("new Object[]", stub)
+        self.assertIn("new java.lang.Object[]{a0}", stub)
+
     def test_java_server_names_java_lang_types_in_full(self):
         # Le serveur est compilé dans le paquet du code soumis : une `class Long` (ou String,
         # Object…) soumise masquait le type de java.lang, et le serveur ne compilait plus.
@@ -4555,7 +4630,7 @@ class Review246bTest(unittest.TestCase):
 
     def test_java_instance_method_null_string_is_null(self):
         source = supervisor.java_grader_source("return true;", "N")
-        body = source[source.index("static String mstring("):]
+        body = source[source.index("static java.lang.String mstring("):]
         body = body[:body.index("static int integer(")]
         self.assertIn('if (v.equals("null")) { return null; }', body)
 

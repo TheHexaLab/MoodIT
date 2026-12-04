@@ -740,6 +740,54 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
     );
   });
 
+  it('relance aboutie alors que le focus est ailleurs (hors de la vue) : la puce ne le reprend pas', async () => {
+    // Revue #246 : la barre ne reprend qu'un focus PERDU (<body> ou élément démonté). Un focus
+    // posé par l'utilisateur sur un autre contrôle, toujours dans le DOM, y reste.
+    const props = {
+      course,
+      channel,
+      onFetchQuiz: vi.fn(async () => makeQuiz()),
+      onFetchAttempts: vi
+        .fn()
+        .mockResolvedValueOnce([
+          { id: 8, attemptNo: 1, earned: 2, max: 3, status: 'done' },
+          { id: 9, attemptNo: 2, earned: null, max: 3, status: 'review' },
+        ])
+        .mockResolvedValue([
+          { id: 8, attemptNo: 1, earned: 2, max: 3, status: 'done' },
+          { id: 9, attemptNo: 2, earned: 2, max: 3, status: 'done' },
+        ]),
+      onFetchAttemptResult: vi.fn(async () => ({
+        attemptId: 9,
+        earned: 2,
+        max: 3,
+        questions: [
+          { questionId: 1, earned: 1, max: 1 },
+          { questionId: 2, earned: 1, max: 1 },
+          { questionId: 3, earned: 0, max: 1 },
+        ],
+      }) as QuizResult),
+    };
+    const tree = (attemptOutcome: { quizId: number; attemptId: number; ok: boolean } | null) => (
+      <>
+        <button type="button">Ailleurs</button>
+        <QuizView {...props} attemptOutcome={attemptOutcome} />
+      </>
+    );
+    const { rerender } = render(tree(null));
+    await waitFor(() => expect(screen.getByText('#2 · à revoir')).toBeTruthy());
+    const elsewhere = screen.getByRole('button', { name: 'Ailleurs' });
+    elsewhere.focus();
+
+    const focused = await focusWhenShown(
+      () => rerender(tree({ quizId: 55, attemptId: 9, ok: true })),
+      () => screen.queryByText('Quiz hebdo — terminé !') != null
+    );
+    expect(focused).toBe(elsewhere);
+    await waitFor(() => expect(screen.getByText('#2 · 2/3')).toBeTruthy());
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
   /** Région annoncée toujours montée (le message d'attente, puis l'annonce de la correction). */
   const liveRegion = () => document.querySelector('[aria-live="polite"]:not([role])');
   const GRADED_NOTICE = 'Votre tentative a été corrigée : son résultat est affiché.';
