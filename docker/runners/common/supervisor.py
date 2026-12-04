@@ -2025,7 +2025,10 @@ def note_grader_output_lost(code, passed, err_path=None):
 
 # Borne de tout texte que le runtime généré d'un noteur relaie sur `grader.err` et qui peut
 # venir du code soumis (ligne `[MOODIT] harnais:`, refus d'appel Java), suivie de
-# GRADER_RELAY_MARK ; en octets (Go, Rust, C++) ou en caractères UTF-16 (Java, C#). Sans elle,
+# GRADER_RELAY_MARK ; en octets (Go, Rust, C++) ou en caractères UTF-16 (Java, C#), coupée
+# sans jamais séparer un caractère (recul à un début de caractère UTF-8, ou avant un haut
+# substitut) : un morceau orphelin sortait en « � » ou « ? », et en Go la ligne passait la
+# borne (l'octet orphelin devenait U+FFFD, 3 octets, au passage par []rune). Sans elle,
 # une panique de 33 Mio du code soumis poussait `grader.err` au plafond FSIZE_LIMIT et le cas
 # accusait le harnais (GRADER_ERR_CAPPED_DETAIL). Écrite en dur dans chaque modèle de noteur
 # (Java, Go, Rust, C++, C#) : test_supervisor vérifie qu'ils la portent. Le noteur C n'a pas
@@ -3125,10 +3128,13 @@ final class MooditRpc {
      * Borne un texte relaye sur grader.err qui peut venir du code soumis (GRADER_RELAY_CAP).
      * Sans borne, un code soumis qui leve avec 33 Mio de texte poussait grader.err au plafond
      * de taille, et le cas accusait le HARNAIS d ecrire trop (note_grader_output_lost).
+     * Borne en unites UTF-16, sans separer une paire de substituts : un haut substitut
+     * orphelin sortait en « ? » sur grader.err.
      */
     static String borne(String texte) {
         if (texte.length() <= 4096) { return texte; }
-        return texte.substring(0, 4096) + "...(message tronque)";
+        int fin = Character.isHighSurrogate(texte.charAt(4095)) ? 4095 : 4096;
+        return texte.substring(0, fin) + "...(message tronque)";
     }
 
     private static String valeur(String reponse) {
@@ -4214,10 +4220,17 @@ func main() {
                 // il peut donc contenir ce que le wire une-ligne ne portait pas.
                 // BORNE (GRADER_RELAY_CAP) : rep.Error est le texte d'une panique du code
                 // soumis ; sans borne, 33 Mio de texte poussaient grader.err au plafond et le
-                // cas accusait le HARNAIS d'ecrire trop (note_grader_output_lost).
+                // cas accusait le HARNAIS d'ecrire trop (note_grader_output_lost). Coupe sur
+                // un DEBUT de caractere UTF-8 : un octet de continuation orphelin devenait
+                // caractere de remplacement (3 octets) au passage par []rune, et la ligne
+                // depassait la borne.
                 moodit_brut := fmt.Sprint(r)
                 if len(moodit_brut) > 4096 {
-                    moodit_brut = moodit_brut[:4096] + "...(message tronque)"
+                    moodit_fin := 4096
+                    for moodit_fin > 0 && moodit_brut[moodit_fin]&0xC0 == 0x80 {
+                        moodit_fin--
+                    }
+                    moodit_brut = moodit_brut[:moodit_fin] + "...(message tronque)"
                 }
                 moodit_msg := []rune(moodit_brut)
                 for i, c := range moodit_msg {
@@ -5469,13 +5482,26 @@ def go_package_message(packages):
 CPP_GRADER_GUARD = r'''
 static void moodit_relaie(const char *moodit_texte) {
     fputs("[MOODIT] harnais: ", stderr);
-    unsigned long moodit_n = 0;
-    for (const char *moodit_c = moodit_texte ? moodit_texte : ""; *moodit_c; moodit_c++) {
-        if (moodit_n++ == 4096) {
-            fputs("...(message tronque)", stderr);
-            break;
+    const char *moodit_t = moodit_texte ? moodit_texte : "";
+    // BORNE (GRADER_RELAY_CAP) en octets, coupee sur un DEBUT de caractere UTF-8 : jamais
+    // avant un octet de continuation (10xxxxxx), qu un caractere coupe laisserait orphelin.
+    unsigned long moodit_fin = 0;
+    while (moodit_fin <= 4096 && moodit_t[moodit_fin]) {
+        moodit_fin++;
+    }
+    const bool moodit_coupe = moodit_fin > 4096;
+    if (moodit_coupe) {
+        moodit_fin = 4096;
+        while (moodit_fin > 0 && (((unsigned char) moodit_t[moodit_fin]) & 0xC0) == 0x80) {
+            moodit_fin--;
         }
-        fputc((*moodit_c == 10 || *moodit_c == 13) ? ' ' : *moodit_c, stderr);
+    }
+    for (unsigned long moodit_i = 0; moodit_i < moodit_fin; moodit_i++) {
+        const char moodit_c = moodit_t[moodit_i];
+        fputc((moodit_c == 10 || moodit_c == 13) ? ' ' : moodit_c, stderr);
+    }
+    if (moodit_coupe) {
+        fputs("...(message tronque)", stderr);
     }
     fputc(10, stderr);
 }
@@ -6648,10 +6674,12 @@ public static class MooditRpc {
             // des octets choisis par l etudiant, et une ligne fabriquee est la matiere
             // premiere d une forge.
             // BORNE (GRADER_RELAY_CAP) : le message d un Parse de bouchon peut citer la valeur
-            // rendue par le code soumis.
+            // rendue par le code soumis. Borne en unites UTF-16, sans separer une paire de
+            // substituts (un haut substitut orphelin sortait en caractere de remplacement).
             string moodit_msg = e.Message ?? "";
             if (moodit_msg.Length > 4096) {
-                moodit_msg = moodit_msg.Substring(0, 4096) + "...(message tronque)";
+                int moodit_fin = char.IsHighSurrogate(moodit_msg[4095]) ? 4095 : 4096;
+                moodit_msg = moodit_msg.Substring(0, moodit_fin) + "...(message tronque)";
             }
             Console.Error.WriteLine("[MOODIT] harnais: "
                 + moodit_msg.Replace((char) 10, ' ').Replace((char) 13, ' '));

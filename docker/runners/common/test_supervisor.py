@@ -6948,12 +6948,19 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertLess(supervisor.GRADER_RELAY_CAP + 64, supervisor.FSIZE_LIMIT)
         java = supervisor.java_grader_source("return true;", "N")
         self.assertIn("if (texte.length() <= %s) { return texte; }" % cap, java)
-        self.assertIn('return texte.substring(0, %s) + "%s";' % (cap, mark), java)
+        # Unités UTF-16, mais jamais entre un haut et un bas substitut (« ? » sinon).
+        self.assertIn("int fin = java.lang.Character.isHighSurrogate(texte.charAt(%d)) ? %d : %s;"
+                      % (supervisor.GRADER_RELAY_CAP - 1, supervisor.GRADER_RELAY_CAP - 1, cap), java)
+        self.assertIn('return texte.substring(0, fin) + "%s";' % mark, java)
         self.assertIn('"appel refuse par le code soumis : " + borne(reponse)', java)
         self.assertIn('System.err.println("[MOODIT] harnais: " + MooditRpc.borne(', java)
         go = supervisor.go_grader_source([("int64", "f", [])], "true", "N")
         self.assertIn("if len(moodit_brut) > %s {" % cap, go)
-        self.assertIn('moodit_brut = moodit_brut[:%s] + "%s"' % (cap, mark), go)
+        # Coupe sur un début de caractère UTF-8 : un octet de continuation orphelin devenait
+        # U+FFFD (3 octets) au passage par []rune, et la ligne dépassait la borne.
+        self.assertIn("moodit_fin := %s" % cap, go)
+        self.assertIn("for moodit_fin > 0 && moodit_brut[moodit_fin]&0xC0 == 0x80 {", go)
+        self.assertIn('moodit_brut = moodit_brut[:moodit_fin] + "%s"' % mark, go)
         self.assertIn("moodit_msg := []rune(moodit_brut)", go)
         self.assertLess(go.index("moodit_brut := fmt.Sprint(r)"), go.index('"[MOODIT] harnais:"'))
         rust = supervisor.rust_grader_source([], "true", "N")
@@ -6965,61 +6972,106 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertIn('moodit_msg.push_str("%s");' % mark, rust)
         self.assertLess(rust.index("moodit_msg.truncate("), rust.index('"[MOODIT] harnais: {}"'))
         cpp = supervisor.c_grader_source([], "return 1;", "N", cpp=True)
-        self.assertIn("if (moodit_n++ == %s) {" % cap, cpp)
+        self.assertIn("while (moodit_fin <= %s && moodit_t[moodit_fin]) {" % cap, cpp)
+        self.assertIn("moodit_fin = %s;" % cap, cpp)
+        self.assertIn("while (moodit_fin > 0 && (((unsigned char) moodit_t[moodit_fin]) & 0xC0) == 0x80) {",
+                      cpp)
         self.assertIn('fputs("%s", stderr);' % mark, cpp)
         cs = supervisor.cs_grader_source([], "return true;", "N", "Compteur")
         self.assertIn("if (moodit_msg.Length > %s) {" % cap, cs)
-        self.assertIn('moodit_msg = moodit_msg.Substring(0, %s) + "%s";' % (cap, mark), cs)
+        self.assertIn("int moodit_fin = char.IsHighSurrogate(moodit_msg[%d]) ? %d : %s;"
+                      % (supervisor.GRADER_RELAY_CAP - 1, supervisor.GRADER_RELAY_CAP - 1, cap), cs)
+        self.assertIn('moodit_msg = moodit_msg.Substring(0, moodit_fin) + "%s";' % mark, cs)
         self.assertIn('"[MOODIT] harnais: "\n                + moodit_msg.Replace(', cs)
         # Exécution RÉELLE quand le compilateur est là (conteneur runner, hôte de CI) : un
-        # message de 10 000 caractères (multi-octets en Rust : coupe sur une frontière) sort
-        # borné, marque comprise, sur UNE ligne `[MOODIT] harnais:`.
+        # message de plus de 4096 unités sort borné, marque comprise, sur UNE ligne
+        # `[MOODIT] harnais:`, et la coupe ne laisse AUCUN caractère à moitié : « x » + « é »…
+        # (2 octets) met la coupe à 4096 octets au milieu d'un « é » en Go et en C++ (Rust :
+        # 3 octets par motif après un préfixe de 42 octets) ; « x » + « 😀 »… met la coupe à
+        # 4096 unités UTF-16 entre un haut et un bas substitut en Java et en C#.
         work = tempfile.mkdtemp()
         try:
             checks = []
             if shutil.which("g++"):
-                checks.append(("noteur.cpp", supervisor.c_grader_source(
-                    [], "static char m[10001];\n"
-                        "for (int i = 0; i < 10000; i++) { m[i] = 'x'; }\n"
-                        "struct E : std::exception {\n"
-                        "    const char *what() const noexcept override { return m; }\n"
-                        "};\nthrow E();", "NONCE42", cpp=True),
-                    [["g++", "-std=c++20", "-O1", "noteur.cpp", "-o", "noteur", "-lm"]], ["./noteur"]))
+                def cpp_fill(fill):
+                    return supervisor.c_grader_source(
+                        [], "static char m[10002];\n" + fill +
+                            "struct E : std::exception {\n"
+                            "    const char *what() const noexcept override { return m; }\n"
+                            "};\nthrow E();", "NONCE42", cpp=True)
+                cpp_build = [["g++", "-std=c++20", "-O1", "noteur.cpp", "-o", "noteur", "-lm"]]
+                checks.append(("g++ ascii", "noteur.cpp", cpp_fill(
+                    "for (int i = 0; i < 10000; i++) { m[i] = 'x'; }\n"), cpp_build, ["noteur"], "octets"))
+                checks.append(("g++ utf8", "noteur.cpp", cpp_fill(
+                    "m[0] = 'x';\n"
+                    "for (int i = 0; i < 5000; i++) {\n"
+                    "    m[1 + 2 * i] = (char) 0xC3;\n"
+                    "    m[2 + 2 * i] = (char) 0xA9;\n"
+                    "}\n"), cpp_build, ["noteur"], "octets"))
             if shutil.which("rustc"):
-                checks.append(("noteur.rs", supervisor.rust_grader_source(
-                    # « éx » : 3 octets par motif, la coupe à 4096 tombe AU MILIEU d'un « é »
-                    # (préfixe `assertion … left: "` de 42 octets) et doit reculer d'un octet.
+                checks.append(("rustc utf8", "noteur.rs", supervisor.rust_grader_source(
                     [], 'assert_eq!("éx".repeat(4000), String::new());\ntrue', "NONCE42"),
-                    [["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"]], ["./noteur"]))
+                    [["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"]], ["noteur"], "octets"))
             if shutil.which("go"):
-                checks.append(("noteur.go", supervisor.go_grader_source(
-                    [], 'panic(strings.Repeat("x", 10000))', "NONCE42"),
-                    [["go", "build", "-o", "noteur", "noteur.go"]], ["./noteur"]))
+                go_build = [["go", "build", "-o", "noteur", "noteur.go"]]
+                checks.append(("go ascii", "noteur.go", supervisor.go_grader_source(
+                    [], 'panic(strings.Repeat("x", 10000))', "NONCE42"), go_build, ["noteur"], "octets"))
+                checks.append(("go utf8", "noteur.go", supervisor.go_grader_source(
+                    [], 'panic("x" + strings.Repeat("é", 5000))', "NONCE42"), go_build, ["noteur"], "octets"))
+            if shutil.which("javac") and shutil.which("java"):
+                checks.append(("java hors BMP", "MooditGrader.java", supervisor.java_grader_source(
+                    'if (true) { throw new RuntimeException("x" + "😀".repeat(3000)); }\nreturn true;',
+                    "NONCE42"),
+                    [["javac", "-encoding", "UTF-8", "-d", ".", "MooditGrader.java"]],
+                    # Encodage de stderr FORCÉ : sous une locale non UTF-8 (console Windows,
+                    # hôte de CI sans LANG) la JVM écrit « ? » pour tout caractère hors de sa
+                    # page de code, substitut orphelin ou non. Le runner tourne en C.UTF-8.
+                    ["java", "-Dstderr.encoding=UTF-8", "-Dsun.stderr.encoding=UTF-8",
+                     "-cp", ".", "MooditGrader"], "utf16"))
+            if shutil.which("mcs") and shutil.which("mono"):
+                checks.append(("mcs hors BMP", "noteur.cs", supervisor.cs_grader_source(
+                    [], 'if (true) { throw new System.Exception("x" + string.Concat('
+                        'System.Linq.Enumerable.Repeat("😀", 3000))); }\nreturn true;',
+                    "NONCE42", "Compteur"),
+                    [["mcs", "-main:MooditGrader", "-out:noteur.exe", "noteur.cs"]],
+                    ["mono", "noteur.exe"], "utf16"))
             if not checks:
-                self.skipTest("ni g++, ni rustc, ni go sur cette machine : bornes non exécutées")
-            for name, source, builds, run in checks:
-                with self.subTest(name=name):
-                    with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                self.skipTest("ni g++, ni rustc, ni go, ni javac, ni mcs sur cette machine : "
+                              "bornes non exécutées")
+            env = dict(os.environ, LANG="C.UTF-8")
+            prefix = "[MOODIT] harnais: "
+            for label, name, source, builds, run, unit in checks:
+                with self.subTest(label=label):
+                    case = tempfile.mkdtemp(dir=work)
+                    with open(os.path.join(case, name), "w", encoding="utf-8") as f:
                         f.write(source)
                     for build in builds:
-                        built = subprocess.run(build, cwd=work, capture_output=True, text=True,
-                                               timeout=300)
-                        if built.returncode != 0 and name == "noteur.go":
-                            self.skipTest("noteur Go non compilable hors image : " + built.stderr[-300:])
+                        built = subprocess.run(build, cwd=case, capture_output=True, text=True,
+                                               env=env, timeout=300)
                         self.assertEqual(0, built.returncode, built.stderr[-800:])
-                    ran = subprocess.run([os.path.join(work, "noteur")], cwd=work,
-                                         capture_output=True, text=True, encoding="utf-8",
-                                         errors="replace", timeout=60)
-                    relayed = [l for l in ran.stderr.splitlines() if l.startswith("[MOODIT] harnais: ")]
-                    self.assertEqual(1, len(relayed), ran.stderr[:800])
-                    self.assertTrue(relayed[0].endswith(mark), relayed[0][-80:])
-                    # Borne en OCTETS dans ces trois langages.
-                    self.assertLessEqual(len(relayed[0].encode("utf-8")),
-                                         len("[MOODIT] harnais: ") + supervisor.GRADER_RELAY_CAP
-                                         + len(mark))
-                    self.assertGreater(len(relayed[0].encode("utf-8")),
-                                       len("[MOODIT] harnais: ") + supervisor.GRADER_RELAY_CAP - 4)
-                    self.assertNotIn("�", relayed[0])
+                    if run == ["noteur"]:
+                        run = [os.path.join(case, "noteur")]
+                    ran = subprocess.run(run, cwd=case, capture_output=True, env=env,
+                                         stdin=subprocess.DEVNULL, timeout=60)
+                    raw = [l for l in ran.stderr.split(b"\n") if l.startswith(prefix.encode())]
+                    self.assertEqual(1, len(raw), ran.stderr[:800])
+                    # UTF-8 VALIDE : un octet de continuation orphelin (coupe en plein caractère)
+                    # ferait échouer ce décodage strict.
+                    # (« \r » final : println de la JVM sous Windows.)
+                    line = raw[0].rstrip(b"\r").decode("utf-8")
+                    self.assertTrue(line.endswith(mark), line[-80:])
+                    # Ni U+FFFD (Go : octet orphelin passé par []rune ; C# : substitut orphelin)
+                    # ni « ? » (Java : substitut orphelin) : aucun des messages n'en porte.
+                    self.assertNotIn("�", line)
+                    self.assertNotIn("?", line)
+                    if unit == "octets":
+                        size = len(line.encode("utf-8"))
+                        floor = len(prefix) + supervisor.GRADER_RELAY_CAP - 4
+                    else:
+                        size = len(line.encode("utf-16-le")) // 2
+                        floor = len(prefix) + supervisor.GRADER_RELAY_CAP - 2
+                    self.assertLessEqual(size, len(prefix) + supervisor.GRADER_RELAY_CAP + len(mark))
+                    self.assertGreater(size, floor)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
