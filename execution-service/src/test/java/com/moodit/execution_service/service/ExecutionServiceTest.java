@@ -573,7 +573,8 @@ class ExecutionServiceTest {
                     "return " + className + ".f() == 1;"));
             assertThat(results).as("refus de " + className).hasSize(1);
             assertThat(results.get(0).passed()).isFalse();
-            assertThat(results.get(0).detail()).contains(className).contains("réservé");
+            // Forme citée : « harnais_rpc » paraît déjà dans le texte fixe du message.
+            assertThat(results.get(0).detail()).contains("« " + className + " » est réservé");
         }
         verifyNoInteractions(docker);
         // Et un nom NORMAL ne déclenche rien : le refus est chirurgical.

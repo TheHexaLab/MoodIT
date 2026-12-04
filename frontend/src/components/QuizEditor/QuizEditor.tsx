@@ -208,11 +208,15 @@ export function QuizEditor({
           // affiché, déjà remonté à la sidebar, et l'ordre confirmé rétabli en cas de refus.
           // Dans ce cas on prend le contenu lu (méta, compteurs « à revoir ») dans l'ordre
           // courant ; la réponse du PATCH (ou du suivant) dira l'ordre retenu.
+          // Dans les deux cas, la ref suit la liste lue tout de suite (cf. applyQuizzes) : une
+          // suite asynchrone du même lot (PATCH refusé, suppression, création) repartirait sinon
+          // de la liste d'avant la lecture et effacerait le contenu lu.
           if (startReorderGen === reorderGenRef.current) {
+            quizzesRef.current = all;
             setQuizzes(all);
             confirmedOrderRef.current = all.map((q) => q.id);
           } else {
-            // Liste COURANTE lue via la ref (cf. applyQuizzes), mise à jour tout de suite.
+            // Liste COURANTE lue via la ref, pour garder l'ordre affiché.
             const next = restoreQuizOrder(all, quizzesRef.current.map((q) => q.id));
             quizzesRef.current = next;
             setQuizzes(next);

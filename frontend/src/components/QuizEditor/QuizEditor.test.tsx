@@ -8,7 +8,7 @@ import { defaultQuestionFormLabels } from './questionFormLabels';
 import { defaultHarnessLabels } from './harnessLabels';
 import { defaultReviewAttemptsLabels } from './reviewAttemptsLabels';
 import { type Quiz, type QuestionTypeOption } from '../../types/domain';
-import { QuizSaveRejectedError, type ReviewAttempt } from './editorTypes';
+import { QuizSaveRejectedError, type QuizEditorHandlers, type ReviewAttempt } from './editorTypes';
 import './editorTestSetup';
 
 afterEach(cleanup);
@@ -1275,6 +1275,8 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
       onReorderQuizzes,
       resolve: (i: number) => act(async () => calls[i].resolve()),
       reject: (i: number) => act(async () => calls[i].reject(new Error('403'))),
+      // Hors `act` : pour faire répondre ce PATCH et une autre suite dans le même lot.
+      rejectInBatch: (i: number) => calls[i].reject(new Error('403')),
     };
   }
   const shownIds = () =>
@@ -1512,7 +1514,8 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
   async function renderWithRelist(
     onReorderQuizzes: (courseId: number, ids: number[]) => Promise<void>,
     secondRead?: Quiz[],
-    onQuizzesChange = vi.fn()
+    onQuizzesChange = vi.fn(),
+    otherHandlers: QuizEditorHandlers = {}
   ) {
     let resolveRead!: (quizzes: Quiz[]) => void;
     const onFetchQuizzes = vi
@@ -1521,7 +1524,10 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
       .mockImplementationOnce(() =>
         secondRead ? Promise.resolve(secondRead) : new Promise<Quiz[]>((res) => (resolveRead = res))
       );
-    renderEditor({ handlers: { onFetchQuizzes, onReorderQuizzes }, onQuizzesChange });
+    renderEditor({
+      handlers: { ...otherHandlers, onFetchQuizzes, onReorderQuizzes },
+      onQuizzesChange,
+    });
     await waitFor(() => expect(shownIds()).toEqual(['1', '2', '3']));
     const relist = async () => {
       fireEvent.click(screen.getByText(listT.create));
@@ -1529,8 +1535,17 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
       await waitFor(() => expect(onFetchQuizzes).toHaveBeenCalledTimes(2));
       await act(async () => {});
     };
-    return { onQuizzesChange, relist, resolveRead: (q: Quiz[]) => act(async () => resolveRead(q)) };
+    return {
+      onQuizzesChange,
+      relist,
+      resolveRead: (q: Quiz[]) => act(async () => resolveRead(q)),
+      // Hors `act` : pour faire répondre la lecture et une autre suite dans le même lot.
+      answerRead: (q: Quiz[]) => resolveRead(q),
+    };
   }
+
+  /** Laisse passer les microtâches et une macrotâche, sans rendu tant qu'on est dans un `act`. */
+  const flushTask = () => new Promise((r) => setTimeout(r, 0));
 
   it('lecture servie avant un réordre lancé pendant le chargement : l’ordre réordonné reste', async () => {
     const reorder = deferredReorder();
@@ -1590,6 +1605,65 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
     expect(shownIds()).toEqual(['3', '1', '2']);
     expect(lastSidebar(onQuizzesChange)).toEqual([3, 1, 2]);
+  });
+
+  it('lecture (ordre courant gardé) puis réordre refusé sans rendu entre les deux : le contenu lu reste', async () => {
+    // Les deux réponses arrivent dans le même `act` : le retour arrière doit partir de la liste
+    // lue (ref à jour), pas de celle du dernier rendu, qui effacerait « B lu ».
+    const reorder = deferredReorder();
+    const { onQuizzesChange, relist, answerRead } = await renderWithRelist(reorder.onReorderQuizzes);
+    dragRow('2', '1');
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1, 3]));
+    dragRow('3', '2');
+    await reorder.resolve(0);
+    await waitFor(() => expect(reorder.onReorderQuizzes).toHaveBeenCalledWith(42, [3, 2, 1]));
+    await relist(); // lecture en vol pendant le 2e PATCH : ordre courant gardé à sa réponse
+    await act(async () => {
+      answerRead([
+        makeQuiz({ id: 1, title: 'A' }),
+        makeQuiz({ id: 2, title: 'B lu' }),
+        makeQuiz({ id: 3, title: 'C' }),
+      ]);
+      await flushTask();
+      reorder.rejectInBatch(1);
+      await flushTask();
+    });
+    expect(await screen.findByText(editorT.reorderError)).toBeTruthy();
+    expect(shownIds()).toEqual(['2', '1', '3']);
+    expect(screen.getByText('B lu')).toBeTruthy();
+    const sidebar = onQuizzesChange.mock.calls.at(-1)![0] as Quiz[];
+    expect(sidebar.map((q) => q.title)).toEqual(['B lu', 'A', 'C']);
+  });
+
+  it('lecture (ordre lu appliqué) puis suppression répondue sans rendu entre les deux : le contenu lu reste', async () => {
+    // Aucun réordre en vol : l'ordre lu est appliqué. La suppression répondue dans le même lot
+    // doit partir de la liste lue (ref à jour), pas de celle du dernier rendu.
+    let resolveDelete!: () => void;
+    const onDeleteQuiz = vi.fn(() => new Promise<void>((res) => (resolveDelete = res)));
+    const { onQuizzesChange, relist, answerRead } = await renderWithRelist(
+      vi.fn(async () => {}),
+      undefined,
+      vi.fn(),
+      { onDeleteQuiz }
+    );
+    await relist();
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('B')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(onDeleteQuiz).toHaveBeenCalledWith(2));
+    await act(async () => {
+      answerRead([
+        makeQuiz({ id: 3, title: 'C' }),
+        makeQuiz({ id: 1, title: 'A lu' }),
+        makeQuiz({ id: 2, title: 'B' }),
+      ]);
+      await flushTask();
+      resolveDelete();
+      await flushTask();
+    });
+    expect(shownIds()).toEqual(['3', '1']);
+    expect(screen.getByText('A lu')).toBeTruthy();
+    const sidebar = onQuizzesChange.mock.calls.at(-1)![0] as Quiz[];
+    expect(sidebar.map((q) => q.title)).toEqual(['C', 'A lu']);
   });
 
   it('exception du parent pendant un retour arrière : la file des réordres n’est pas bloquée', async () => {

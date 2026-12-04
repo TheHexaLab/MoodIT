@@ -857,7 +857,17 @@ class DockerEvaluatorTest {
                         offending.add(d.getFileName() + "/Dockerfile:" + (i + 1) + " (fin de fichier)");
                         continue;
                     }
-                    String nextLine = lines.get(i + 1).strip();
+                    // Docker retire les lignes de commentaire à l'intérieur d'une continuation :
+                    // c'est la première ligne NON commentée qui suit la barre oblique qui est avalée.
+                    int next = i + 1;
+                    while (next < lines.size() && lines.get(next).strip().startsWith("#")) {
+                        next++;
+                    }
+                    if (next == lines.size()) {
+                        offending.add(d.getFileName() + "/Dockerfile:" + (i + 1) + " (fin de fichier)");
+                        continue;
+                    }
+                    String nextLine = lines.get(next).strip();
                     String keyword = nextLine.split("\\s+", 2)[0].toUpperCase(java.util.Locale.ROOT);
                     if (nextLine.isEmpty()) {
                         offending.add(d.getFileName() + "/Dockerfile:" + (i + 1) + " (ligne vide)");

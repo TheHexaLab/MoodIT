@@ -716,15 +716,17 @@ class RpcGradingIntegrationTest {
     @Test
     void go_submitted_type_or_constructor_cannot_shadow_a_builtin() {
         // Revue #246 : les noms de type et les constructeurs de l'API objet sont déclarés au
-        // niveau du paquet du noteur, comme les fonctions : même refus explicite (ici un
-        // constructeur `recover`, qui masquait la fonction intégrée du même nom).
-        TestResult r = grade("Go", "return NewBoite(2).Valeur() == 2",
+        // niveau du paquet du noteur, comme les fonctions : même refus explicite. Ici un
+        // constructeur `max` que le harnais NOMME, et qui masquerait l'intégrée `max` dans le
+        // noteur. `max` n'est pas dans GO_SERVER_PREDECLARED : seul le refus des noms soumis que
+        // le harnais emploie peut le produire (un nom dont le serveur se sert, comme `recover`,
+        // serait refusé de toute façon et ne prouverait rien).
+        TestResult r = grade("Go", "return max(2).Valeur() == 2",
                 "package main\n\ntype Boite struct{ v int }\n\n"
-                        + "func NewBoite(v int) *Boite { return &Boite{v} }\n\n"
-                        + "func recover() *Boite { return &Boite{0} }\n\n"
+                        + "func max(v int) *Boite { return &Boite{v} }\n\n"
                         + "func (b *Boite) Valeur() int { return b.v }\n");
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).contains("réservé").contains("recover");
+        assertThat(r.detail()).contains("réservé").contains("« max »");
     }
 
     @Test

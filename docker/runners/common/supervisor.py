@@ -2063,7 +2063,8 @@ def note_grader_fs_full(state, detail):
     event("noteur_sature", case=state.case, detail=detail)
 
 
-# Diagnostic d'ÉCRITURE IMPOSSIBLE (ENOSPC, EDQUOT) d'un compilateur du NOTEUR, en fin de ligne.
+# Diagnostic d'ÉCRITURE IMPOSSIBLE (ENOSPC, EDQUOT) d'un compilateur du NOTEUR : en fin de ligne,
+# sauf mcs, reconnu par sa ligne entière `error CS0016: … Disk full. Path …`.
 # Relevé dans les images (tmpfs de sortie et TMPDIR pleins, en octets ou en inodes) :
 #   a.c:1:1: fatal error: error closing /t/cc2nL6dK.s: No space left on device      (gcc, g++)
 #   Cannot create temporary file in /t/: No space left on device       (gcc ; SIGABRT : tool_killed)
