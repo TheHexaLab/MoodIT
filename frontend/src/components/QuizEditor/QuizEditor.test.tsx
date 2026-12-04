@@ -1064,6 +1064,101 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(screen.queryByText(editorT.loadError)).toBeNull();
   });
 
+  /** Quiz A et B ; le détail de A (crayon) reste en vol jusqu'à `resolveDetail`. */
+  function renderWithSlowDetail(extra: Partial<React.ComponentProps<typeof QuizEditor>['handlers']> = {}) {
+    const resolvers: ((q: Quiz) => void)[] = [];
+    const onFetchQuiz = vi.fn(() => new Promise<Quiz>((res) => resolvers.push(res)));
+    const onDeleteQuiz = vi.fn(async () => {});
+    const onQuizzesChange = vi.fn();
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onFetchQuiz, onDeleteQuiz, ...extra },
+      onQuizzesChange,
+    });
+    const detailA = makeQuiz({
+      id: 1,
+      title: 'A',
+      questions: [{ id: 7, qType: 'true_false', prompt: 'Énoncé de A', totalScore: 1 }],
+    });
+    const resolveDetail = (i = 0) => act(async () => resolvers[i](detailA));
+    return { onFetchQuiz, onDeleteQuiz, onQuizzesChange, resolveDetail };
+  }
+
+  it('crayon puis corbeille du même quiz, détail arrivé pendant la confirmation : rien ne s’ouvre derrière', async () => {
+    // Revue #246 : le détail ouvrait le formulaire de A derrière la confirmation ; après la
+    // suppression, coquille « Modifier le quiz » vide, et le chevron (« Annuler ») ressuscitait A.
+    const { onDeleteQuiz, onQuizzesChange, resolveDetail } = renderWithSlowDetail();
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('A')));
+    expect(screen.getByText(editorT.deleteQuizTitle)).toBeTruthy();
+    await resolveDetail();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(onDeleteQuiz).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(screen.queryByText('A')).toBeNull());
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+    expect(screen.queryByLabelText(/retour/i)).toBeNull();
+    const lastCommit = onQuizzesChange.mock.calls.at(-1)?.[0] as Quiz[];
+    expect(lastCommit.map((q) => q.id)).toEqual([2]);
+  });
+
+  it('crayon puis suppression confirmée, détail arrivé après : le quiz supprimé ne revient pas', async () => {
+    // Revue #246 : le détail réinsérait A dans la liste et ouvrait son formulaire ; « Enregistrer »
+    // faisait alors un PUT sur un quiz supprimé.
+    const onUpdateQuiz = vi.fn(async (_id: number, quiz: Quiz) => quiz);
+    const { onDeleteQuiz, resolveDetail } = renderWithSlowDetail({ onUpdateQuiz });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('A')));
+    fireEvent.click(screen.getByText('Supprimer'));
+    await waitFor(() => expect(onDeleteQuiz).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(screen.queryByText('A')).toBeNull());
+    await resolveDetail();
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+    expect(screen.queryByText('A')).toBeNull();
+    expect(screen.getByText('B')).toBeTruthy();
+    expect(onUpdateQuiz).not.toHaveBeenCalled();
+  });
+
+  it('confirmation de suppression annulée : le crayon est libre et rouvre le quiz', async () => {
+    const { onFetchQuiz, onDeleteQuiz, resolveDetail } = renderWithSlowDetail();
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.deleteAria('A')));
+    fireEvent.click(screen.getByText('Annuler'));
+    expect(onDeleteQuiz).not.toHaveBeenCalled();
+    const pencilA = screen.getByLabelText(listT.editAria('A')) as HTMLButtonElement;
+    expect(pencilA.getAttribute('aria-busy')).toBe('false');
+    expect(pencilA.disabled).toBe(false);
+    // L'ouverture abandonnée répond : elle n'ouvre rien.
+    await resolveDetail(0);
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+    // Nouveau clic : nouvelle ouverture, qui navigue.
+    fireEvent.click(pencilA);
+    expect(onFetchQuiz).toHaveBeenCalledTimes(2);
+    await resolveDetail(1);
+    expect(await screen.findByText(editorT.editQuizTitle)).toBeTruthy();
+    expect(screen.getByText('Énoncé de A')).toBeTruthy();
+  });
+
+  it('réordre pendant l’ouverture d’un quiz : « Annuler » du formulaire garde le nouvel ordre', async () => {
+    // L'instantané « Annuler » était pris au clic sur le crayon : il défaisait localement un
+    // réordre fait pendant le chargement du détail (déjà persisté et remonté à la sidebar).
+    const onReorderQuizzes = vi.fn(async () => {});
+    const { resolveDetail } = renderWithSlowDetail({ onReorderQuizzes });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    dragRow('1', '2');
+    await waitFor(() => expect(onReorderQuizzes).toHaveBeenCalledWith(42, [2, 1]));
+    await resolveDetail();
+    expect(await screen.findByText(editorT.editQuizTitle)).toBeTruthy();
+    fireEvent.click(screen.getByText(formT.cancel));
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    const ids = [...document.querySelectorAll('[data-reorder-id]')].map((el) =>
+      el.getAttribute('data-reorder-id')
+    );
+    expect(ids).toEqual(['2', '1']);
+  });
+
   it('deux nouvelles questions reçoivent des identifiants distincts (aucune n’écrase l’autre)', async () => {
     renderEditor({
       quizzes: [makeQuiz({ id: 1, title: 'Q', questions: [] })],

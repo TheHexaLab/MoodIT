@@ -171,7 +171,13 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
   fichiers du noteur des compilés : monté en 0700 sous un parent livré root 0700 par les images,
   parent et racine root:<gid du noteur> en 0710 ensuite, l'UID étudiant n'en traverse pas le
   parent (ni `stat` ni `statfs` du tmpfs) ni n'y écrit — une saturation de ce tmpfs est une panne
-  de plateforme, cas interrompu —, mais il compte dans la mémoire du conteneur comme les trois autres — les
+  de plateforme, cas interrompu (`noteur_sature`) : ouverture, écriture ou fermeture des sources
+  du noteur et des sorties de ses compilations, `grader.err` (ouverture, fermeture, noteur sorti
+  en 0 sans jeton sous le plafond), et compilation du noteur ou sonde des noms réservés en échec
+  quand leur diagnostic dit l'écriture impossible (`No space left on device`, `Disk quota
+  exceeded`, `Disk full` de mcs) ou que le tmpfs reste sous 8 Mio ou 128 inodes libres ; une
+  compilation du noteur qui échoue sans le dire, sur un tmpfs que ses fichiers temporaires
+  retirés ont libéré, reste « Le harnais ne compile pas » —, mais il compte dans la mémoire du conteneur comme les trois autres — les
   images verrouillent leurs répertoires monde-inscriptibles (`/var/tmp`, `/go`, cargo…), le disque
   de l'hôte est donc hors d'atteinte du code étudiant — ; toutes les capacités retirées sauf le
   minimum du superviseur (chown/droits, setuid étudiant, kill, et `SYS_RESOURCE` pour l'ordre

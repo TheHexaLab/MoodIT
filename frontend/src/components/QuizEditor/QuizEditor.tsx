@@ -100,8 +100,11 @@ export function QuizEditor({
   const [view, setView] = useState<View>({ kind: 'list' });
   // Vue courante lue par les rappels asynchrones (réponse d'une relance arrivée après un retour).
   const viewRef = useRef(view);
+  // Liste courante lue au retour du détail d'un quiz (instantané « Annuler », cf. openEdit).
+  const quizzesRef = useRef(quizzes);
   useEffect(() => {
     viewRef.current = view;
+    quizzesRef.current = quizzes;
   });
   // Quiz dont le détail est en cours de chargement (clic sur le crayon) : pilote le
   // spinner du crayon dans la liste, le temps de `onFetchQuiz`.
@@ -251,13 +254,17 @@ export function QuizEditor({
       // la pastille) y laisserait des données périmées.
       if (!stillOpening()) return;
       invalidateListRead();
+      // Instantané repris sur la liste ACTUELLE : pendant le chargement, la liste a pu changer
+      // (réordre des quiz) ; celui pris au clic l'aurait défait à l'« Annuler ».
+      snapshotRef.current = quizzesRef.current;
       upsertQuiz(full);
     }
     setView({ kind: 'form', quizId: full.id, isNew: false });
   }
 
   /**
-   * L'enseignant quitte la liste (création, pastille « à revoir ») : l'ouverture en cours (crayon)
+   * L'enseignant quitte la liste (création, pastille « à revoir ») ou demande la suppression d'un
+   * quiz : l'ouverture en cours (crayon)
    * est abandonnée tout de suite, spinner compris. Sinon le crayon restait désactivé au retour
    * jusqu'à la réponse du détail, qui n'ouvrait alors plus rien.
    */
@@ -622,7 +629,15 @@ export function QuizEditor({
             labels={labels?.list}
             onCreate={openCreate}
             onEdit={openEdit}
-            onDelete={(quiz) => setPendingDelete({ kind: 'quiz', id: quiz.id, title: quiz.title })}
+            onDelete={(quiz) => {
+              // La confirmation de suppression est un autre choix : l'ouverture en cours (crayon)
+              // est abandonnée, quel que soit le quiz visé. Sinon le détail arrivé pendant la
+              // confirmation ouvrait le formulaire derrière elle (et un « Annuler » ressuscitait
+              // le quiz supprimé), ou arrivé après la suppression réinsérait le quiz supprimé.
+              // Confirmation annulée : le crayon est déjà libre, l'enseignant peut recliquer.
+              abandonOpening();
+              setPendingDelete({ kind: 'quiz', id: quiz.id, title: quiz.title });
+            }}
             onReview={
               handlers.onFetchReviewAttempts && handlers.onRegradeAttempt
                 ? (quiz) => {

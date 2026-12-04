@@ -430,13 +430,17 @@ public class DockerEvaluator {
         // Notation INCOMPLETE : une erreur interne du superviseur en traitant le code soumis, ou un
         // cas INTERROMPU par la plateforme (cause « interrompu » côté superviseur : compilation
         // du noteur, inventaire javap, javac du serveur RPC Java ou sonde des noms réservés,
-        // expirés ou tués). Ces
+        // expirés ou tués — cf. platform_aborted ; ou tmpfs du NOTEUR saturé — événement
+        // noteur_sature : ses sources, ses sorties, grader.err, ou une compilation du noteur en
+        // échec sur ce tmpfs plein, cf. note_grader_fs_full, exception_cause,
+        // note_grader_build_saturation). Ces
         // derniers arrivaient ici comme des verdicts ordinaires (passed=false) : un 0 définitif
         // que personne ne pouvait rejouer (regradeAttempt n'accepte que « à revoir »). Sur
         // le chemin interne, ce n'est pas une note (502, tentative a reprendre), mais c'est
         // COMPTE « sans verdict » (#116, S4). Seule la cause « erreur » peut venir du code soumis
         // (l'extraction des signatures et les bouchons le lisent) ; « interrompu » ne le peut pas
-        // (bornes du superviseur, cf. platform_aborted), mais le drapeau « incomplet » ne sépare
+        // (bornes du superviseur, et l'UID étudiant n'écrit pas sur le tmpfs du noteur), mais le
+        // drapeau « incomplet » ne sépare
         // pas les deux : un incident de plateforme compte donc aussi. Un bogue deterministe du superviseur sur
         // une soumission honnete finit ainsi « a revoir ». Un budget epuise, lui, reste une note partielle :
         // dans le conteneur l'attente de place a deja eu lieu, le budget ne mesure que le
@@ -476,8 +480,8 @@ public class DockerEvaluator {
         }
 
         // Événements du superviseur : JOURNALISÉS, et rien de plus. Ils portent sur
-        // l'INFRASTRUCTURE (espace_sature, budget_depasse, erreur_superviseur), sur la chaîne
-        // de notation elle-même (canari_incoherent) ou, en DEBUG, sur son fonctionnement normal
+        // l'INFRASTRUCTURE (espace_sature, noteur_sature, budget_depasse, erreur_superviseur),
+        // sur la chaîne de notation elle-même (canari_incoherent) ou, en DEBUG, sur son fonctionnement normal
         // (compilation du code soumis rejouée d'un cas à l'autre : un par cas, à chaque job) ;
         // le verdict du cas, lui, vient du superviseur, et une incohérence de canaris est
         // traitée plus bas pour TOUS les cas. Il n'y a plus d'événement qui accuse un cas en

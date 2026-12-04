@@ -3599,13 +3599,233 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertFalse(supervisor.grader_fs_full(self.full()))            # chemin inconnu
         self.assertFalse(supervisor.grader_fs_full(ValueError("fermé"), inside))
 
+    @staticmethod
+    def full_file(fail_on="write"):
+        """os.fdopen simulé : un fichier dont l'ÉCRITURE (ou la fermeture, qui vide le tampon)
+        échoue en ENOSPC SANS chemin — comme sur un tmpfs plein, où l'open réussit (vérifié :
+        filename=None). Le descripteur ouvert par write_private est bien fermé."""
+        class FullFile:
+            def __init__(self, fd, *args, **kwargs):
+                self.fd = fd
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                os.close(self.fd)
+                if fail_on == "close" and exc[0] is None:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return False
+
+            def write(self, text):
+                if fail_on == "write":
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return len(text)
+
+        return FullFile
+
+    def write_private_error(self, fpath, fail_on="write"):
+        with unittest.mock.patch.object(supervisor.os, "fdopen", self.full_file(fail_on)):
+            with self.assertRaises(OSError) as raised:
+                supervisor.write_private(fpath, "int main(void) { return 0; }\n")
+        return raised.exception
+
     def test_exception_on_the_grader_fs_interrupts_the_case(self):
-        # write_private d'une source du noteur, makedirs de son dossier : OSError qui remontait
-        # en « environnement » (« espace de travail épuisé ou modifié par le code soumis »).
+        # write_private d'une source du noteur sur son tmpfs plein : c'est l'ÉCRITURE qui
+        # échoue, et son OSError n'a pas de chemin — elle remontait en « environnement »
+        # (« espace de travail épuisé ou modifié par le code soumis », un 0 imputé). Relevée
+        # avec le chemin, elle est reconnue : cas interrompu.
+        os.makedirs(os.path.join(self.fs, "cas"))
+        source = os.path.join(self.fs, "cas", "noteur.c")
+        for fail_on in ("write", "close"):
+            error = self.write_private_error(source, fail_on)
+            self.assertEqual(errno.ENOSPC, error.errno)
+            self.assertEqual(source, error.filename)
+            self.assertIsNone(error.__cause__.filename)     # l'erreur d'origine, sans chemin
+            self.assertEqual("interrompu", supervisor.exception_cause(error))
+        # Même échec sur un fichier hors du tmpfs du noteur : l'environnement, comme avant.
+        with tempfile.TemporaryDirectory() as box:
+            error = self.write_private_error(os.path.join(box, "x.c"))
+            self.assertEqual("environnement", supervisor.exception_cause(error))
+        # Une OSError qui porte déjà son chemin (ouverture : EACCES…) n'est pas réécrite.
+        missing = os.path.join(self.fs, "absent", "noteur.c")
+        with self.assertRaises(OSError) as raised:
+            supervisor.write_private(missing, "x")
+        self.assertEqual(missing, raised.exception.filename)
+        self.assertIsNone(raised.exception.__cause__)
         self.assertEqual("interrompu", supervisor.exception_cause(
             self.full(os.path.join(self.fs, "cas", "noteur.c"))))
         self.assertEqual("environnement", supervisor.exception_cause(
             self.full(os.path.join("box", "x"))))
+
+    def test_grader_build_diagnostic_of_a_full_fs(self):
+        # Lignes RELEVÉES dans les images, tmpfs de sortie et TMPDIR pleins (octets, inodes).
+        measured = [
+            "a.c:1:1: fatal error: error closing /t/cc2nL6dK.s: No space left on device",
+            "Cannot create temporary file in /t/: No space left on device",
+            "  = note: /usr/bin/ld: final link failed: No space left on device",
+            "rustc-LLVM ERROR: IO failure on output stream: No space left on device",
+            'error: couldn\'t create a temp dir: No space left on device (os error 28) at path '
+            '"/t/rmetaLBAkkX"',
+            "go: creating work dir: mkdir /t/go-build4005580816: no space left on device",
+            "compile: writing output: write $WORK/b023/_pkg_.a: no space left on device",
+            "A.java:1: error: error while writing A: No space left on device",
+            "error CS0016: Could not write to file `a'. Disk full. Path /t/a.exe",
+            "cc1: error: /t/x.o: Disk quota exceeded",
+            "write /t/x: disk quota exceeded",
+        ]
+        for line in measured:
+            self.assertTrue(supervisor.GRADER_BUILD_FULL.search("en-tête\n" + line + "\nfin"),
+                            line)
+        # Un vrai diagnostic n'en est pas un ; ni un identifiant (le code soumis n'entre dans
+        # la source du noteur que par des \w+) ; ni la phrase hors de sa place.
+        for line in ["noteur.c:3:5: error: 'moitie' undeclared",
+                     "noteur.go:4:2: undefined: No_space_left_on_device",
+                     "error: No space left on device is not a type",
+                     "No space left on device",
+                     "warning CS0618: `Disk full. Path x' is obsolete",
+                     "error CS0016: Could not write to file `a'. Disk full."]:
+            self.assertIsNone(supervisor.GRADER_BUILD_FULL.search(line), line)
+
+    @staticmethod
+    def statvfs(free_bytes=100 * 1024 * 1024, free_inodes=3000):
+        return types.SimpleNamespace(f_bavail=free_bytes // 4096, f_frsize=4096,
+                                     f_favail=free_inodes)
+
+    def exhausted(self, **kwargs):
+        with unittest.mock.patch.object(supervisor.os, "statvfs", create=True,
+                                        return_value=self.statvfs(**kwargs)) as probe:
+            result = supervisor.grader_fs_exhausted()
+        probe.assert_called_once_with(self.fs)              # le tmpfs du NOTEUR, pas /box
+        return result
+
+    def test_grader_fs_exhausted_in_bytes_or_inodes(self):
+        self.assertFalse(self.exhausted())
+        self.assertTrue(self.exhausted(free_bytes=supervisor.GRADER_MIN_FREE_BYTES - 4096))
+        self.assertFalse(self.exhausted(free_bytes=supervisor.GRADER_MIN_FREE_BYTES))
+        self.assertTrue(self.exhausted(free_inodes=supervisor.GRADER_MIN_FREE_INODES - 1))
+        self.assertFalse(self.exhausted(free_inodes=supervisor.GRADER_MIN_FREE_INODES))
+        # Seuils loin de ce que laisse un échec ordinaire (≥ ~70 Mo, ~2 900 inodes sur le plus
+        # petit tmpfs : 128 Mo, 4 096 inodes, moins le cache Go à froid) et au-dessus de ce
+        # qu'une compilation du noteur demande (rustc ~4 Mo ; go build à froid, 1 059 inodes,
+        # ne tient de toute façon pas dans GRADER_MIN_FREE_INODES).
+        self.assertLessEqual(supervisor.GRADER_MIN_FREE_BYTES, 16 * 1024 * 1024)
+        self.assertGreaterEqual(supervisor.GRADER_MIN_FREE_BYTES, 4 * 1024 * 1024)
+        self.assertLess(supervisor.GRADER_MIN_FREE_INODES, 4096 - 1060)
+        # statvfs refusé, ou absent (Windows) : rien à conclure.
+        with unittest.mock.patch.object(supervisor.os, "statvfs", create=True,
+                                        side_effect=OSError(errno.ENOENT, "absent")):
+            self.assertFalse(supervisor.grader_fs_exhausted())
+        with unittest.mock.patch.object(supervisor, "os", types.SimpleNamespace()):
+            self.assertFalse(supervisor.grader_fs_exhausted())
+
+    def build_failure(self, diagnostic, expired=False, code=1, **statvfs):
+        with unittest.mock.patch.object(supervisor.os, "statvfs", create=True,
+                                        return_value=self.statvfs(**statvfs)):
+            return supervisor.grader_build_failure(expired, code, "contre le code soumis",
+                                                   diagnostic)
+
+    def test_grader_build_failure_on_a_full_grader_fs(self):
+        # Diagnostic de saturation (passagère : le compilateur a retiré ses fichiers, le tmpfs
+        # a de nouveau de la place) → saturation notée, message inchangé.
+        detail = self.build_failure("a.c:1:1: fatal error: error closing /x/cc.s: "
+                                    "No space left on device")
+        self.assertTrue(detail.startswith(supervisor.HARNESS_BUILD_ERROR))
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
+        self.assertEqual(7, supervisor.EVENTS[-1]["case"])
+        # Diagnostic quelconque mais tmpfs qui RESTE plein (cache Go : `go build` rend alors
+        # « package fmt is not in std », mesuré) → saturation notée aussi.
+        supervisor.EXIT_STATE = supervisor.ExitState(8)
+        self.build_failure("a.go:2:8: package fmt is not in std (/usr/local/go/src/fmt)",
+                           free_bytes=0)
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        supervisor.EXIT_STATE = supervisor.ExitState(9)
+        self.build_failure("x", free_inodes=0)
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        # Vrai diagnostic du harnais, tmpfs sain : une note, comme avant.
+        supervisor.EXIT_STATE = supervisor.ExitState(10)
+        events = len(supervisor.EVENTS)
+        detail = self.build_failure("noteur.c:3:5: error: 'moitie' undeclared")
+        self.assertFalse(supervisor.EXIT_STATE.grader_lost)
+        self.assertEqual(events, len(supervisor.EVENTS))
+        self.assertIn("moitie", detail)
+        # Expirée ou tuée : déjà « interrompu » (platform_aborted), pas d'événement de plus.
+        for expired, code in ((True, None), (False, -9)):
+            supervisor.EXIT_STATE = supervisor.ExitState(11)
+            detail = self.build_failure("No space left on device", expired, code, free_bytes=0)
+            self.assertTrue(supervisor.platform_aborted(detail))
+            self.assertFalse(supervisor.EXIT_STATE.grader_lost)
+
+    def test_execute_case_interrupts_a_harness_build_failed_for_space(self):
+        def runner(case_dir, env, timeout_s, case_index):
+            return None, supervisor.grader_build_failure(
+                False, 1, "contre le code soumis",
+                "  = note: /usr/bin/ld: final link failed: No space left on device")
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 4}, 5)
+        self.assertFalse(outcome.passed)
+        self.assertEqual("interrompu", outcome.cause)   # et non un 0 « Le harnais ne compile pas »
+        self.assertEqual(supervisor.GRADER_FS_FULL_DETAIL, outcome.detail)
+        self.assertTrue(outcome.skipped)
+        self.assertTrue(supervisor.job_incomplete("ok", [outcome]))
+
+    def test_reserved_name_probe_failed_for_space_interrupts(self):
+        # Sonde refusée parce que le tmpfs du noteur est plein : elle ne dit rien du nom. Lue
+        # comme « ne compile pas », elle refusait un nom innocent (« nom réservé »).
+        directory = os.path.join(self.fs, "case_0")
+        os.makedirs(directory)
+
+        def full_probe(cmd, cwd, env, timeout_s, out_path, err_path, *rest, **kwargs):
+            with open(err_path, "w", encoding="utf-8") as f:
+                f.write("sonde.c:1:1: fatal error: error closing /x/cc.s: No space left on device\n")
+            return 1, False
+
+        with unittest.mock.patch.object(supervisor, "run_proc", full_probe), \
+                unittest.mock.patch.object(supervisor, "grader_private_dir",
+                                           lambda d: directory), \
+                unittest.mock.patch.object(supervisor, "grader_build_env", lambda d, e: {}):
+            with self.assertRaises(supervisor.ToolAborted) as raised:
+                supervisor.c_reserved_names(["valeur"], "gcc", "-std=c17", directory, {})
+        self.assertTrue(supervisor.platform_aborted(raised.exception.args[0]))
+        self.assertTrue(supervisor.EXIT_STATE.grader_lost)
+        self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
+
+    def test_harness_output_at_cap_says_the_harness_wrote_too_much(self):
+        # grader.err au plafond FSIZE_LIMIT : c'est le HARNAIS qui a trop écrit (perte, cause
+        # inchangée) ; le détail ne doit pas accuser le code soumis.
+        err_path = os.path.join(self.fs, "grader.err")
+        with open(err_path, "wb") as f:
+            f.truncate(supervisor.FSIZE_LIMIT)
+
+        def runner(case_dir, env, timeout_s, case_index):
+            supervisor.note_grader_output_lost(0, False, err_path)
+            return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 4}, 5)
+        self.assertEqual(supervisor.GRADER_ERR_CAPPED_DETAIL, outcome.detail)
+        self.assertNotIn("code écrit", outcome.detail)
+        self.assertIn("harnais", outcome.detail)
+        self.assertTrue(outcome.skipped)
+        self.assertIsNone(outcome.cause)                # même traitement qu'avant
+        self.assertEqual("espace_sature", supervisor.EVENTS[-1]["type"])
+
+        # Perte sur /box (sorties du code soumis) : le détail d'avant.
+        def box_runner(case_dir, env, timeout_s, case_index):
+            supervisor.EXIT_STATE.lost = True
+            return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": box_runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 5}, 5)
+        self.assertIn("le code écrit trop de fichiers", outcome.detail)
 
     def test_execute_case_interrupts_on_grader_fs_saturation(self):
         def runner(case_dir, env, timeout_s, case_index):
@@ -3700,16 +3920,19 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
 
     def test_main_reports_a_grader_fs_exception_as_interrupted(self):
-        # Une OSError de saturation du tmpfs du noteur qui remonte du cas (write_private d'une
-        # source du noteur) : cas interrompu, job « incomplet », détail neutre.
+        # Une OSError de saturation du tmpfs du noteur qui remonte du cas, produite comme sur
+        # le vrai chemin : le VRAI write_private, dont l'écriture échoue sans chemin (os.fdopen
+        # simulé, cf. full_file) → cas interrompu, job « incomplet », détail neutre.
         cases = [{"index": 0, "name": "a"}, {"index": 1, "canary": "pass"},
                  {"index": 2, "canary": "fail"}]
-        fs = self.fs
+        case_dir = os.path.join(self.fs, "cas")
+        os.makedirs(case_dir)
+        full_file = self.full_file()
 
         def execute(language, case, timeout_s):
             if case["index"] == 0:
-                raise OSError(errno.ENOSPC, "No space left on device",
-                              os.path.join(fs, "cas", "noteur.c"))
+                with unittest.mock.patch.object(supervisor.os, "fdopen", full_file):
+                    supervisor.write_private(os.path.join(case_dir, "noteur.c"), "int x;\n")
             return supervisor.CaseOutcome(case.get("canary") == "pass", None, ran=True), 5
 
         out = io.StringIO()
@@ -6378,15 +6601,18 @@ class PlatformInterruptionTest(unittest.TestCase):
 
     def test_runners_give_the_whole_grader_stderr(self):
         # La signature du pilote vient en DERNIER : les cinq runners doivent passer le stderr
-        # ENTIER du noteur à harness_build_failure (qui tronque lui-même son message). Un
+        # ENTIER du noteur à grader_build_failure (qui tronque lui-même son message). Un
         # `[:1500]` remis avant l'appel — sur l'argument ou sur la variable qui le porte —
         # cachait un noteur tué derrière ses avertissements. Seul le message « Échec de
-        # compilation » du code soumis est encore tronqué dans le runner.
+        # compilation » du code soumis est encore tronqué dans le runner. Et toujours par
+        # grader_build_failure, jamais harness_build_failure directement : elle reconnaît la
+        # saturation du tmpfs du noteur (note_grader_build_saturation).
         for runner in (supervisor.run_java_rpc, supervisor.run_csharp_rpc,
                        supervisor.run_rust_rpc, supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
                 source = inspect.getsource(runner)
-                self.assertEqual(1, source.count("harness_build_failure("))
+                self.assertEqual(1, source.count("grader_build_failure("))
+                self.assertNotIn("harness_build_failure(", source)
                 for line in source.splitlines():
                     if re.search(r"\[\s*:\s*\d+\s*\]", line):
                         self.assertTrue(

@@ -201,8 +201,11 @@ public class DockerSandbox {
      * ({@code /noteur}), le tmpfs restait sondable malgré sa racine en 0710 — stat(2) et
      * statfs(2) n'exigent que la traversée des parents, et {@code statfs("/noteur")} donnait au
      * code soumis l'occupation du noteur. Mesuré dans les images : sous ce parent, statvfs et
-     * stat du tmpfs rendent EACCES à un autre UID, et réussissent pour le noteur
-     * (RunnerSandboxIntegrationTest.grader_fs_cannot_be_probed_by_the_submitted_code).
+     * stat du tmpfs rendent EACCES à un autre UID
+     * (RunnerSandboxIntegrationTest.grader_fs_cannot_be_probed_by_the_submitted_code, côté
+     * étudiant), et le noteur y travaille : il y est compilé et y ouvre sa source
+     * (RpcGradingIntegrationTest.grader_inclusion_at_compile_time_refused, volet 1, côté
+     * noteur).
      * {@code exec} : le binaire du noteur s'y exécute. Non compté parmi les points d'écriture de
      * l'UID étudiant, mais compté dans la mémoire du conteneur comme les trois autres.
      */

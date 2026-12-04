@@ -24,8 +24,10 @@ const reviewT = defaultReviewAttemptsLabels;
  * Élément focalisé à l'instant PRÉCIS où `isShown()` devient vrai, relevé par un observateur de
  * mutation : il passe avant le planificateur de React, donc avant tout effet passif (cf.
  * AssignmentTeams.test). Un `waitFor` ne distingue pas un effet de mise en page d'un effet
- * passif : RTL laisse passer un tour de boucle après lui, qui vide les effets passifs. Hors
- * `act` (qui les viderait aussi) le temps de l'attente.
+ * passif, et ne garantit pas non plus que les effets passifs ont couru quand il rend la main
+ * (mise à jour hors `act`, ordonnanceur de React à budget de temps) : un focus vérifié après lui
+ * peut dépendre de la charge de la machine. Hors `act` (qui viderait les effets passifs) le temps
+ * de l'attente.
  */
 async function focusWhenShown(trigger: () => void, isShown: () => boolean): Promise<Element | null> {
   const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };

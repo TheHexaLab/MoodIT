@@ -163,11 +163,15 @@ const QuizView: React.FC<QuizViewProps> = ({
   // pas encore celui de la vue finale. La restitution est donc ARMÉE à la fermeture (erreur non
   // nulle → nulle), désarmée si une nouvelle erreur s'affiche, et consommée seulement hors
   // occupation.
+  // Effet de MISE EN PAGE (comme AttemptBar et ReviewAttemptsBody) : le focus est posé dans le
+  // commit qui affiche la vue finale, sans instant où il reste sur <body> — un effet passif
+  // laissait cette fenêtre ouverte jusqu'à son passage. La restitution du popup à sa fermeture
+  // (Popup) ne reprend qu'un focus orphelin : elle ne défait pas celui posé ici.
   const contentRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLSpanElement>(null);
   const hadSubmitErrorRef = useRef(false);
   const restorePendingRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const hadSubmitError = hadSubmitErrorRef.current;
     hadSubmitErrorRef.current = attempt.submitError != null;
     if (attempt.submitError != null) restorePendingRef.current = false;

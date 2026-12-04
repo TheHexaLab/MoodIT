@@ -85,8 +85,10 @@ function renderView(opts: RenderOpts = {}) {
  * Élément focalisé à l'instant PRÉCIS où `isShown()` devient vrai, relevé par un observateur de
  * mutation : il passe avant le planificateur de React, donc avant tout effet passif (cf.
  * AssignmentTeams.test). Un `waitFor` ne distingue pas un effet de mise en page d'un effet
- * passif : RTL laisse passer un tour de boucle après lui, qui vide les effets passifs. Hors
- * `act` (qui les viderait aussi) le temps de l'attente.
+ * passif, et ne garantit pas non plus que les effets passifs ont couru quand il rend la main
+ * (mise à jour hors `act`, ordonnanceur de React à budget de temps) : un focus vérifié après lui
+ * peut dépendre de la charge de la machine. Hors `act` (qui viderait les effets passifs) le temps
+ * de l'attente.
  */
 async function focusWhenShown(trigger: () => void, isShown: () => boolean): Promise<Element | null> {
   const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -499,11 +501,16 @@ describe('QuizView — pied de navigation', () => {
     }
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(onSubmitQuiz).toHaveBeenCalledTimes(2);
-    rerender(<QuizView {...props} attemptOutcome={{ quizId: 55, attemptId: 9, ok: true }} />);
-    await waitFor(() => expect(screen.getByText('Quiz hebdo — terminé !')).toBeTruthy());
-    expect(document.activeElement).not.toBe(document.body);
+    // Focus relevé à l'instant où le résumé apparaît : la restitution est un effet de MISE EN
+    // PAGE, déjà passé à ce moment-là. Vérifié après un simple `waitFor`, un effet passif pouvait
+    // ne pas avoir couru (échec intermittent sous charge).
+    const focused = await focusWhenShown(
+      () => rerender(<QuizView {...props} attemptOutcome={{ quizId: 55, attemptId: 9, ok: true }} />),
+      () => screen.queryByText('Quiz hebdo — terminé !') != null
+    );
     // Bouton principal du pied du résumé.
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Refaire le quiz' }));
+    expect(focused).toBe(screen.getByRole('button', { name: 'Refaire le quiz' }));
+    expect(document.activeElement).toBe(focused);
   });
 
   it('409 « déjà soumis » vers une tentative à revoir sans reprise : focus rendu au titre (pas de pied)', async () => {

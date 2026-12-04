@@ -124,9 +124,14 @@ class ExitState:
     `lost` est posé quand une sortie de COMPILATION ou d'OUTIL (pompes de run_proc) n'a pas pu
     être écrite, ou quand le stderr de l'étudiant du couple n'a pas pu être ouvert ou fermé
     (run_pair) : des fichiers de /box, que le code soumis peut remplir — cause « espace ».
+    Il l'est aussi, avec `grader_err_capped`, quand le noteur est sorti en 0 sans jeton et que
+    `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost) : c'est alors le HARNAIS
+    qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit.
     `grader_lost` est posé quand la perte a eu lieu sur le tmpfs du NOTEUR (GRADER_PRIVATE) :
-    ENOSPC/EDQUOT sur ses sorties de compilation ou sur `grader.err`, ou noteur sorti en 0
-    sans que son nonce paraisse sur `grader.err` (note_grader_output_lost). Seuls root et le
+    ENOSPC/EDQUOT sur ses sorties de compilation, sur `grader.err` ou sur une de ses sources
+    (write_private), compilation du noteur en échec sur ce tmpfs saturé
+    (note_grader_build_saturation), ou noteur sorti en 0 sans que son nonce paraisse sur
+    `grader.err` sous le plafond (note_grader_output_lost). Seuls root et le
     noteur écrivent sur ce tmpfs : c'est une panne de PLATEFORME, cause « interrompu »
     (cf. note_grader_fs_full). Le verdict, lui, ne passe pas par les pompes : il est le nonce
     sur `grader.err`, fichier que seul le noteur écrit. Sans ces états, un cas tombé sur un
@@ -140,6 +145,8 @@ class ExitState:
 
     def __init__(self, case_index=None):
         self.lost = False
+        # `lost` vient de `grader.err` au plafond FSIZE_LIMIT : le harnais a trop écrit.
+        self.grader_err_capped = False
         self.grader_lost = False
         self.case = case_index
         # Un processus du cas est mort PAR SIGNAL (OOM du cgroup, SIGSEGV…). Posé ici plutôt
@@ -1414,10 +1421,22 @@ def write_private(fpath, src_text):
     """Fichier SECRET (noteur : harnais + nonce) en 0600 root DES SA CREATION.
 
     Ouvert puis ecrit en 0644 par defaut, il restait lisible de tous pendant toute la fenetre
-    des compilations — le chmod d'apres-coup fermait la porte apres le passage."""
+    des compilations — le chmod d'apres-coup fermait la porte apres le passage.
+
+    Une OSError de l'ECRITURE ou de la FERMETURE (write/flush, ou close qui vide le tampon) n'a
+    pas de `filename` : sur un tmpfs, c'est elle qui echoue quand les octets manquent — l'open
+    ne reserve rien. Relevee avec `filename=fpath`, pour que grader_fs_full reconnaisse le tmpfs
+    du noteur (exception_cause : « interrompu ») ; sans lui, la saturation devenait
+    « environnement », un 0 imputé à l'étudiant. Seul ecrivain du superviseur sur ce tmpfs avec
+    l'ouverture de `grader.err` (run_pair) et la creation des dossiers, qui portent le chemin."""
     fd = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(src_text)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(src_text)
+    except OSError as e:
+        if e.filename is not None:
+            raise
+        raise OSError(e.errno, e.strerror, fpath) from e
 
 
 def lock_src_dir(case_dir):
@@ -1870,8 +1889,10 @@ class CaseOutcome:
         #   "erreur"       exception de LOGIQUE du superviseur pendant le cas (sauté) ;
         #   "interrompu"   la plateforme l'a interrompu sans verdict : compilation du noteur ou
         #                  outil expirés ou tués — par un signal, ou leur travailleur sous un
-        #                  pilote qui sort en 1 (cf. tool_killed, platform_aborted) — jamais
-        #                  provocable par le code soumis, refusé en amont par des bornes.
+        #                  pilote qui sort en 1 (cf. tool_killed, platform_aborted) —, ou tmpfs
+        #                  du NOTEUR saturé (note_grader_fs_full : sources, sorties, compilation,
+        #                  grader.err ; exception_cause) ; jamais provocable par le code soumis,
+        #                  refusé en amont par des bornes et qui n'écrit pas sur ce tmpfs.
         # IMPUTABLES (le cas est noté, en échec ; un canari ainsi sauté n'accuse pas) :
         #   "budget"       budget global de la notation épuisé avant le cas (sauté) ;
         #   "espace"       /box saturé par le code soumis, avant le cas ou par sa compilation
@@ -1916,7 +1937,8 @@ def exception_cause(e):
     verdict » (#116, S4), et un bogue deterministe sur une soumission honnete finit « a revoir ».
 
     Exception : une SATURATION du tmpfs du noteur (grader_fs_full — ecriture d'une source du
-    noteur, creation de son dossier) n'est pas l'environnement de l'etudiant, qui n'y ecrit pas :
+    noteur, que write_private releve avec son chemin, creation de son dossier) n'est pas
+    l'environnement de l'etudiant, qui n'y ecrit pas :
     cause « interrompu », panne de plateforme (cf. note_grader_fs_full)."""
     if grader_fs_full(e):
         return "interrompu"
@@ -1969,10 +1991,18 @@ def note_grader_output_lost(code, passed, err_path=None):
         return
     if err_path is not None and grader_err_at_cap(err_path):
         EXIT_STATE.lost = True
+        EXIT_STATE.grader_err_capped = True
         event("espace_sature", case=EXIT_STATE.case,
               detail="noteur sorti en 0 sans jeton : grader.err au plafond de taille")
         return
     note_grader_fs_full(EXIT_STATE, "noteur sorti en 0 sans jeton : écriture perdue sur son tmpfs")
+
+
+# Détail d'un cas dont le noteur est sorti en 0 sans jeton, `grader.err` au plafond FSIZE_LIMIT
+# (note_grader_output_lost) : le harnais a trop écrit sur sa sortie d'erreur. Texte montré.
+GRADER_ERR_CAPPED_DETAIL = ("Sortie d'erreur du programme de correction saturée : le harnais "
+                            "écrit trop (plafond de taille atteint), son verdict est perdu — "
+                            "notation impossible")
 
 
 def grader_err_at_cap(err_path):
@@ -2026,12 +2056,96 @@ def note_grader_fs_full(state, detail):
     event("noteur_sature", case=state.case, detail=detail)
 
 
+# Diagnostic d'ÉCRITURE IMPOSSIBLE (ENOSPC, EDQUOT) d'un compilateur du NOTEUR, en fin de ligne.
+# Relevé dans les images (tmpfs de sortie et TMPDIR pleins, en octets ou en inodes) :
+#   a.c:1:1: fatal error: error closing /t/cc2nL6dK.s: No space left on device      (gcc, g++)
+#   Cannot create temporary file in /t/: No space left on device       (gcc ; SIGABRT : tool_killed)
+#     = note: /usr/bin/ld: final link failed: No space left on device  (rustc → cc → ld)
+#   rustc-LLVM ERROR: IO failure on output stream: No space left on device
+#   error: couldn't create a temp dir: No space left on device (os error 28) at path "/t/rmeta…"
+#   go: creating work dir: mkdir /t/go-build4005580816: no space left on device
+#   compile: writing output: write $WORK/b023/_pkg_.a: no space left on device       (go build)
+#   A.java:1: error: error while writing A: No space left on device                  (javac)
+#   error CS0016: Could not write to file `a'. Disk full. Path /t/a.exe              (mcs)
+# « Disk quota exceeded » est le strerror d'EDQUOT. Le code soumis ne peut pas forger ces lignes :
+# il n'entre dans la source du noteur que par des IDENTIFIANTS (\w+, sans espace) et des types
+# d'une liste fermée (bouchons générés), et aucun compilateur du noteur ne lit d'artefact soumis
+# (pas de -r: vers une DLL soumise, pas de classpath, pas d'en-tête) : la phrase, ses espaces et
+# le « : » qui la précède viennent du compilateur ou du harnais du prof.
+GRADER_BUILD_FULL = re.compile(
+    r": (?:No space left on device|no space left on device|Disk quota exceeded"
+    r"|disk quota exceeded)(?: \(os error \d+\)(?: at path .*)?)?\r?$"
+    r"|^error CS0016: .*\. Disk full\. Path \S.*$", re.M)
+
+# Seuils sous lesquels le tmpfs du noteur est SATURÉ après une compilation du noteur en échec
+# (grader_fs_exhausted). Taille : 15 % de la mémoire, au moins 128 Mo, et 4 096 inodes
+# (DockerSandbox.graderSizeMb, GRADER_INODES) ; ce qui y SURVIT à un cas se réduit au cache Go
+# du noteur (48 Mo et ~1 060 inodes à froid, puis rien : drop_new_cache_files), le reste est
+# retiré avec le dossier du cas. Une compilation en échec ordinaire (vrai diagnostic du harnais)
+# laisse donc au moins ~70 Mo et ~2 900 inodes libres, loin des seuils : ils ne la requalifient
+# jamais. Sous 8 Mio, l'édition de liens d'un noteur ne tient plus (rustc : ~4 Mo mesurés pour
+# un noteur minimal) ; sous 128 inodes, un `go build` à froid non plus (pic de 1 059). Ces seuils
+# ne voient que la saturation qui DURE (cache Go, résidus) : les compilateurs retirent leurs
+# fichiers temporaires en échouant (mesuré : rustc échoué à 1 Mio libre en laisse 1 016 Kio),
+# d'où aussi la lecture du diagnostic (GRADER_BUILD_FULL), qui voit la saturation passagère.
+GRADER_MIN_FREE_BYTES = 8 * 1024 * 1024
+GRADER_MIN_FREE_INODES = 128
+
+
+def grader_fs_exhausted():
+    """Le tmpfs du noteur (GRADER_PRIVATE) est-il saturé, en OCTETS ou en INODES ? Testée
+    (statvfs simulé). statvfs par ROOT : l'UID étudiant ne traverse pas le parent du montage
+    (EACCES, cf. DockerSandbox.GRADER_FS) et n'y écrit rien ; un tmpfs illisible : non. Sans
+    statvfs (tests Windows) : non."""
+    statvfs = getattr(os, "statvfs", None)
+    if statvfs is None:
+        return False
+    try:
+        st = statvfs(GRADER_PRIVATE)
+    except OSError:
+        return False
+    return (free_bytes_under(st.f_bavail, st.f_frsize, GRADER_MIN_FREE_BYTES)
+            or st.f_favail < GRADER_MIN_FREE_INODES)
+
+
+def note_grader_build_saturation(diagnostic):
+    """Une compilation du NOTEUR (ou une sonde des noms réservés) vient d'échouer avec un
+    diagnostic : était-ce la saturation du tmpfs du noteur ? Si oui, note_grader_fs_full — le
+    cas devient INTERROMPU (execute_case) au lieu de « Le harnais ne compile pas » (0 définitif,
+    classé BLOQUANT par deploy/check-compiled-harnesses.py) ou d'un nom innocent refusé. Testée.
+
+    Deux signes, chacun suffisant : le diagnostic du compilateur (GRADER_BUILD_FULL, saturation
+    passagère, que le compilateur efface en échouant) et l'état du tmpfs (grader_fs_exhausted,
+    saturation qui dure). Le code soumis ne peut provoquer ni l'un ni l'autre : il n'écrit pas
+    sur ce tmpfs (UID étudiant, parent fermé), ce que le noteur y compile est borné par l'API
+    relayée (MAX_RELAYED_ENTRIES, MAX_RELAYED_PARAMS, MAX_FIELD_COPIES), et le diagnostic lu est
+    celui du noteur, jamais celui de sa propre compilation (cf. GRADER_BUILD_FULL). Rend vrai si
+    la saturation est notée."""
+    if GRADER_BUILD_FULL.search(diagnostic or ""):
+        note_grader_fs_full(EXIT_STATE, "compilation du noteur : écriture impossible sur son tmpfs")
+        return True
+    if grader_fs_exhausted():
+        note_grader_fs_full(EXIT_STATE, "compilation du noteur en échec sur un tmpfs saturé")
+        return True
+    return False
+
+
+def grader_build_failure(expired, code, against, diagnostic):
+    """harness_build_failure, après avoir reconnu une saturation du tmpfs du noteur
+    (note_grader_build_saturation) sur un échec qui ne serait sinon qu'un diagnostic. Une
+    compilation expirée ou tuée est déjà « interrompu » (platform_aborted). Testée."""
+    if not (expired or tool_killed(code, diagnostic)):
+        note_grader_build_saturation(diagnostic)
+    return harness_build_failure(expired, code, against, diagnostic)
+
+
 def grading_incomplete(real_cases):
     """La notation des cas REELS est-elle incomplete pour une cause NON IMPUTABLE ? PURE (testee).
 
     Vrai SEULEMENT si un cas a subi une erreur interne du superviseur (notre code a leve en
     traitant le code soumis, cause « erreur »), ou si la plateforme l'a INTERROMPU sans verdict
-    (cause « interrompu », cf. platform_aborted : compilation du noteur ou outil expirés).
+    (cause « interrompu » : compilation du noteur ou outil expirés ou tués, cf.
+    platform_aborted ; tmpfs du noteur saturé, cf. note_grader_fs_full).
     Execution-service en fait un 502 sur le chemin INTERNE, de cause « sans verdict » : la
     tentative est supprimee et l'etudiant resoumet, jusqu'au plafond de core, au-dela duquel elle
     est gardee « a revoir » (#116, S4).
@@ -5185,6 +5299,13 @@ def c_reserved_names(names, compiler, std, case_dir, env):
                 TOOL_ABORTED + " : la vérification des noms réservés (compilateur) a dépassé "
                 "%d s ou a été arrêtée (machine de correction chargée). Le code soumis n'est pas "
                 "en cause : la correction est à rejouer." % C_PROBE_BUDGET_S)
+        # Refus de la sonde par SATURATION du tmpfs du noteur (son fichier, sa sortie et le
+        # TMPDIR du compilateur y sont) : il ne dit rien du nom non plus. Cas interrompu
+        # (note_grader_build_saturation), et plus aucune sonde : elles échoueraient de même.
+        if code != 0 and note_grader_build_saturation(read_capped(probe_err)):
+            raise ToolAborted(TOOL_ABORTED + " : la vérification des noms réservés n'a pas pu "
+                              "écrire ses fichiers (espace de correction saturé). Le code soumis "
+                              "n'est pas en cause : la correction est à rejouer.")
         return code == 0
 
     try:
@@ -7455,8 +7576,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                             os.path.join(private, "nc.out"), os.path.join(private, "nc.err"),
                             preexec_compile)
     if expired or code != 0:
-        return None, harness_build_failure(expired, code, "contre la signature du code soumis",
-                                           read_capped(os.path.join(private, "nc.err")))
+        return None, grader_build_failure(expired, code, "contre la signature du code soumis",
+                                          read_capped(os.path.join(private, "nc.err")))
 
     # 4. Le serveur de l'étudiant, compilé AVEC ses classes.
     with open(os.path.join(student_src, "MooditServer.java"), "w", encoding="utf-8") as f:
@@ -7597,8 +7718,8 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
         if expired or code != 0:
             stderr_text = (read_capped(outputs[1]) or read_capped(outputs[0]))
             if label == "harnais":
-                return None, harness_build_failure(expired, code, "contre le code soumis",
-                                                   stderr_text)
+                return None, grader_build_failure(expired, code, "contre le code soumis",
+                                                  stderr_text)
             return None, "Échec de compilation :\n" + stderr_text[:1500]
     set_owner_mode(student_copy, STUDENT_UID, STUDENT_GID, 0o600)   # dans SON chantier
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
@@ -7663,8 +7784,8 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
         if expired or code != 0:
             stderr_text = read_capped(outputs[1])
             if label == "harnais":
-                return None, harness_build_failure(expired, code, "contre le code soumis",
-                                                   stderr_text)
+                return None, grader_build_failure(expired, code, "contre le code soumis",
+                                                  stderr_text)
             return None, "Échec de compilation :\n" + stderr_text[:1500]
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
                            grader_src, grader_bin, student_src, student_bin)
@@ -7947,8 +8068,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         if expired or code != 0:
             stderr_text = read_capped(outputs[1])
             if label == "harnais":
-                return None, harness_build_failure(expired, code, "contre le code soumis",
-                                                   stderr_text)
+                return None, grader_build_failure(expired, code, "contre le code soumis",
+                                                  stderr_text)
             return None, "Échec de compilation :\n" + stderr_text[:1500]
         if label == "code soumis":
             # Symboles de la libc redéfinis par le code soumis, lus sur le BINAIRE (cf.
@@ -8105,8 +8226,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
         if expired or code != 0:
             stderr_text = read_capped(outputs[1])
             if label == "harnais":
-                return None, harness_build_failure(expired, code, "contre le code soumis",
-                                                   stderr_text)
+                return None, grader_build_failure(expired, code, "contre le code soumis",
+                                                  stderr_text)
             return None, "Échec de compilation :\n" + stderr_text[:1500]
 
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
@@ -8193,7 +8314,9 @@ def execute_case(language, case, timeout_s):
         # « incomplet », tentative à reprendre), sauté pour canary_verdict ; et un détail
         # neutre : « le code écrit trop de fichiers » accusait l'étudiant. Avant la saturation
         # de /box : si les deux ont eu lieu, c'est la plateforme qui a manqué la première à
-        # son rôle, et un cas interrompu ne coûte rien à l'étudiant.
+        # son rôle. Un cas interrompu n'a pas de note ; le job incomplet donne un 502
+        # `sans_verdict`, que core compte jusqu'à son plafond (3) avant de garder la tentative
+        # « à revoir ».
         outcome.skipped = True
         outcome.cause = "interrompu"
         outcome.detail = GRADER_FS_FULL_DETAIL
@@ -8211,7 +8334,10 @@ def execute_case(language, case, timeout_s):
         # Et DIRE la cause : le détail serait resté « Le harnais a renvoyé faux » (ou l'équivalent
         # du langage), envoyant l'étudiant chercher un bug de logique inexistant. Les deux
         # autres chemins de la même condition sont explicites, celui-ci doit l'être aussi.
-        outcome.detail = ("Espace de travail saturé : le code écrit trop de fichiers ou trop "
+        # `grader.err` au plafond (note_grader_output_lost) : c'est le HARNAIS qui a trop
+        # écrit, pas le code soumis — le dire, sans changer le traitement.
+        outcome.detail = (GRADER_ERR_CAPPED_DETAIL if EXIT_STATE.grader_err_capped else
+                          "Espace de travail saturé : le code écrit trop de fichiers ou trop "
                           "de sorties — notation impossible")
     return outcome, elapsed_ms
 
