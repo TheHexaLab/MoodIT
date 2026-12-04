@@ -14,6 +14,13 @@
 /backups/
 /update.log
 /.update.lock
+# Dump du rejeu des harnais (deploy/DEPLOY.md, « Changement de schéma ») : il porte les harnais,
+# donc les cas cachés de la prod — le dépôt est public.
+/precheck-*.sql.gz
+# Bundles JS (cas JSX/TSX et HTML : react-runtime.js, htmlparser.js) extraits pour les tests
+# d'intégration d'execution-service (job `integration` de .github/workflows/tests.yml, à
+# reproduire en local avec les mêmes commandes).
+/vendor-ci/
 
 # ==============================
 # Core Service — Java / Spring Boot / Gradle
@@ -121,7 +128,7 @@ frontend/.vite/
 frontend/coverage/
 # Playwright : sessions des comptes de test (cookies), résultats et rapport générés.
 frontend/e2e/.auth/
-frontend/e2e/results/
+frontend/e2e/results*/
 frontend/e2e/report/
 frontend/.idea/
 
@@ -148,5 +155,6 @@ docker-compose.override.yml
 *.log
 logs/
 
-# Python (scripts de .github/scripts)
+# Python : cache des scripts et de leurs tests, où qu'ils soient (.github/scripts, deploy/,
+# docker/runners/common/…)
 __pycache__/
