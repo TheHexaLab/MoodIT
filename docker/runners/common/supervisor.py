@@ -128,11 +128,12 @@ class ExitState:
     ENOMEM/EAGAIN, exec) ou qu'une OSError suit le lancement (balayage, purge) : cas quasi
     inatteignable (UID étudiant balayé avant chaque lancement, RLIMIT_NPROC sous la limite de
     PID du conteneur), classé « espace » comme le reste, avec un détail qui le dit.
-    Il l'est aussi, avec `grader_err_capped`, quand le noteur est sorti en 0 sans jeton et que
-    `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost) : c'est alors le HARNAIS
-    qui a trop écrit sur sa sortie d'erreur — même traitement, détail qui le dit. Le noteur
-    ignore SIGXFSZ (demote_grader) : l'écriture échoue en EFBIG au lieu de le tuer, dans tous
-    les langages.
+    Il l'est aussi, avec `grader_err_capped`, quand le noteur n'a pas rendu de jeton et que
+    `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost), quel que soit son code
+    de sortie : c'est alors le HARNAIS qui a trop écrit sur sa sortie d'erreur — même
+    traitement, détail qui le dit. Le noteur ignore SIGXFSZ (demote_grader) : l'écriture échoue
+    en EFBIG au lieu de le tuer, dans tous les langages ; selon le langage, le noteur sort
+    ensuite en 0 (C, Go…) ou en 1 (`eprintln!` panique en Rust, IOException en C#).
     `grader_lost` est posé quand la perte a eu lieu sur le tmpfs du NOTEUR (GRADER_PRIVATE) :
     ENOSPC/EDQUOT sur ses sorties de compilation ou sur `grader.err`, compilation du noteur
     en échec sur ce tmpfs saturé (note_grader_build_saturation), ou noteur sorti en 0 sans
@@ -1981,7 +1982,9 @@ def grader_output_lost(code, passed):
     noteur y ecrivent, l'echec est donc une saturation de ce tmpfs (panne de plateforme,
     cf. note_grader_output_lost) — ou la rlimit de fichier du noteur, si le harnais a ecrit
     FSIZE_LIMIT octets sur son stderr (EFBIG : SIGXFSZ est ignore, cf. demote_grader, sans
-    quoi un noteur C/C++/Rust en mourait). Chaque noteur doit ignorer l'echec de cette ecriture :
+    quoi un noteur C/C++/Rust en mourait ; ce cas-la est reconnu a toute sortie, la sortie 0
+    n'etant pas garantie quand le HARNAIS ecrit, cf. note_grader_output_lost). Chaque noteur
+    doit ignorer l'echec de l'ecriture du JETON :
     en Rust, `eprintln!` paniquait (mesure : stderr sur un tmpfs plein, sortie 101 ; avec
     `let _ = writeln!`, sortie 0) et le cas echappait a ce diagnostic. Aucune erreur ne remonte
     au superviseur dans ce cas (la fermeture du fichier reussit), et le cas sortait en « Le
@@ -1991,25 +1994,35 @@ def grader_output_lost(code, passed):
 
 
 def note_grader_output_lost(code, passed, err_path=None):
-    """Pose l'etat du cas si le noteur est sorti en 0 sans jeton (cf. grader_output_lost).
+    """Pose l'etat d'un cas dont le noteur n'a pas rendu de jeton, si sa sortie est perdue.
 
     `err_path` : le `grader.err` du couple. Arrive a FSIZE_LIMIT, c'est le HARNAIS qui a trop
-    ecrit (EFBIG, rlimit du noteur) : sortie perdue, comme avant (« espace »). Sinon, l'ecriture
-    a echoue sur le tmpfs du noteur, que le code soumis n'atteint pas : panne de plateforme
+    ecrit (EFBIG, rlimit du noteur) : sortie perdue, comme avant (« espace »), QUEL QUE SOIT le
+    code de sortie du noteur. L'EFBIG ne laisse pas tous les noteurs sortir en 0 : en Rust,
+    `eprintln!` panique (catch_unwind rend faux, sortie 1), en C# `Console.Error.WriteLine` leve
+    une IOException (mesure : sortie 1 sous mono) — et limite a la sortie 0, le cas sortait
+    « Le harnais a renvoye faux » ou le stderr de l'etudiant. Fail-closed : seul un cas SANS
+    jeton est touche, il reste en echec et imputable (detail seul change, cf. execute_case).
+    Les canaris n'en sont pas affectes : leur harnais, fixe, n'appelle aucune fonction soumise
+    et n'ecrit rien qui en vienne ; le code soumis ne peut pas pousser leur `grader.err` au
+    plafond. Sous le plafond, seule une sortie 0 sans jeton (grader_output_lost) dit une ecriture perdue
+    sur le tmpfs du noteur, que le code soumis n'atteint pas : panne de plateforme
     (note_grader_fs_full, cause « interrompu »)."""
-    if not grader_output_lost(code, passed):
+    if passed:
         return
     if err_path is not None and grader_err_at_cap(err_path):
         EXIT_STATE.lost = True
         EXIT_STATE.grader_err_capped = True
         event("espace_sature", case=EXIT_STATE.case,
-              detail="noteur sorti en 0 sans jeton : grader.err au plafond de taille")
+              detail="noteur sans jeton : grader.err au plafond de taille")
         return
-    note_grader_fs_full(EXIT_STATE, "noteur sorti en 0 sans jeton : écriture perdue sur son tmpfs")
+    if grader_output_lost(code, passed):
+        note_grader_fs_full(EXIT_STATE, "noteur sorti en 0 sans jeton : écriture perdue sur son tmpfs")
 
 
-# Détail d'un cas dont le noteur est sorti en 0 sans jeton, `grader.err` au plafond FSIZE_LIMIT
-# (note_grader_output_lost) : le harnais a trop écrit sur sa sortie d'erreur. Texte montré.
+# Détail d'un cas dont le noteur n'a pas rendu de jeton, `grader.err` au plafond FSIZE_LIMIT
+# (note_grader_output_lost, quel que soit le code de sortie) : le harnais a trop écrit sur sa
+# sortie d'erreur. Texte montré.
 GRADER_ERR_CAPPED_DETAIL = ("Sortie d'erreur du programme de correction saturée : le harnais "
                             "écrit trop (plafond de taille atteint), son verdict est perdu — "
                             "notation impossible")
@@ -7318,8 +7331,10 @@ def demote_grader():
     SIG_DFL avant ce preexec, et un noteur C/C++/Rust dont le harnais écrivait au-delà de
     FSIZE_LIMIT sur `grader.err` était TUÉ (mesuré : -25 dans moodit-runner-c et -rust) — cas
     classé « tué par signal », jamais « grader.err au plafond » (note_grader_output_lost),
-    atteint seulement en Java/Go. Ignoré, le signal laisse l'écriture échouer en EFBIG, que le
-    noteur ignore : il sort en 0 sans jeton, et le plafond est reconnu. SIG_IGN survit à exec.
+    atteint seulement en Java/Go. Ignoré, le signal laisse l'écriture échouer en EFBIG : le
+    noteur sort sans jeton — en 0 si le harnais ignore l'erreur (C), en 1 si elle le fait
+    échouer (`eprintln!` panique en Rust, IOException en C#) — et le plafond est reconnu à
+    toute sortie (note_grader_output_lost). SIG_IGN survit à exec.
     L'étudiant (demote_student) n'est pas touché : il garde SIG_DFL, comme avant."""
     mark_oom_victim(OOM_ADJ_TRUSTED)
     os.setsid()

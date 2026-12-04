@@ -510,6 +510,36 @@ class RpcGradingIntegrationTest {
         assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
     }
 
+    @Test
+    void rust_harness_flooding_its_stderr_with_eprintln_is_reported_as_saturated() {
+        // Revue #246 : en Rust, `eprintln!` PANIQUE sur EFBIG ; la panique est rattrapée
+        // (catch_unwind → faux) et le noteur sort en 1, et non en 0. Le plafond de grader.err
+        // n'était reconnu que sur une sortie 0 : le cas sortait « Le harnais a renvoyé faux ».
+        TestResult r = grade("Rust", """
+                let bloc = "x".repeat(1 << 20);
+                for _ in 0..40 { eprintln!("{}", bloc); }
+                doubler(5) == 10""",
+                "fn doubler(n: i32) -> i32 { n * 2 }\n");
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
+    }
+
+    @Test
+    void csharp_harness_flooding_its_stderr_with_console_error_is_reported_as_saturated() {
+        // Même cas en C# : `Console.Error.WriteLine` lève une IOException sur EFBIG, et le
+        // noteur ne sort pas en 0 (cf. le test Rust ci-dessus).
+        TestResult r = grade("C#", """
+                string bloc = new string('x', 1 << 20);
+                for (int i = 0; i < 40; i++) { System.Console.Error.WriteLine(bloc); }
+                return Solution.Doubler(5) == 10;""", """
+                public class Solution {
+                    public static int Doubler(int n) { return n * 2; }
+                }
+                """);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
+    }
+
     // ───────── Formes courantes qui valaient 0 (28e passe) : la juste passe, la fausse non ─────────
 
     @Test

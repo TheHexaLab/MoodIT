@@ -2481,8 +2481,40 @@ class Review26Test(unittest.TestCase):
                     f.truncate(supervisor.FSIZE_LIMIT)
                 supervisor.note_grader_output_lost(0, False, err_path)
                 self.assertTrue(supervisor.EXIT_STATE.lost)
+                self.assertTrue(supervisor.EXIT_STATE.grader_err_capped)
                 self.assertFalse(supervisor.EXIT_STATE.grader_lost)
                 self.assertEqual(supervisor.EVENTS[-1]["type"], "espace_sature")
+                self.assertEqual(supervisor.EVENTS[-1]["case"], 4)
+                # Au plafond, QUEL QUE SOIT le code de sortie : `eprintln!` panique en Rust et
+                # `Console.Error.WriteLine` lève en C# sur EFBIG — le noteur sort en 1, pas en 0.
+                for code in (1, 3, -9, None):
+                    supervisor.EXIT_STATE = supervisor.ExitState(7)
+                    events = len(supervisor.EVENTS)
+                    supervisor.note_grader_output_lost(code, False, err_path)
+                    self.assertTrue(supervisor.EXIT_STATE.lost, code)
+                    self.assertTrue(supervisor.EXIT_STATE.grader_err_capped, code)
+                    self.assertFalse(supervisor.EXIT_STATE.grader_lost, code)
+                    self.assertEqual(events + 1, len(supervisor.EVENTS))
+                    self.assertEqual(supervisor.EVENTS[-1]["type"], "espace_sature")
+                # Jeton reçu (fail-closed : seul un cas sans jeton est touché), même au plafond.
+                for code in (0, 1):
+                    supervisor.EXIT_STATE = supervisor.ExitState(8)
+                    events = len(supervisor.EVENTS)
+                    supervisor.note_grader_output_lost(code, True, err_path)
+                    self.assertFalse(supervisor.EXIT_STATE.lost, code)
+                    self.assertFalse(supervisor.EXIT_STATE.grader_err_capped, code)
+                    self.assertFalse(supervisor.EXIT_STATE.grader_lost, code)
+                    self.assertEqual(events, len(supervisor.EVENTS))
+                # Sortie 1 SOUS le plafond : un harnais qui renvoie faux, rien à poser.
+                supervisor.EXIT_STATE = supervisor.ExitState(9)
+                events = len(supervisor.EVENTS)
+                with open(err_path, "wb") as f:
+                    f.truncate(supervisor.FSIZE_LIMIT - 1)
+                supervisor.note_grader_output_lost(1, False, err_path)
+                self.assertFalse(supervisor.EXIT_STATE.lost)
+                self.assertFalse(supervisor.EXIT_STATE.grader_err_capped)
+                self.assertFalse(supervisor.EXIT_STATE.grader_lost)
+                self.assertEqual(events, len(supervisor.EVENTS))
                 # Un octet sous le plafond : saturation du tmpfs du noteur.
                 supervisor.EXIT_STATE = supervisor.ExitState(5)
                 with open(err_path, "wb") as f:
@@ -3912,6 +3944,21 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertTrue(outcome.skipped)
         self.assertIsNone(outcome.cause)                # même traitement qu'avant
         self.assertEqual("espace_sature", supervisor.EVENTS[-1]["type"])
+
+        # Noteur SORTI EN 1 (Rust : `eprintln!` panique sur EFBIG ; C# : IOException) avec
+        # grader.err au plafond : même détail, et jamais un « réussi » (fail-closed).
+        def failing_runner(case_dir, env, timeout_s, case_index):
+            supervisor.note_grader_output_lost(1, False, err_path)
+            return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
+
+        with tempfile.TemporaryDirectory() as box:
+            with unittest.mock.patch.object(supervisor, "BOX", box), \
+                    unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": failing_runner}):
+                outcome, _ = supervisor.execute_case("essai", {"index": 6}, 5)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(supervisor.GRADER_ERR_CAPPED_DETAIL, outcome.detail)
+        self.assertTrue(outcome.skipped)
+        self.assertIsNone(outcome.cause)                # imputable, comme au code 0
 
         # Perte sur /box (sorties du code soumis) : le détail d'avant.
         def box_runner(case_dir, env, timeout_s, case_index):
