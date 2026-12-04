@@ -1433,19 +1433,25 @@ describe('Dashboard — compléments', () => {
     it('verdict de correction reçu via WS : transmis à la vue de quiz ouverte', async () => {
       await openGlo();
       fireEvent.click(screen.getByText('Quiz intro'));
+      // Instant de réception estampillé (cf. AttemptOutcome.receivedAt) : il sert à écarter un
+      // verdict reçu avant un envoi dont l'id est inconnu.
+      const before = Date.now();
       act(() => programsWs().onQuizAttemptGraded(7, 99));
-      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
-        quizId: 7,
-        attemptId: 99,
-        ok: true,
-      });
+      const graded = JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '');
+      expect(graded).toEqual({ quizId: 7, attemptId: 99, ok: true, receivedAt: expect.any(Number) });
+      expect(graded.receivedAt).toBeGreaterThanOrEqual(before);
+      expect(graded.receivedAt).toBeLessThanOrEqual(Date.now());
       act(() => programsWs().onQuizAttemptFailed(7, 100, 'délai dépassé'));
-      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
+      const failed = JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '');
+      expect(failed).toEqual({
         quizId: 7,
         attemptId: 100,
         ok: false,
         reason: 'délai dépassé',
+        receivedAt: expect.any(Number),
       });
+      expect(failed.receivedAt).toBeGreaterThanOrEqual(before);
+      expect(failed.receivedAt).toBeLessThanOrEqual(Date.now());
     });
 
     it('statut d’une tentative attendue : routé vers l’API (attente d’une correction)', async () => {
@@ -1464,6 +1470,7 @@ describe('Dashboard — compléments', () => {
         quizId: 7,
         attemptId: 100,
         ok: false,
+        receivedAt: expect.any(Number),
       });
     });
 
@@ -1487,6 +1494,7 @@ describe('Dashboard — compléments', () => {
         quizId: 8,
         attemptId: 200,
         ok: false,
+        receivedAt: expect.any(Number),
       });
     });
 

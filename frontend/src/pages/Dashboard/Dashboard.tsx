@@ -365,12 +365,17 @@ export default function Dashboard() {
       onGlobalRolesChange: (roles) => applyGlobalRoles(roles),
       // Correction ASYNCHRONE d'une de MES tentatives terminée / échouée (room user) : on remonte
       // le verdict à la vue de quiz ouverte, qui résout l'attente (résumé) ou invite à renvoyer.
+      // `receivedAt` : un verdict reçu avant un envoi dont l'id est inconnu (autre onglet) n'est
+      // pas le sien, même représenté plus tard à l'ouverture du quiz (cf. AttemptOutcome).
       onQuizAttemptGraded: (quizId, attemptId) =>
-        setAttemptOutcomes((prev) => ({ ...prev, [quizId]: { quizId, attemptId, ok: true } })),
+        setAttemptOutcomes((prev) => ({
+          ...prev,
+          [quizId]: { quizId, attemptId, ok: true, receivedAt: Date.now() },
+        })),
       onQuizAttemptFailed: (quizId, attemptId, reason) =>
         setAttemptOutcomes((prev) => ({
           ...prev,
-          [quizId]: { quizId, attemptId, ok: false, reason },
+          [quizId]: { quizId, attemptId, ok: false, reason, receivedAt: Date.now() },
         })),
     });
   }, [ws, currentUser.id, applyGlobalRoles, setView]);

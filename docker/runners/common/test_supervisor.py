@@ -8,6 +8,7 @@ exécutables localement : dans une image runner, ou sous Windows, où les tests 
 système Linux (UID, /proc, signaux) sont ignorés.
 """
 
+import atexit
 import contextlib
 import json
 import os
@@ -26,6 +27,12 @@ import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import supervisor  # noqa: E402
+
+# tmpfs du noteur (/noteur dans le conteneur) : hors conteneur, un dossier temporaire. Sans ce
+# détournement, un runner appelé par un test créait /noteur à la racine du disque de la machine.
+_GRADER_FS = tempfile.mkdtemp(prefix="noteur-")
+supervisor.GRADER_PRIVATE = _GRADER_FS
+atexit.register(shutil.rmtree, _GRADER_FS, ignore_errors=True)
 
 
 def outcome(passed, ran=True, timed_out=False, skipped=False):
@@ -3062,9 +3069,11 @@ class GraderNonceWriteTest(unittest.TestCase):
     def test_graders_exit_zero_when_stderr_is_full(self):
         # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Chaque partie ne
         # s'exécute que si son compilateur est présent : la CI lance ce fichier sur l'HÔTE, qui a
-        # rustc (partie Rust exécutée) mais pas mcs/mono (partie C# ignorée). La partie C# est
-        # couverte en CI par RunnerSandboxIntegrationTest.full_workspace_is_named_as_the_cause_in_csharp
-        # (noteur réel, /box plein), comme la Rust par son pendant _in_rust.
+        # rustc (partie Rust exécutée) mais pas mcs/mono (partie C# ignorée). Dans le conteneur,
+        # le stderr du noteur est un tube vers le superviseur, qui l'écrit sur le tmpfs du noteur
+        # (GRADER_PRIVATE), hors d'atteinte du code soumis : ce n'est plus lui qui peut remplir le
+        # disque sous ce jeton (cf. RunnerSandboxIntegrationTest.full_workspace_does_not_cost_the_verdict*).
+        # Défense en profondeur, gardée pour la partie C# là où mono est présent.
         checks = []
         if shutil.which("rustc"):
             checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),
@@ -3289,7 +3298,10 @@ class HiddenCaseDirsTest(unittest.TestCase):
                                            lambda **k: None):
             supervisor.after_case_cleanup("c", {"index": 1})
             supervisor.after_case_cleanup("go", {"index": 0})
-        self.assertEqual(["/box/cases/bbbb", "/box/cases/aaaa"], removed)
+        # Avec chacun, le dossier privé du noteur du même cas, sur son tmpfs.
+        self.assertEqual(["/box/cases/bbbb", os.path.join(supervisor.GRADER_PRIVATE, "bbbb"),
+                          "/box/cases/aaaa", os.path.join(supervisor.GRADER_PRIVATE, "aaaa")],
+                         removed)
 
     @unittest.skipUnless(hasattr(os, "fork") and os.name == "posix" and os.geteuid() == 0,
                          "root requis (setuid vers l'UID étudiant) ; jamais lancé par la CI, qui "
@@ -3329,13 +3341,23 @@ class HiddenCaseDirsTest(unittest.TestCase):
 
 
 class GraderPrivateDirTest(unittest.TestCase):
-    """Tout ce qui dépend du harnais ou du noteur vit dans case_dir/noteur_prive (0710
-    root:<gid du noteur>), jamais dans case_dir, le cwd du code soumis : là, en 0755, `ls` et
-    `stat` en montraient la présence (sonde : cas réel seulement) et la taille (source et
-    binaire du noteur), qui distinguaient un canari d'un cas réel."""
+    """Tout ce qui dépend du harnais ou du noteur vit sur le tmpfs du noteur (GRADER_PRIVATE),
+    un dossier par cas (0710 root:<gid du noteur>), jamais dans case_dir, le cwd du code soumis,
+    ni ailleurs dans /box. Dans case_dir, en 0755, `ls` et `stat` en montraient la présence
+    (sonde : cas réel seulement) et la taille (source et binaire du noteur) ; dans un
+    sous-dossier fermé de case_dir, leurs créations prenaient encore des numéros au compteur
+    d'inodes de /box et décalaient ceux des fichiers du code soumis créés ensuite. Dans les deux
+    cas, un canari se distinguait d'un cas réel dès le démarrage du code soumis."""
 
     RUNNERS = ("run_java_rpc", "run_csharp_rpc", "run_rust_rpc", "run_c_rpc", "run_go_rpc",
                "finish_rpc_pair", "c_reserved_names")
+
+    def setUp(self):
+        self.fs = tempfile.mkdtemp()
+        self.addCleanup(supervisor.remove_tree, self.fs)
+        patcher = unittest.mock.patch.object(supervisor, "GRADER_PRIVATE", self.fs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_no_grader_file_is_built_in_the_case_dir(self):
         for name in self.RUNNERS:
@@ -3357,22 +3379,86 @@ class GraderPrivateDirTest(unittest.TestCase):
                 self.assertLess(source.index("grader_private_ready(case_dir)"),
                                 source.index("run_pair("))
 
+    def test_grader_tools_work_on_the_grader_fs(self):
+        # Compilation du noteur (et sondes) avec l'environnement du noteur : sous base_env, gcc
+        # posait ses fichiers temporaires dans case_dir/tmp_build et `go build` son cache dans
+        # /box/gocache — des créations dans /box, entre celles du code soumis.
+        for name in ("run_java_rpc", "run_csharp_rpc", "run_rust_rpc", "run_c_rpc",
+                     "run_go_rpc", "c_reserved_names"):
+            with self.subTest(runner=name):
+                source = inspect.getsource(getattr(supervisor, name))
+                self.assertIn("grader_build_env(case_dir, env)", source)
+                self.assertNotIn('"harnais", case_dir, env', source)
+                self.assertNotIn("case_dir, env, remaining", source)
+        # Java : le javac du noteur tourne dans son dossier privé (celui du serveur RPC, code
+        # soumis seul, reste dans le dossier du cas, comme pour tous les cas).
+        self.assertIn("private, grader_build_env(case_dir, env), COMPILE_TIMEOUT_S",
+                      inspect.getsource(supervisor.run_java_rpc))
+
+    def test_private_path_is_on_the_grader_fs_named_after_the_case(self):
+        self.assertEqual(os.path.join(self.fs, "abc"),
+                         supervisor.grader_private_path(os.path.join("box", "cases", "abc")))
+        self.assertEqual(os.path.join(self.fs, "abc"),
+                         supervisor.grader_private_path(os.path.join("box", "cases", "abc") + os.sep))
+
     def test_private_dir_is_traversable_by_the_grader_only(self):
         with tempfile.TemporaryDirectory() as case_dir:
             with unittest.mock.patch.object(supervisor, "set_owner_mode") as owner:
                 path = supervisor.grader_private_ready(case_dir)
-            self.assertEqual(os.path.join(case_dir, supervisor.GRADER_PRIVATE), path)
+            self.assertEqual(os.path.join(self.fs, os.path.basename(case_dir)), path)
             self.assertTrue(os.path.isdir(path))
             owner.assert_called_once_with(path, 0, supervisor.grader_uid(), 0o710, 0o710)
+            # Rien dans le dossier du cas.
+            self.assertEqual([], os.listdir(case_dir))
+
+    def test_grader_fs_root_is_closed_to_the_student(self):
+        with unittest.mock.patch.object(supervisor, "set_owner_mode") as owner:
+            supervisor.grader_fs_ready()
+        owner.assert_called_once_with(self.fs, 0, supervisor.grader_uid(), 0o710, 0o710)
+        # Sans le montage (tests hors conteneur), rien à faire.
+        with unittest.mock.patch.object(supervisor, "GRADER_PRIVATE",
+                                        os.path.join(self.fs, "absent")), \
+                unittest.mock.patch.object(supervisor, "set_owner_mode") as owner:
+            supervisor.grader_fs_ready()
+        owner.assert_not_called()
+
+    def test_grader_build_env_keeps_temporaries_and_caches_on_the_grader_fs(self):
+        with tempfile.TemporaryDirectory() as case_dir:
+            env = supervisor.grader_build_env(case_dir, supervisor.base_env(case_dir))
+            private = supervisor.grader_private_path(case_dir)
+            for key in ("HOME", "TMPDIR", "CARGO_TARGET_DIR"):
+                self.assertEqual(private, os.path.dirname(env[key]), key)
+            for key in ("GOCACHE", "GOPATH"):
+                self.assertEqual(self.fs, os.path.dirname(env[key]), key)
+            # Ils existent : un TMPDIR absent renvoyait gcc vers /tmp, que le code soumis voit.
+            self.assertTrue(os.path.isdir(env["HOME"]))
+            self.assertTrue(os.path.isdir(env["TMPDIR"]))
+            self.assertEqual([], os.listdir(case_dir))
+            # Le reste de l'environnement est celui de base (PATH, LANG, CGO_ENABLED…).
+            self.assertEqual("0", env["CGO_ENABLED"])
+
+    def test_case_cleanup_removes_the_private_dir(self):
+        with tempfile.TemporaryDirectory() as box:
+            case_dir = os.path.join(box, "jeton")
+            os.makedirs(case_dir)
+            private = supervisor.grader_private_dir(case_dir)
+            with open(os.path.join(private, "noteur_bin"), "w", encoding="utf-8") as f:
+                f.write("x")
+            with unittest.mock.patch.multiple(supervisor, kill_student_survivors=lambda: None,
+                                              purge_shared_dirs=lambda: None,
+                                              case_dir_of=lambda index: case_dir):
+                supervisor.after_case_cleanup("c", {"index": 0})
+            self.assertFalse(os.path.exists(private))
+            self.assertFalse(os.path.exists(case_dir))
 
     def test_reserved_name_probe_lives_in_the_private_dir_and_is_removed(self):
         # La sonde n'existe que si le harnais nomme une fonction soumise — jamais pour un
-        # canari : même dans le dossier privé, elle en changerait le nombre d'entrées (sa taille
-        # sur tmpfs, visible par `stat`). Elle est retirée après usage.
+        # canari. Elle tourne dans le dossier privé du noteur, avec son environnement : ni le
+        # dossier du cas ni /box n'en reçoivent rien.
         seen = []
 
         def fake_run(cmd, cwd, env, timeout_s, out_path, err_path, *rest, **kwargs):
-            seen.append((cmd[-1], out_path, err_path))
+            seen.append((cmd[-1], out_path, err_path, cwd, env["TMPDIR"], env["HOME"]))
             self.assertTrue(os.path.isfile(cmd[-1]))
             for path in (out_path, err_path):
                 with open(path, "w", encoding="utf-8") as f:
@@ -3380,20 +3466,26 @@ class GraderPrivateDirTest(unittest.TestCase):
             return 1, False
 
         with tempfile.TemporaryDirectory() as case_dir:
-            private = os.path.join(case_dir, supervisor.GRADER_PRIVATE)
+            private = supervisor.grader_private_path(case_dir)
             with unittest.mock.patch.object(supervisor, "run_proc", fake_run):
                 self.assertEqual(["valeur"], supervisor.c_reserved_names(
-                    ["valeur"], "gcc", "-std=gnu17", case_dir, {}))
+                    ["valeur"], "gcc", "-std=gnu17", case_dir, supervisor.base_env(case_dir)))
             self.assertTrue(seen)
-            for probe, out_path, err_path in seen:
-                for path in (probe, out_path, err_path):
+            for probe, out_path, err_path, cwd, tmp, home in seen:
+                for path in (probe, out_path, err_path, tmp, home):
                     self.assertEqual(private, os.path.dirname(path))
-            self.assertEqual([], os.listdir(private))
-            self.assertEqual([supervisor.GRADER_PRIVATE], os.listdir(case_dir))
+                self.assertEqual(private, cwd)
+            self.assertEqual(["home_build", "tmp_build"], sorted(os.listdir(private)))
+            self.assertEqual([], os.listdir(case_dir))
             # Aucun nom à sonder (cas d'un canari) : rien n'est créé.
             with tempfile.TemporaryDirectory() as other:
                 self.assertEqual([], supervisor.c_reserved_names([], "gcc", "-std=gnu17", other, {}))
                 self.assertEqual([], os.listdir(other))
+                self.assertFalse(os.path.exists(supervisor.grader_private_path(other)))
+
+    def test_main_closes_the_grader_fs_before_the_cases(self):
+        source = inspect.getsource(supervisor.main)
+        self.assertLess(source.index("grader_fs_ready()"), source.index("for case in order:"))
 
 
 class MainRedactsTokensTest(unittest.TestCase):
@@ -3418,6 +3510,7 @@ class MainRedactsTokensTest(unittest.TestCase):
             patches = {"BOX": box, "randomize_student_uid": lambda: None,
                        "wait_for_files": lambda: True, "student_filter_available": lambda: True,
                        "announce_submitted_code_stage": lambda: None,
+                       "grader_fs_ready": lambda: None,
                        "hide_case_dirs": lambda cs: None,
                        "substitute_placeholders": lambda d, m: None,
                        "lock_src_dir": lambda d: None, "box_exhausted": lambda: False,
@@ -5401,10 +5494,43 @@ class SubmittedCodeStageTest(unittest.TestCase):
 
     def test_grading_mode_announces_after_setup_and_before_the_cases(self):
         self.assert_announced_between(supervisor.main, "langage non pris en charge",
-                                      "substitute_placeholders(")
+                                      "for case in order:")
         source = inspect.getsource(supervisor.main)
-        self.assertLess(source.index("announce_submitted_code_stage()"),
-                        source.index("reset_go_student_dirs("))
+        announce = source.index("announce_submitted_code_stage()")
+        # APRÈS toute la mise en place de la plateforme, qui n'exécute aucun code soumis : la
+        # recopie des dossiers de cas lève exprès une OSError (panne de plateforme) si un
+        # original reste en place. Annoncée avant, cette panne tuait le superviseur après la
+        # ligne témoin : « sans verdict », comptée contre l'étudiant.
+        for setup in ("hide_case_dirs(cases)", "substitute_placeholders(",
+                      'lock_src_dir(case_dir_of(case["index"]))', "reset_go_student_dirs()",
+                      "grader_fs_ready()", "rng.shuffle(order)"):
+            with self.subTest(setup=setup):
+                self.assertLess(source.index(setup), announce)
+        # ... et AVANT le premier cas : sa compilation est déjà du code soumis.
+        self.assertLess(announce, source.index("execute_case("))
+
+    def test_grading_mode_setup_failure_is_not_announced(self):
+        # Comportement, pas seulement l'ordre du texte : une OSError de hide_case_dirs tue
+        # main() sans que la ligne témoin soit partie.
+        announced = []
+        with tempfile.TemporaryDirectory() as box:
+            with open(os.path.join(box, "job.json"), "w", encoding="utf-8") as f:
+                json.dump({"language": "c", "timeout_ms": 1000,
+                           "cases": [{"index": 0, "name": "a"}]}, f)
+
+            def hide(cases):
+                raise OSError("dossier de cas d'origine non supprimé")
+
+            patches = {"BOX": box, "randomize_student_uid": lambda: None,
+                       "wait_for_files": lambda: True, "student_filter_available": lambda: True,
+                       "announce_submitted_code_stage": lambda: announced.append(True),
+                       "grader_fs_ready": lambda: None, "hide_case_dirs": hide}
+            with unittest.mock.patch.multiple(supervisor, **patches), \
+                    unittest.mock.patch.object(supervisor.os, "chown", lambda *a, **k: None,
+                                               create=True):
+                with self.assertRaises(OSError):
+                    supervisor.main()
+        self.assertEqual([], announced)
 
     def test_exec_mode_announces_after_setup_and_before_running_anything(self):
         self.assert_announced_between(supervisor.exec_main, "runtime non pris en charge",

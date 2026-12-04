@@ -7,6 +7,8 @@ n'ayant aucun autre emplacement monde-inscriptible ; /tmp, /dev/shm et /dev/mque
 entre deux cas, cf. purge_shared_dirs).
 Le code étudiant, lui, ne tourne JAMAIS en root : chaque cas est exécuté sous l'UID `student`,
 le harnais du prof tournant dans un AUTRE processus (le noteur), sources verrouillées en 700 root.
+Les fichiers du noteur (sources, binaire, sorties de compilation, grader.err) vivent sur un
+quatrième tmpfs, /noteur, fermé à l'UID étudiant et à compteur d'inodes séparé (GRADER_PRIVATE).
 
 Modèle de confiance :
   - INTÉGRITÉ  : un cas est RÉUSSI si, et seulement si, le NONCE du cas paraît sur le stderr du
@@ -25,7 +27,8 @@ Modèle de confiance :
 
 Deux MODES (job.json) :
   - « evaluate » (défaut) : notation des langages COMPILÉS décrite ci-dessus
-    (/box/cases/<i>/src/…, renommés aussitôt sous un nom aléatoire, cf. hide_case_dirs ;
+    (/box/cases/<i>/src/…, recopiés aussitôt sous un nom aléatoire, dans un ordre tiré au
+    sort, cf. hide_case_dirs ;
     résultats alignés sur l'ordre des cas + événements).
   - « exec » : exécution GÉNÉRIQUE d'un programme assemblé (/box/src/…) — reprend le rôle de
     Piston pour les interprétés/SQL/vues (programmes RPC 2-processus à nonce, inchangés) et pour
@@ -157,7 +160,9 @@ def log(msg):
 # Ligne écrite sur le stderr du superviseur JUSTE AVANT qu'il prenne en charge le code soumis
 # (#116, plafond des échecs sans verdict). execution-service la cherche quand le superviseur meurt
 # sans rendre de JSON : absente, il est mort pendant sa propre mise en place (image cassée, job
-# non reçu, version incompatible) — panne de plateforme, non comptée contre l'étudiant ;
+# non reçu, version incompatible, recopie des dossiers de cas, gabarits des canaris, verrou des
+# sources : en mode notation, elle part juste avant la boucle des cas) — panne de plateforme,
+# non comptée contre l'étudiant ;
 # présente, le code soumis a pu y jouer un rôle. Le code soumis ne peut pas l'effacer : ses
 # sorties vont dans des tubes et des fichiers, jamais sur le stderr du PID 1.
 SUBMITTED_CODE_STAGE = "moodit-supervisor: submitted-code-stage"
@@ -614,7 +619,10 @@ def canary_verdict(cases, outcomes):
          ne distinguant pas le canari « pass » du canari « fail » (ordre d'exécution mélangé ;
          dossiers de cas recopiés sous un nom aléatoire, dans un ordre tiré au sort — inodes
          sans rapport avec l'index —, dans un cases/ non listable : hide_case_dirs ; fichiers
-         du noteur hors de son cwd : GRADER_PRIVATE), un gel VOLONTAIRE les gèle
+         du noteur sur un tmpfs à part, ni visibles ni comptés dans les inodes de /box :
+         GRADER_PRIVATE — au démarrage, il ne sait pas non plus s'il tourne dans un canari ;
+         après coup seulement, faute d'appel reçu, ce qui ne lui sert plus), un gel
+         VOLONTAIRE les gèle
          tous les deux — et un canari « fail » gelé ne confirme rien : la détection du gel
          sélectif (les deux canaris gelés, un cas réel vert) est conservée. Si l'autre n'a
          pas été JUGÉ (sauté faute de budget ou d'espace, avant ou après avoir tourné — sortie
@@ -696,8 +704,9 @@ def canary_verdict(cases, outcomes):
 # (after_case_cleanup) ; survivent les artefacts gardés (≤ STUDENT_ARTIFACT_CAP chacun) — UN
 # seul en général, mais en C# un par classe DISTINCTE que nomme un harnais, canaris compris
 # (le serveur porte cette classe, cf. STUDENT_BUILDS) — et, en Go, le cache de compilation de
-# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil, ainsi que le cache du noteur
-# (/box/gocache : bibliothèque standard, gardé chaud d'un cas à l'autre, ~48 Mo). La marge reste juste avec cet
+# l'étudiant, qu'il peut remplir À L'EXÉCUTION jusqu'à ce seuil ; le cache du noteur
+# (bibliothèque standard, gardé chaud d'un cas à l'autre, ~48 Mo) était aussi dans /box, il est
+# aujourd'hui sur le tmpfs du noteur (GRADER_PRIVATE). La marge reste juste avec cet
 # inventaire : les deux gardes mesurent l'espace LIBRE, quoi qu'il l'occupe, et l'artefact du
 # cas courant est sauvé (compile_student) AVANT la seconde ; ce que la marge doit couvrir, c'est
 # la compilation du noteur, dont le pire cas mesuré est Go (48 Mo de cache), pas mcs. S'y
@@ -713,7 +722,9 @@ def canary_verdict(cases, outcomes):
 # pas », trompeur). D'où 96 Mo et non 48 : la compilation du noteur garde sa place, et un code
 # qui remplit /box au-delà fait sauter les cas suivants avec la cause « espace », imputable.
 # (Rust, sans cache étudiant persistant, n'atteint pas ce remplissage ; même à 566 Mo, son pire
-# noteur passe : 383 Mo, aucun OOM.)
+# noteur passe : 383 Mo, aucun OOM.) Depuis, la compilation du noteur — cache Go, fichiers
+# temporaires, binaire — écrit sur son propre tmpfs (GRADER_PRIVATE) et non plus dans /box : la
+# marge est gardée telle quelle, plus large que nécessaire.
 BOX_MIN_FREE_BYTES = 96 * 1024 * 1024
 # ... et en INODES : /box est borné à 32 768 (DockerSandbox.BOX_INODES), et le cache Go de
 # l'étudiant (UID étudiant, gardé tout le job) peut s'en remplir de fichiers VIDES à
@@ -1644,22 +1655,52 @@ def student_dir(case_dir, name):
     return path
 
 
-# Sous-dossier de case_dir qui porte TOUT ce qui dépend du harnais ou du noteur : sources et
-# binaire du noteur, sondes des noms réservés, sorties de sa compilation, `grader.err`, ses
-# HOME/TMP. Le code soumis tourne avec case_dir pour cwd (run_pair), en 0755 : posés là, ces
+# tmpfs DÉDIÉ au noteur (monté par DockerSandbox, root 0700, borné en taille et en inodes) :
+# il porte TOUT ce qui dépend du harnais ou du noteur — sources et binaire du noteur, sondes des
+# noms réservés, sorties de sa compilation et fichiers temporaires de ses outils (TMPDIR, HOME,
+# cache Go du noteur), `grader.err`, ses HOME/TMP d'exécution —, un dossier par cas
+# (grader_private_path).
+#
+# Le code soumis tourne avec case_dir pour cwd (run_pair), en 0755. Posés dans case_dir, ces
 # fichiers restaient visibles par `ls`/`stat` même en 0600, et leur TAILLE (source du noteur,
 # binaire) ou leur PRÉSENCE (sonde, posée seulement quand le harnais nomme une fonction soumise
-# — jamais pour un canari) distinguait un canari d'un cas réel. Ce dossier est root:<gid du
-# noteur> en 0710 au lancement (grader_private_ready) : le noteur le traverse sans le lister ni le
-# modifier, l'UID étudiant ne le traverse pas. Son propre `stat` (taille = nombre d'entrées sur
-# tmpfs, liens) est le même pour tous les cas : on y retire les sondes après usage.
-GRADER_PRIVATE = "noteur_prive"
+# — jamais pour un canari) distinguait un canari d'un cas réel. Rangés dans un sous-dossier
+# fermé de case_dir, ils trahissaient encore le harnais par les NUMÉROS D'INODE : sur un tmpfs,
+# chaque création prend le numéro suivant d'un compteur PROPRE AU SYSTÈME DE FICHIERS (mesuré
+# sur le noyau 6.6 : deux tmpfs ont des compteurs indépendants). Les créations du noteur dans
+# /box décalaient donc celles du code soumis qui suivaient : en C/C++, `ino(noteur_prive) -
+# ino(etu_build)` changeait de signe selon que la sonde (cas réel seulement) avait tourné, et en
+# Java `ino(etu_src/MooditServer.java) - ino(javap.err)` comptait les classes du noteur. Sur un
+# système de fichiers À PART, les créations du noteur ne touchent plus le compteur de /box : à
+# soumission égale, la suite des créations dans /box est la même pour un canari et un cas réel.
+#
+# Le dossier du cas sur ce tmpfs est root 0700 à sa création, root:<gid du noteur> en 0710 au
+# lancement (grader_private_ready) : le noteur le traverse sans le lister ni le modifier. La
+# racine du tmpfs est root:<gid du noteur> en 0710 (grader_fs_ready) : l'UID étudiant ne la
+# traverse pas, et n'en voit que le `stat` de la racine (taille et liens : ses entrées de
+# premier niveau, les mêmes pour tous les cas — le dossier du cas en cours, le cache Go).
+GRADER_PRIVATE = "/noteur"
+
+
+def grader_fs_ready():
+    """Racine du tmpfs du noteur : root:<gid du noteur>, 0710, avant le premier cas — le noteur
+    la traverse jusqu'à son dossier, l'UID étudiant ne la traverse pas. Sans ce montage (tests
+    unitaires hors conteneur), rien à faire."""
+    if os.path.isdir(GRADER_PRIVATE) and not os.path.islink(GRADER_PRIVATE):
+        set_owner_mode(GRADER_PRIVATE, 0, grader_uid(), 0o710, 0o710)
+
+
+def grader_private_path(case_dir):
+    """Chemin du dossier privé du noteur pour le cas `case_dir` (cf. GRADER_PRIVATE) : même nom
+    que le dossier du cas — aléatoire une fois hide_case_dirs passé —, sur le tmpfs du noteur.
+    FONCTION PURE (testée)."""
+    return os.path.join(GRADER_PRIVATE, os.path.basename(os.path.normpath(case_dir)))
 
 
 def grader_private_dir(case_dir):
-    """Dossier privé du noteur dans case_dir (cf. GRADER_PRIVATE), créé root 0700 : fermé à
+    """Dossier privé du noteur pour ce cas (cf. GRADER_PRIVATE), créé root 0700 : fermé à
     tous dès sa naissance, ouvert au seul noteur par grader_private_ready avant le lancement."""
-    path = os.path.join(case_dir, GRADER_PRIVATE)
+    path = grader_private_path(case_dir)
     os.makedirs(path, mode=0o700, exist_ok=True)
     return path
 
@@ -1671,6 +1712,23 @@ def grader_private_ready(case_dir):
     path = grader_private_dir(case_dir)
     set_owner_mode(path, 0, grader_uid(), 0o710, 0o710)
     return path
+
+
+def grader_build_env(case_dir, env):
+    """Environnement des outils ROOT qui travaillent pour le NOTEUR (sondes des noms réservés,
+    compilation du noteur) : HOME, TMPDIR et caches dans son dossier privé, sur son tmpfs
+    (cf. GRADER_PRIVATE). Avec `env` (base_env), gcc écrivait ses fichiers temporaires dans
+    case_dir/tmp_build, `go build` son cache dans /box/gocache et son dossier de travail dans le
+    même TMPDIR : autant de créations dans /box, entre celles du code soumis, dont le nombre
+    pouvait suivre le harnais. Les dossiers sont créés root 0700."""
+    private = grader_private_dir(case_dir)
+    home, tmp = os.path.join(private, "home_build"), os.path.join(private, "tmp_build")
+    for d in (home, tmp):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    return dict(env, HOME=home, TMPDIR=tmp,
+                GOCACHE=os.path.join(GRADER_PRIVATE, "gocache"),
+                GOPATH=os.path.join(GRADER_PRIVATE, "gopath"),
+                CARGO_TARGET_DIR=os.path.join(private, "target"))
 
 
 def grader_dir(parent, name):
@@ -4958,9 +5016,12 @@ def c_reserved_names(names, compiler, std, case_dir, env):
     names = [n for n in names if n not in impl]
     if not names:
         return impl
-    # Dans le dossier PRIVÉ du noteur, et retirées après usage : la sonde n'existe que si le
-    # harnais nomme une fonction soumise — jamais pour un canari —, et posée dans le cwd du code
-    # soumis, sa seule présence désignait un cas réel (cf. GRADER_PRIVATE).
+    # Dans le dossier PRIVÉ du noteur, sur son tmpfs, et retirées après usage : la sonde n'existe
+    # que si le harnais nomme une fonction soumise — jamais pour un canari —, et posée dans le
+    # cwd du code soumis, sa seule présence désignait un cas réel ; posée dans /box, même hors de
+    # vue, ses créations décalaient les numéros d'inode des fichiers du code soumis créés ensuite
+    # (cf. GRADER_PRIVATE). Le compilateur y tourne aussi : cwd, HOME et TMPDIR du noteur.
+    tool_env = grader_build_env(case_dir, env)
     private = grader_private_dir(case_dir)
     probe = os.path.join(private, "sonde.c" if compiler == "gcc" else "sonde.cpp")
     probe_out, probe_err = os.path.join(private, "sonde.out"), os.path.join(private, "sonde.err")
@@ -4976,7 +5037,7 @@ def c_reserved_names(names, compiler, std, case_dir, env):
         if remaining > 0:
             write_private(probe, c_probe_source(subset, cpp=compiler != "gcc"))
             code, expired = run_proc([compiler, std, "-fno-builtin", "-fsyntax-only", probe],
-                                     case_dir, env, remaining, probe_out, probe_err,
+                                     private, tool_env, remaining, probe_out, probe_err,
                                      preexec_compile)
         # Expirée OU TUÉE (OOM du cgroup ou de l'hôte : les outils sont à oom_score_adj 500)
         # — par un signal, ou cc1/cc1plus tué sous le pilote gcc/g++, qui sort alors en 1 comme
@@ -7098,9 +7159,11 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     src = os.path.join(case_dir, "src")
     student_src = os.path.join(case_dir, "etu_src")
     student_classes = os.path.join(case_dir, "etu_classes")
-    # Côté NOTEUR, tout dans son dossier privé (cf. GRADER_PRIVATE) : not_classes compte une
-    # entrée par classe du harnais (anonymes, lambdas), et sa taille — visible dans le cwd du
-    # code soumis — distinguait un canari d'un cas réel, comme nc.err ou grader.err.
+    # Côté NOTEUR, tout dans son dossier privé, sur son tmpfs (cf. GRADER_PRIVATE) : not_classes
+    # compte une entrée par classe du harnais (anonymes, lambdas), et sa taille — visible dans le
+    # cwd du code soumis — distinguait un canari d'un cas réel, comme nc.err ou grader.err ;
+    # dans /box, même hors de vue, ses fichiers décalaient les inodes de etu_src/MooditServer.java
+    # et de ce qui suit.
     private = grader_private_dir(case_dir)
     grader_src = os.path.join(private, "not_src")
     grader_classes = os.path.join(private, "not_classes")
@@ -7243,7 +7306,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     code, expired = run_proc(["javac", "-encoding", "UTF-8", "-d", grader_classes,
                              os.path.join(grader_src, klass + ".java"),
                              os.path.join(grader_src, "MooditGrader.java")],
-                            case_dir, env, COMPILE_TIMEOUT_S,
+                            private, grader_build_env(case_dir, env), COMPILE_TIMEOUT_S,
                             os.path.join(private, "nc.out"), os.path.join(private, "nc.err"),
                             preexec_compile)
     if expired or code != 0:
@@ -7374,7 +7437,7 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
             (["mcs", "-main:MooditSrv.MooditServer", "-out:" + student_bin, student_src, student_copy],
              "code soumis", build_area, student_build_env(build_area), None),
             (["mcs", "-main:MooditGrader", "-out:" + grader_bin, grader_src],
-             "harnais", case_dir, env, preexec_compile)):
+             "harnais", private, grader_build_env(case_dir, env), preexec_compile)):
         # Sorties de la compilation du NOTEUR dans son dossier privé : leur taille dépend du
         # harnais (avertissements), et le cwd du code soumis les montrait.
         out_dir = case_dir if label == "code soumis" else private
@@ -7439,7 +7502,8 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
     for source, out_value, label, cwd_c, env_c, preexec_c in (
             (student_src, student_bin, "code soumis", build_area, student_build_env(build_area),
              None),
-            (grader_src, grader_bin, "harnais", case_dir, env, preexec_compile)):
+            (grader_src, grader_bin, "harnais", private, grader_build_env(case_dir, env),
+             preexec_compile)):
         cmd = ["rustc", "-O", "--edition", "2021", source, "-o", out_value]
         # Sorties du NOTEUR dans son dossier privé (cf. GRADER_PRIVATE).
         out_dir = case_dir if label == "code soumis" else private
@@ -7719,7 +7783,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     for source, out_value, label, cwd_c, env_c, preexec_c in (
             (student_src, student_bin, "code soumis", build_area, student_build_env(build_area),
              preexec_student_compile),
-            (grader_src, grader_bin, "harnais", case_dir, env, preexec_compile)):
+            (grader_src, grader_bin, "harnais", private, grader_build_env(case_dir, env),
+             preexec_compile)):
         # -fno-builtin : `abs`, `sqrt`… sont des fonctions INTEGREES de gcc, calculees a la
         # compilation (abs(-5) devient 5) sans appeler la fonction notee du meme nom — une
         # reponse fausse passait. Les deux programmes, pour que chacun appelle la vraie.
@@ -7866,7 +7931,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     grader_bin = os.path.join(private, "noteur_bin")
     for directory, out_value, label, env_c, preexec_c in (
             (student_mod, student_bin, "code soumis", student_build_env(build_area), None),
-            (grader_src_dir, grader_bin, "harnais", env, preexec_compile)):
+            (grader_src_dir, grader_bin, "harnais", grader_build_env(case_dir, env),
+             preexec_compile)):
         cmd = ["go", "build", "-o", out_value, "."]
         out_dir = case_dir if label == "code soumis" else private
         outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
@@ -8231,6 +8297,9 @@ def after_case_cleanup(language, case):
     # était étiquetée « falsification probable ». Seule exception : le GOCACHE étudiant (Go
     # seulement, hors cases/), gardé d'un cas à l'autre (voir reset_go_student_dirs).
     remove_tree(case_dir_of(case["index"]))
+    # Le dossier privé du noteur (son tmpfs, cf. GRADER_PRIVATE) part aussi : binaire, sources,
+    # sorties. Seul le cache Go du noteur, hors des dossiers de cas, sert aux cas suivants.
+    remove_tree(grader_private_path(case_dir_of(case["index"])))
 
 
 def main():
@@ -8268,7 +8337,8 @@ def main():
     if not student_filter_available():
         print(json.dumps({"v": 1, "error": STUDENT_FILTER_UNAVAILABLE}))
         return
-    announce_submitted_code_stage()
+    # tmpfs du noteur fermé à l'UID étudiant avant tout cas (cf. GRADER_PRIVATE).
+    grader_fs_ready()
     if language == "go":
         # Dossiers de build ETUDIANTS, Go seulement : le compilateur du code soumis tourne sous
         # son UID. Créés pour tous les langages, ils étaient un point d'écriture de l'étudiant
@@ -8331,6 +8401,13 @@ def main():
     total_canaries = sum(1 for c in cases if c.get("canary"))
     pending_canaries = total_canaries
 
+    # Ligne témoin JUSTE AVANT la boucle des cas, la première étape qui exécute du code soumis
+    # (sa compilation, puis le programme). Tout ce qui précède est la mise en place de la
+    # plateforme — recopie des dossiers de cas (hide_case_dirs lève exprès une OSError si un
+    # original reste en place), gabarits des canaris, verrou des src/, dossiers Go — et ne lance
+    # rien de soumis : un échec y est une panne de plateforme, non comptée contre l'étudiant.
+    # Annoncée avant, cette panne devenait « sans verdict », comptée contre lui.
+    announce_submitted_code_stage()
     for case in order:
         if case.get("canary"):
             pending_canaries -= 1   # à partir d'ici, ce canari ne réclame plus sa part

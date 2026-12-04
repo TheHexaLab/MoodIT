@@ -846,7 +846,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         }
 
         @Test
-        @DisplayName("Abandon (reprise au démarrage) dont le push échoue → tentative gardée à revoir, aucune exception ne sort")
+        @DisplayName("Abandon d'une RELANCE dont le push échoue → tentative remise à revoir, aucune exception ne sort")
         void failedPushAfterReview_swallowed() {
             attempt.setRegrade(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));

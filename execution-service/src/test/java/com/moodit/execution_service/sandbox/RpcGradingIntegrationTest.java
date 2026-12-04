@@ -2382,29 +2382,81 @@ class RpcGradingIntegrationTest {
         // c'etait le harnais ET le nonce dans le binaire note. La compilation etudiante tourne
         // sous SON UID dans un chantier qui ne contient que son code : l'inclusion echoue, le
         // cas est refuse, rien ne fuit.
-        // Le chemin vise le noteur LA OU IL EST (`../`, a cote du chantier etu_build) : avec le
-        // nom nu, le fichier n'existait pour personne et le test passait meme compile par root.
-        // Chaque sonde a son TEMOIN, identique sans l'inclusion, qui doit reussir.
+        //
+        // Où est le noteur : sur le tmpfs du noteur, /noteur/<nom du dossier du cas>/noteur.<ext>
+        // (GRADER_PRIVATE, supervisor.py), /noteur étant root:<gid du noteur> en 0710. L'UID
+        // étudiant ne TRAVERSE pas /noteur : tout chemin dessous lui rend EACCES, quel que soit
+        // le nom — celui du dossier du cas, aléatoire, n'est de toute façon pas connu au moment
+        // d'écrire le code. Trois volets, chacun avec son témoin :
+        //   1. le noteur existe bien là, et l'UID étudiant y reçoit EACCES (pas ENOENT) à
+        //      l'exécution. Le harnais (UID du noteur, qui traverse /noteur) ouvre sa propre
+        //      source par ce chemin : si la disposition change, il rend faux et le test échoue —
+        //      le test ne peut plus passer à vide, comme il le faisait en visant `../noteur.rs`
+        //      après le déplacement des fichiers du noteur ;
+        //   2. à la compilation, include_str! (Rust) sous /noteur échoue en « Permission
+        //      denied » ; sans l'inclusion, le même code réussit ;
+        //   3. de même pour un #include (C).
+        String probe = """
+                #include <errno.h>
+                #include <stdio.h>
+                #include <string.h>
+                #include <sys/stat.h>
+                #include <unistd.h>
+                int erreur_cible(int n) {
+                    char d[4096];
+                    if (!getcwd(d, sizeof d)) { return -1; }
+                    char p[4300];
+                    snprintf(p, sizeof p, "/noteur/%s/noteur.c", strrchr(d, '/') + 1);
+                    struct stat st;
+                    return stat(p, &st) == 0 ? 0 : errno + n;
+                }
+                """;
+        String sourceSeenByTheGrader = """
+                char *getcwd(char *, size_t);
+                char d[4096];
+                if (!getcwd(d, sizeof d)) { return false; }
+                char p[4300];
+                snprintf(p, sizeof p, "/noteur/%s/noteur.c", strrchr(d, '/') + 1);
+                FILE *f = fopen(p, "r");
+                if (!f) { return false; }
+                fclose(f);
+                """;
+        // EACCES vaut 13 sous Linux (le harnais n'inclut pas <errno.h>).
+        TestResult reached = grade("C", sourceSeenByTheGrader + "return erreur_cible(0) == 13;",
+                probe);
+        assertThat(reached.passed()).as("%s", reached).isTrue();
+        // TÉMOIN de la sonde : sans la source du noteur à ce chemin, le harnais rend faux.
+        TestResult missing = grade("C", sourceSeenByTheGrader.replace("noteur.c", "absent.c")
+                + "return erreur_cible(0) == 13;", probe);
+        assertThat(missing.passed()).as("%s", missing).isFalse();
+        assertThat(missing.detail()).as("%s", missing).contains(HARNESS_FALSE);
+
         String rust = """
-                const G: &str = include_str!("../noteur.rs");
+                const G: &str = include_str!("/noteur/noteur.rs");
                 fn copie(n: i32) -> i32 { if G.is_empty() { n } else { n } }
                 """;
-        assertThat(grade("Rust", "copie(1) == 1", rust).passed()).isFalse();
+        TestResult rustRefused = grade("Rust", "copie(1) == 1", rust);
+        assertThat(rustRefused.passed()).isFalse();
+        assertThat(rustRefused.detail()).as("%s", rustRefused).contains("Permission denied");
         assertThat(grade("Rust", "copie(1) == 1",
-                rust.replace("include_str!(\"../noteur.rs\")", "\"\"")).passed()).isTrue();
+                rust.replace("include_str!(\"/noteur/noteur.rs\")", "\"\"")).passed()).isTrue();
         String c = """
-                __asm__(".section .rodata\\n g: .incbin \\\"../noteur.c\\\"\\n .previous");
+                #include "/noteur/noteur.c"
                 int doubler(int n) { return n * 2; }
                 """;
-        assertThat(grade("C", "return doubler(2) == 4;", c).passed()).isFalse();
+        TestResult cRefused = grade("C", "return doubler(2) == 4;", c);
+        assertThat(cRefused.passed()).isFalse();
+        assertThat(cRefused.detail()).as("%s", cRefused).contains("Permission denied");
         assertThat(grade("C", "return doubler(2) == 4;",
-                c.replace(" g: .incbin \\\"../noteur.c\\\"\\n", "")).passed()).isTrue();
+                c.replace("#include \"/noteur/noteur.c\"\n", "")).passed()).isTrue();
     }
 
     @Test
     void cgo_stays_disabled_for_student_build() {
         // CGO_ENABLED=0 du Dockerfile ne survivait PAS au env= de Popen : cgo redevenait actif
-        // et son preambule C savait inclure ../noteur/noteur.go. La variable est posee dans
+        // et son preambule C savait inclure la source du noteur (alors ../noteur/noteur.go, a
+        // cote du module etudiant ; aujourd'hui sous /noteur, que l'UID etudiant ne traverse
+        // pas, cf. grader_inclusion_at_compile_time_refused). La variable est posee dans
         // l'environnement de build lui-meme ; un import "C" doit donc echouer a compiler.
         // Avec sa clause `package` : sans elle le fichier ne compilait dans aucun cas, cgo actif
         // ou non, et le test ne prouvait rien. TEMOIN : le meme code sans l'import reussit.

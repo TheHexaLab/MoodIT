@@ -311,6 +311,12 @@ export interface AttemptOutcome {
   attemptId: number;
   ok: boolean;
   reason?: string;
+  /**
+   * Instant de RÉCEPTION (ms, horloge du navigateur), posé par le Dashboard, qui garde le dernier
+   * verdict de chaque quiz pour la session. Sert à écarter, pour une soumission dont l'id est
+   * inconnu, un verdict reçu AVANT son envoi : il ne peut pas être le sien (cf. outcomeMatches).
+   */
+  receivedAt?: number;
 }
 
 /**

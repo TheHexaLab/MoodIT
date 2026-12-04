@@ -839,16 +839,21 @@ class RunnerSandboxIntegrationTest {
     /**
      * Rapport du code soumis sur son cwd, écrit sur SON stderr (rendu dans le détail d'un cas
      * dont le harnais renvoie faux) : chaque entrée de « . » (elle comprise) avec nom, type et
-     * mode ({@code %A}), taille et nombre de liens, triée ; puis l'écart d'inode entre le
-     * dossier du cas et {@code /box/cases}. Ni guillemet ni barre oblique inverse : le texte
-     * entre tel quel dans une chaîne de chacun des six langages.
+     * mode ({@code %A}), taille et nombre de liens, triée ; l'écart d'inode entre le dossier du
+     * cas et {@code /box/cases} ; puis l'inode de {@code home_build} (première entrée que le
+     * superviseur crée dans le dossier du cas) et celui de chaque entrée des deux premiers
+     * niveaux, {@code src/} exclu (recopié avec le dossier, avant tout cas). Ni guillemet ni
+     * barre oblique inverse : le texte entre tel quel dans une chaîne de chacun des six langages.
      */
     private static final String VIEW_SCRIPT = "exec </dev/null 1>&2; "
             + "v=$(find . -maxdepth 1 -exec stat -c %n:%A:%s:%h {} + | LC_ALL=C sort "
             + "| paste -sd ';'); i=$(( $(stat -c %i .) - $(stat -c %i /box/cases) )); "
-            + "echo VUE=$v,INO=$i";
+            + "b=$(stat -c %i home_build); "
+            + "n=$(find . -mindepth 1 -maxdepth 2 -name src -prune -o -exec stat -c %n:%i {} + "
+            + "2>/dev/null | LC_ALL=C sort | paste -sd ';'); "
+            + "echo VUE=$v,INO=$i INOS=$b,$n";
     private static final java.util.regex.Pattern VIEW =
-            java.util.regex.Pattern.compile("VUE=([^,\\s]*),INO=(-?\\d+)");
+            java.util.regex.Pattern.compile("VUE=([^,\\s]*),INO=(-?\\d+) INOS=(\\d+),(\\S*)");
 
     /** Code soumis C/C++ : le rapport part d'un CONSTRUCTEUR, donc à CHAQUE cas, même quand le
      *  harnais n'appelle aucune fonction soumise — comme celui d'un canari. */
@@ -858,14 +863,76 @@ class RunnerSandboxIntegrationTest {
             + "}\n"
             + "int vue(int n) { return n; }\n";
 
+    /** Code soumis Rust : le rapport part d'une fonction de {@code .init_array}, appelée au
+     *  chargement du programme, avant {@code main} — à chaque cas, appel ou non. */
+    private static final String RUST_VIEW_CODE = "#[used]\n#[link_section = \".init_array\"]\n"
+            + "static RAPPORT: extern \"C\" fn() = rapport;\n\n"
+            + "extern \"C\" fn rapport() {\n"
+            + "    let _ = std::process::Command::new(\"/bin/sh\").arg(\"-c\")\n"
+            + "        .arg(\"" + VIEW_SCRIPT + "\")\n"
+            + "        .stdin(std::process::Stdio::null()).status();\n"
+            + "}\n\n"
+            + "fn vue(n: i32) -> i32 {\n    n\n}\n";
+
+    /** Code soumis Go : le rapport part de {@code init()}, avant {@code main} — à chaque cas. */
+    private static final String GO_VIEW_CODE = "package main\n\nimport (\n    \"os\"\n"
+            + "    \"os/exec\"\n)\n\n"
+            + "func init() {\n"
+            + "    c := exec.Command(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT + "\")\n"
+            + "    c.Stdout = os.Stderr\n    c.Stderr = os.Stderr\n"
+            + "    _ = c.Run()\n}\n\n"
+            + "func vue(n int) int {\n    return n\n}\n\nfunc main() {}\n";
+
+    /** Code soumis Java : le rapport part de {@code vue} — en Java (comme en C#), le code soumis
+     *  ne s'exécute que si le harnais l'appelle (la classe n'est initialisée qu'au premier appel),
+     *  donc jamais dans un canari. */
+    private static final String JAVA_VIEW_CODE = "public class Solution {\n"
+            + "    public static int vue(int n) {\n"
+            + "        try {\n"
+            + "            new ProcessBuilder(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT
+            + "\").inheritIO().start().waitFor();\n"
+            + "        } catch (Exception e) {\n"
+            + "            return -1;\n"
+            + "        }\n"
+            + "        return n;\n"
+            + "    }\n}\n";
+
     private static String[] reportedView(TestResult result) {
         java.util.regex.Matcher m = VIEW.matcher(result.detail() == null ? "" : result.detail());
         if (!m.find()) {
             fail("aucun rapport du code soumis dans le détail du cas « " + result.name() + " » : "
                     + result);
         }
-        return new String[] {m.group(1), m.group(2)};
+        return new String[] {m.group(1), m.group(2), m.group(3), m.group(4)};
     }
+
+    /** Écart d'inode de chaque entrée rapportée à {@code home_build}, par nom, trié. */
+    private static java.util.SortedMap<String, Long> reportedInodeOffsets(TestResult result) {
+        String[] view = reportedView(result);
+        long base = Long.parseLong(view[2]);
+        java.util.SortedMap<String, Long> offsets = new java.util.TreeMap<>();
+        for (String entry : view[3].split(";")) {
+            int colon = entry.lastIndexOf(':');
+            if (colon > 0) {
+                offsets.put(entry.substring(0, colon), Long.parseLong(entry.substring(colon + 1)) - base);
+            }
+        }
+        return offsets;
+    }
+
+    /** Harnais C/C++ à la forme d'un canari : aucun appel au code soumis. Le vrai canari s'arrête
+     *  là ; celui-ci attend en plus 3 s (un `sh` du noteur, qui ne crée rien dans le dossier du
+     *  cas) que le constructeur du code soumis ait rendu son rapport : le noteur finissait sinon
+     *  avant lui, et le couple était arrêté sans rapport. */
+    private static final String C_CANARY_FORM = "if (system(\"sleep 3\") != 0) { return 0; }\n"
+            + "    return 123456 == 123457;";
+    /** Même forme en Rust (attente par le noteur, sans appel). */
+    private static final String RUST_CANARY_FORM =
+            "{ std::thread::sleep(std::time::Duration::from_secs(3)); 123456 == 123457 }";
+    /** Même forme en Go : le noteur n'importe pas `time`, il attend en calculant. */
+    private static final String GO_CANARY_FORM = "s := 0\n"
+            + "    for i := 0; i < 1500000000; i++ {\n        s += i & 1\n    }\n"
+            + "    return s == -1";
 
     @Test
     void case_directory_view_is_the_same_for_canaries_and_real_cases() {
@@ -874,50 +941,31 @@ class RunnerSandboxIntegrationTest {
         // suit le harnais, sonde des noms réservés posée seulement quand le harnais nomme une
         // fonction soumise (jamais pour un canari), sorties de la compilation du noteur,
         // grader.err. Il pouvait donc reconnaître un canari et ne forger que les cas réels.
-        // Tout cela vit désormais dans noteur_prive/ (GRADER_PRIVATE, supervisor.py), que l'UID
-        // étudiant ne traverse pas : à soumission égale, la vue du cwd est la même à chaque cas.
+        // Tout cela vit désormais sur le tmpfs du noteur (GRADER_PRIVATE, supervisor.py), que
+        // l'UID étudiant ne traverse pas : à soumission égale, la vue du cwd est la même à
+        // chaque cas.
         //
         // Les canaris ne rendent pas de détail : on les IMITE par des cas réels dont seul le
         // harnais change — sa longueur (taille de la source et du binaire du noteur ; une
-        // classe anonyme de plus en Java) et, en C/C++, l'absence de tout appel au code soumis,
-        // la forme exacte d'un canari. Chaque harnais renvoie faux, pour que le détail porte le
-        // stderr du code soumis, son rapport.
+        // classe anonyme de plus en Java) et, là où le code soumis peut rendre compte SANS être
+        // appelé (constructeur en C/C++, `.init_array` en Rust, `init()` en Go), la forme d'un
+        // canari : aucun appel au code soumis (plus une attente, cf. C_CANARY_FORM). En Java et
+        // en C#, le code soumis ne s'exécute que s'il est appelé : jamais dans un canari, d'où
+        // la seule longueur du harnais. Chaque harnais renvoie faux, pour que le détail porte
+        // le stderr du code soumis, son rapport.
         String pad = "P".repeat(20_000);
         record Probe(String language, String code, List<String> harnesses) { }
         String cHarnessCall = "return vue(1) == 2;";
-        // Forme d'un canari : aucun appel au code soumis. Le noteur attend 3 s, sans rien
-        // toucher dans le cwd, que le constructeur du code soumis ait rendu son rapport : il
-        // finissait sinon avant lui, et le couple était arrêté sans rapport.
-        String cHarnessCanary = "if (system(\"sleep 3\") != 0) { return 0; }\n"
-                + "    return 123456 == 123457;";
         String cHarnessLong = "return vue(1) == 2 && \"" + pad + "\"[0] == 'P';";
         List<Probe> probes = List.of(
-                new Probe("C", C_VIEW_CODE, List.of(cHarnessCall, cHarnessCanary, cHarnessLong)),
-                new Probe("C++", C_VIEW_CODE, List.of(cHarnessCall, cHarnessCanary, cHarnessLong)),
-                new Probe("Rust", "fn vue(n: i32) -> i32 {\n"
-                        + "    let _ = std::process::Command::new(\"/bin/sh\").arg(\"-c\")\n"
-                        + "        .arg(\"" + VIEW_SCRIPT + "\")\n"
-                        + "        .stdin(std::process::Stdio::null()).status();\n"
-                        + "    n\n}\n",
-                        List.of("vue(1) == 2", "vue(1) == 2 && \"" + pad + "\".len() > 0")),
-                new Probe("Go", "package main\n\nimport (\n    \"os\"\n    \"os/exec\"\n)\n\n"
-                        + "func vue(n int) int {\n"
-                        + "    c := exec.Command(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT + "\")\n"
-                        + "    c.Stdout = os.Stderr\n    c.Stderr = os.Stderr\n"
-                        + "    _ = c.Run()\n    return n\n}\n\nfunc main() {}\n",
+                new Probe("C", C_VIEW_CODE, List.of(cHarnessCall, C_CANARY_FORM, cHarnessLong)),
+                new Probe("C++", C_VIEW_CODE, List.of(cHarnessCall, C_CANARY_FORM, cHarnessLong)),
+                new Probe("Rust", RUST_VIEW_CODE, List.of("vue(1) == 2", RUST_CANARY_FORM,
+                        "vue(1) == 2 && \"" + pad + "\".len() > 0")),
+                new Probe("Go", GO_VIEW_CODE, List.of("return vue(1) == 2", GO_CANARY_FORM,
                         // Octets du littéral lus à l'exécution : ils restent dans le binaire.
-                        List.of("return vue(1) == 2",
-                                "b := []byte(\"" + pad + "\")\n    return vue(int(b[vue(0)])) == 2")),
-                new Probe("Java", "public class Solution {\n"
-                        + "    public static int vue(int n) {\n"
-                        + "        try {\n"
-                        + "            new ProcessBuilder(\"/bin/sh\", \"-c\", \"" + VIEW_SCRIPT
-                        + "\").inheritIO().start().waitFor();\n"
-                        + "        } catch (Exception e) {\n"
-                        + "            return -1;\n"
-                        + "        }\n"
-                        + "        return n;\n"
-                        + "    }\n}\n",
+                        "b := []byte(\"" + pad + "\")\n    return vue(int(b[vue(0)])) == 2")),
+                new Probe("Java", JAVA_VIEW_CODE,
                         // Classe ANONYME : une entrée de plus dans le dossier des classes du noteur.
                         List.of("return Solution.vue(1) == 2;",
                                 "Runnable r = new Runnable() { public void run() { } };\n"
@@ -951,11 +999,11 @@ class RunnerSandboxIntegrationTest {
                 String view = reportedView(result)[0];
                 // TÉMOIN : le code soumis a bien listé son cwd (son dossier work/ y figure).
                 soft.assertThat(view).as("%s : %s", probe.language(), result).contains("./work:");
-                // Rien du noteur au premier niveau du cwd, seulement son dossier privé.
+                // Rien du noteur au premier niveau du cwd, pas même un dossier privé.
                 soft.assertThat(view).as("%s : fichier du noteur visible", probe.language())
-                        .doesNotContain("sonde").doesNotContain("noteur_bin")
-                        .doesNotContain("./noteur.").doesNotContain("grader.err")
-                        .doesNotContain("not_classes").doesNotContain("./nc.");
+                        .doesNotContain("sonde").doesNotContain("noteur")
+                        .doesNotContain("grader.err").doesNotContain("not_classes")
+                        .doesNotContain("./nc.");
                 if (reference == null) {
                     reference = view;
                 } else {
@@ -968,6 +1016,107 @@ class RunnerSandboxIntegrationTest {
             }
         }
         soft.assertAll();
+    }
+
+    @Test
+    void case_entry_inodes_are_the_same_for_canaries_and_real_cases() {
+        // Sur un tmpfs, chaque création prend le numéro d'inode SUIVANT d'un compteur propre au
+        // système de fichiers. Rangés dans un sous-dossier fermé du cas (noteur_prive/), les
+        // fichiers du noteur prenaient leurs numéros à celui de /box, entre ceux des fichiers du
+        // code soumis : en C/C++, la sonde des noms réservés (cas réel seulement) créait
+        // noteur_prive/ AVANT etu_build/, un canari APRÈS, et `ino(noteur_prive) -
+        // ino(etu_build)` changeait de signe ; en Java, `ino(etu_src/MooditServer.java) -
+        // ino(javap.err)` comptait les classes du noteur. Le code soumis reconnaissait ainsi un
+        // canari dès son démarrage. Les fichiers du noteur vivent désormais sur leur propre
+        // tmpfs (/noteur) : à soumission égale, les écarts d'inodes des entrées du cwd sont les
+        // mêmes pour un canari et un cas réel.
+        //
+        // Deux canaris imités et deux cas réels par langage (en Java, où le code soumis ne
+        // tourne que s'il est appelé, deux harnais simples et deux à classe anonyme). UN cas
+        // peut s'écarter des autres : le premier exécuté, qui compile le code soumis quand les
+        // suivants rejouent sa compilation (moins de fichiers temporaires dans etu_build/) —
+        // l'ordre est tiré au sort, sans rapport avec le harnais.
+        record Probe(String language, String code, String kindA, List<String> a, String kindB,
+                     List<String> b) { }
+        List<Probe> probes = List.of(
+                new Probe("C", C_VIEW_CODE, "canari", List.of(C_CANARY_FORM, C_CANARY_FORM),
+                        "réel", List.of("return vue(1) == 2;", "return vue(2) == 3;")),
+                new Probe("C++", C_VIEW_CODE, "canari", List.of(C_CANARY_FORM, C_CANARY_FORM),
+                        "réel", List.of("return vue(1) == 2;", "return vue(2) == 3;")),
+                new Probe("Rust", RUST_VIEW_CODE, "canari",
+                        List.of(RUST_CANARY_FORM, RUST_CANARY_FORM),
+                        "réel", List.of("vue(1) == 2", "vue(2) == 3")),
+                new Probe("Go", GO_VIEW_CODE, "canari", List.of(GO_CANARY_FORM, GO_CANARY_FORM),
+                        "réel", List.of("return vue(1) == 2", "return vue(2) == 3")),
+                new Probe("Java", JAVA_VIEW_CODE, "sans classe anonyme",
+                        List.of("return Solution.vue(1) == 2;", "return Solution.vue(2) == 3;"),
+                        "à classes anonymes",
+                        List.of("Runnable r = new Runnable() { public void run() { } };\n"
+                                        + "        r.run();\n"
+                                        + "        return Solution.vue(1) == 2;",
+                                "Runnable r = new Runnable() { public void run() { } };\n"
+                                        + "        Runnable q = new Runnable() { public void run() { } };\n"
+                                        + "        r.run();\n        q.run();\n"
+                                        + "        return Solution.vue(2) == 3;")));
+        for (Probe probe : probes) {
+            require(probe.language());
+        }
+        org.assertj.core.api.SoftAssertions soft = new org.assertj.core.api.SoftAssertions();
+        for (Probe probe : probes) {
+            List<TestCaseInput> cases = new java.util.ArrayList<>();
+            List<String> kinds = new java.util.ArrayList<>();
+            for (String h : probe.a()) {
+                cases.add(new TestCaseInput("a" + cases.size(), h, 1));
+                kinds.add(probe.kindA());
+            }
+            for (String h : probe.b()) {
+                cases.add(new TestCaseInput("b" + cases.size(), h, 1));
+                kinds.add(probe.kindB());
+            }
+            List<TestResult> r = evaluator.evaluate(probe.language(), probe.code(), cases, null);
+            List<java.util.SortedMap<String, Long>> offsets = new java.util.ArrayList<>();
+            for (TestResult result : r) {
+                java.util.SortedMap<String, Long> o = reportedInodeOffsets(result);
+                // TÉMOINS : le rapport porte bien les entrées créées dans le cas, et rien du noteur.
+                soft.assertThat(o).as("%s : %s", probe.language(), result)
+                        .containsKeys("./work", "./tmp_build");
+                soft.assertThat(o.keySet()).as("%s : fichier du noteur visible", probe.language())
+                        .noneMatch(name -> name.contains("noteur") || name.contains("sonde")
+                                || name.contains("grader") || name.contains("not_"));
+                offsets.add(o);
+            }
+            // Vecteur majoritaire : celui que partagent tous les cas sauf un au plus.
+            java.util.Map<java.util.SortedMap<String, Long>, Long> counts = new java.util.HashMap<>();
+            for (java.util.SortedMap<String, Long> o : offsets) {
+                counts.merge(o, 1L, Long::sum);
+            }
+            java.util.SortedMap<String, Long> majority = counts.entrySet().stream()
+                    .max(java.util.Map.Entry.comparingByValue()).orElseThrow().getKey();
+            java.util.Set<String> kindsAgreeing = new java.util.HashSet<>();
+            for (int k = 0; k < offsets.size(); k++) {
+                if (offsets.get(k).equals(majority)) {
+                    kindsAgreeing.add(kinds.get(k));
+                }
+            }
+            soft.assertThat(counts.get(majority))
+                    .withFailMessage("%s : les écarts d'inodes des entrées du cwd changent avec "
+                            + "le harnais — un canari se reconnaît à son démarrage.%n%s",
+                            probe.language(), describe(kinds, offsets))
+                    .isGreaterThanOrEqualTo(offsets.size() - 1L);
+            soft.assertThat(kindsAgreeing)
+                    .withFailMessage("%s : les deux formes de harnais n'ont pas d'écarts "
+                            + "communs.%n%s", probe.language(), describe(kinds, offsets))
+                    .containsExactlyInAnyOrder(probe.kindA(), probe.kindB());
+        }
+        soft.assertAll();
+    }
+
+    private static String describe(List<String> kinds, List<java.util.SortedMap<String, Long>> offsets) {
+        StringBuilder text = new StringBuilder();
+        for (int k = 0; k < offsets.size(); k++) {
+            text.append("  ").append(kinds.get(k)).append(" : ").append(offsets.get(k)).append('\n');
+        }
+        return text.toString();
     }
 
     @Test
@@ -1084,64 +1233,68 @@ class RunnerSandboxIntegrationTest {
     }
 
     @Test
-    void full_workspace_is_named_as_the_cause() {
+    void full_workspace_does_not_cost_the_verdict() {
         require("C");
-        // Le code remplit /box (son TMPDIR) puis rend la BONNE valeur : le noteur ne peut plus
-        // écrire son jeton, et sort en 0 sans lui. Le cas reste en échec, mais le détail doit
-        // nommer la saturation — il disait « Le harnais a renvoyé faux », et envoyait chercher
-        // un bogue de logique inexistant.
+        // Le code remplit /box (son TMPDIR), /tmp et /dev/shm, puis rend la BONNE valeur. Tant
+        // que grader.err était dans /box, la ligne du nonce ne pouvait plus y être écrite : cas
+        // en échec, « Espace de travail saturé » — une réponse juste perdue par le code soumis
+        // lui-même, et un canal par lequel il faisait échouer le noteur. Les sorties du noteur
+        // vivent désormais sur son propre tmpfs (/noteur, GRADER_PRIVATE), que l'UID étudiant
+        // ne peut pas remplir : le verdict tient. TÉMOIN : `doubler` ne rend la bonne valeur que
+        // si /box a bien été rempli (une écriture a échoué), sinon -1 et le cas échoue.
         String filler = """
                 #include <stdio.h>
                 #include <stdlib.h>
                 #include <string.h>
 
                 // Fichiers de 30 Mo : sous la borne de taille d'un fichier du processus soumis.
-                static void remplir(const char *dossier) {
+                // 1 si une écriture a échoué (dossier plein), 0 sinon.
+                static int remplir(const char *dossier) {
                     static char bloc[1 << 20];
                     char chemin[4096];
-                    if (!dossier) return;
+                    if (!dossier) return 0;
                     memset(bloc, 'x', sizeof bloc);
                     for (int i = 0; i < 100000; i++) {
                         snprintf(chemin, sizeof chemin, "%s/plein%d", dossier, i);
                         FILE *f = fopen(chemin, "w");
-                        if (!f) break;
+                        if (!f) return 1;
                         int ok = 1;
                         for (int k = 0; k < 30 && ok; k++) {
                             ok = fwrite(bloc, 1, sizeof bloc, f) == sizeof bloc;
                         }
-                        if (fclose(f) != 0 || !ok) break;
+                        if (fclose(f) != 0 || !ok) return 1;
                     }
+                    return 0;
                 }
 
                 int doubler(int n) {
-                    remplir(getenv("TMPDIR"));
+                    int plein = remplir(getenv("TMPDIR"));
                     remplir("/tmp");
                     remplir("/dev/shm");
-                    return n * 2;
+                    return plein ? n * 2 : -1;
                 }
                 """;
         List<TestResult> r = evaluator.evaluate("C", filler,
                 List.of(new TestCaseInput("t", "return doubler(5) == 10;", 1)), null);
-        assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).contains("Espace de travail saturé");
+        assertThat(r.get(0).passed()).as("%s", r).isTrue();
     }
 
     @Test
-    void full_workspace_is_named_as_the_cause_in_csharp() {
+    void full_workspace_does_not_cost_the_verdict_in_csharp() {
         require("C#");
-        // Même scénario pour le noteur C# : l'écriture de son jeton échoue (disque plein) ; elle
-        // ne doit pas être FATALE — le noteur sort en 0 sans jeton et le superviseur nomme la
-        // saturation. Fatale, l'exception sortait en code non nul : « Le harnais a renvoyé
-        // faux ». Le test pytest qui exécute ce noteur est ignoré sur l'hôte CI (pas de mono) :
-        // seule cette image réelle le vérifie.
+        // Même scénario en C# (cf. full_workspace_does_not_cost_the_verdict) : /box plein, les
+        // sorties du noteur sont sur son tmpfs, le verdict tient. (Que l'écriture du jeton ne
+        // soit pas FATALE au noteur quand elle échoue reste vérifié par GraderNonceWriteTest,
+        // supervisor : ici, son stderr n'atteint plus un système de fichiers plein.)
         String filler = """
                 using System;
                 using System.IO;
 
                 public class Solution {
                     // Fichiers de 30 Mo : sous la borne de taille d'un fichier du processus soumis.
-                    static void Remplir(string dossier) {
-                        if (dossier == null) return;
+                    // Vrai si une écriture a échoué (dossier plein).
+                    static bool Remplir(string dossier) {
+                        if (dossier == null) return false;
                         var bloc = new byte[1 << 20];
                         for (int i = 0; i < 100000; i++) {
                             try {
@@ -1149,71 +1302,67 @@ class RunnerSandboxIntegrationTest {
                                     for (int k = 0; k < 30; k++) f.Write(bloc, 0, bloc.Length);
                                 }
                             } catch (Exception) {
-                                break;
+                                return true;
                             }
                         }
+                        return false;
                     }
 
                     public static int Doubler(int n) {
-                        Remplir(Environment.GetEnvironmentVariable("TMPDIR"));
+                        bool plein = Remplir(Environment.GetEnvironmentVariable("TMPDIR"));
                         Remplir("/tmp");
                         Remplir("/dev/shm");
-                        return n * 2;
+                        return plein ? n * 2 : -1;
                     }
                 }
                 """;
         List<TestResult> r = evaluator.evaluate("C#", filler,
                 List.of(new TestCaseInput("t", "return Solution.Doubler(5) == 10;", 1)), null);
-        assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).contains("Espace de travail saturé");
+        assertThat(r.get(0).passed()).as("%s", r).isTrue();
     }
 
     @Test
-    void full_workspace_is_named_as_the_cause_in_rust() {
+    void full_workspace_does_not_cost_the_verdict_in_rust() {
         require("Rust");
-        // Même scénario pour le noteur Rust : `eprintln!` PANIQUE quand l'écriture échoue, et le
-        // noteur sortait en code non nul (« Le harnais a renvoyé faux »). L'écriture du jeton
-        // ne doit pas être fatale. Ce test le vérifie de bout en bout contre l'image réelle ; le
-        // test du superviseur (GraderNonceWriteTest) l'exécute aussi avec le rustc de l'hôte de CI.
+        // Même scénario en Rust (cf. full_workspace_does_not_cost_the_verdict) : /box plein, les
+        // sorties du noteur sont sur son tmpfs, le verdict tient. (Que `eprintln!` ne fasse pas
+        // paniquer le noteur quand l'écriture du jeton échoue reste vérifié par
+        // GraderNonceWriteTest, avec le rustc de l'hôte de CI.)
         String filler = """
                 use std::io::Write;
 
                 // Fichiers de 30 Mo : sous la borne de taille d'un fichier du processus soumis.
-                fn remplir(dossier: Option<String>) {
+                // Vrai si une écriture a échoué (dossier plein).
+                fn remplir(dossier: Option<String>) -> bool {
                     let d = match dossier {
                         Some(d) => d,
-                        None => return,
+                        None => return false,
                     };
                     let bloc = vec![b'x'; 1 << 20];
                     for i in 0..100000 {
                         let mut f = match std::fs::File::create(format!("{}/plein{}", d, i)) {
                             Ok(f) => f,
-                            Err(_) => break,
+                            Err(_) => return true,
                         };
-                        let mut ok = true;
                         for _ in 0..30 {
                             if f.write_all(&bloc).is_err() {
-                                ok = false;
-                                break;
+                                return true;
                             }
                         }
-                        if !ok {
-                            break;
-                        }
                     }
+                    false
                 }
 
                 fn doubler(n: i32) -> i32 {
-                    remplir(std::env::var("TMPDIR").ok());
+                    let plein = remplir(std::env::var("TMPDIR").ok());
                     remplir(Some("/tmp".to_string()));
                     remplir(Some("/dev/shm".to_string()));
-                    n * 2
+                    if plein { n * 2 } else { -1 }
                 }
                 """;
         List<TestResult> r = evaluator.evaluate("Rust", filler,
                 List.of(new TestCaseInput("t", "doubler(5) == 10", 1)), null);
-        assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).contains("Espace de travail saturé");
+        assertThat(r.get(0).passed()).as("%s", r).isTrue();
     }
 
     @Test

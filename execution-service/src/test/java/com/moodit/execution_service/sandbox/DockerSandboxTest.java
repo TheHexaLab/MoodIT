@@ -857,9 +857,12 @@ class DockerSandboxTest {
         // Les trois tmpfs, points d'écriture de l'UID étudiant : bornés, nosuid, et noexec
         // partout sauf /box (qui porte les binaires de test compilés). Le quatrième point,
         // /dev/mqueue (files POSIX), est monté par Docker : borné par l'ulimit msgqueue
-        // ci-dessous et vidé entre deux cas par le superviseur.
+        // ci-dessous et vidé entre deux cas par le superviseur. Le tmpfs du NOTEUR, /noteur,
+        // fermé à l'UID étudiant dès le montage (mode=0700), a son propre compteur d'inodes :
+        // les fichiers du noteur ne décalent plus ceux du code soumis dans /box.
         assertThat(hostConfig.getTmpFs())
-                .containsOnlyKeys("/box", "/tmp", "/dev/shm")
+                .containsOnlyKeys("/box", "/tmp", "/dev/shm", "/noteur")
+                .containsEntry("/noteur", "rw,nosuid,exec,mode=0700,size=153m,nr_inodes=4096")
                 // nr_inodes : `size=` ne borne que les octets, pas le NOMBRE de fichiers, dont
                 // chacun coûte de la mémoire noyau comptée dans le cgroup.
                 .containsEntry("/box", "rw,nosuid,exec,size=614m,nr_inodes=32768")
@@ -1100,13 +1103,16 @@ class DockerSandboxTest {
         assertThat(prod.boxSizeMb()).isEqualTo(614);
         assertThat(prod.tmpSizeMb()).isEqualTo(61);
         assertThat(prod.shmSizeMb()).isEqualTo(20);
-        assertThat(prod.boxSizeMb() + prod.tmpSizeMb() + prod.shmSizeMb()).isLessThan(1024);
+        assertThat(prod.graderSizeMb()).isEqualTo(153);
+        assertThat(prod.boxSizeMb() + prod.tmpSizeMb() + prod.shmSizeMb() + prod.graderSizeMb())
+                .isLessThan(1024);
 
         // Planchers : une mémoire minuscule garde des tmpfs utilisables.
         DockerSandbox tinySandbox = new DockerSandbox("tcp://localhost:1", 128, 64, 1.0);
         assertThat(tinySandbox.boxSizeMb()).isEqualTo(256);
         assertThat(tinySandbox.tmpSizeMb()).isEqualTo(32);
         assertThat(tinySandbox.shmSizeMb()).isEqualTo(16);
+        assertThat(tinySandbox.graderSizeMb()).isEqualTo(128);
     }
 
     @Test

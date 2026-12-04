@@ -215,6 +215,9 @@ export function QuizEditor({
 
   // ───────────────────────────── Quiz (liste) ─────────────────────────────
 
+  // Ouverture de quiz la plus récente (crayon) : seule elle peut encore naviguer.
+  const openGenRef = useRef(0);
+
   async function openEdit(quiz: Quiz) {
     setError(null);
     setLoadFailedQuiz(null);
@@ -223,6 +226,13 @@ export function QuizEditor({
     // AUCUN cache : on refetch le détail (questions) du quiz à CHAQUE ouverture.
     let full = quiz;
     if (handlers.onFetchQuiz) {
+      const gen = ++openGenRef.current;
+      // Vue d'où part l'ouverture (la liste). Pendant le chargement, la liste reste utilisable :
+      // pastille « à revoir », « Créer un quiz », crayon d'un autre quiz. Le détail arrivé après
+      // un tel choix ne doit pas le défaire (la vue choisie remplacée par le formulaire de ce
+      // quiz) ; un retour à la liste entre-temps compte aussi comme un choix (nouvelle vue).
+      const listView = viewRef.current;
+      const stillOpening = () => gen === openGenRef.current && viewRef.current === listView;
       setOpeningQuizId(quiz.id); // spinner sur le crayon de CE quiz pendant le fetch
       try {
         full = await handlers.onFetchQuiz(quiz.id);
@@ -230,13 +240,15 @@ export function QuizEditor({
         upsertQuiz(full);
       } catch {
         // Échec : on NE navigue PAS vers le formulaire (sinon message inline). On reste sur la
-        // liste et on remonte un popup d'erreur (avec « Réessayer »).
-        setOpeningQuizId(null);
-        setLoadFailedQuiz(quiz);
+        // liste et on remonte un popup d'erreur (avec « Réessayer ») — sauf si l'enseignant est
+        // passé à autre chose entre-temps.
+        if (stillOpening()) setLoadFailedQuiz(quiz);
         return;
       } finally {
-        setOpeningQuizId(null);
+        // Spinner d'une ouverture plus récente (autre crayon) : laissé en place.
+        if (gen === openGenRef.current) setOpeningQuizId(null);
       }
+      if (!stillOpening()) return;
     }
     setView({ kind: 'form', quizId: full.id, isNew: false });
   }

@@ -711,6 +711,11 @@ class DockerEvaluatorTest {
                 java.nio.file.Path.of("..", "docker", "runners", "common", "supervisor.py"));
         assertThat(supervisorConstant(supervisor, "SUBMITTED_CODE_STAGE"))
                 .isEqualTo("\"" + DockerEvaluator.SUBMITTED_CODE_STAGE + "\"");
+        // tmpfs du noteur : monté par DockerSandbox, fermé et rempli par le superviseur. Un nom
+        // changé d'un seul côté remettait les fichiers du noteur sur le système de fichiers du
+        // conteneur, et ce tmpfs-ci, vide, ne servait plus à rien.
+        assertThat(supervisorConstant(supervisor, "GRADER_PRIVATE"))
+                .isEqualTo("\"" + DockerSandbox.GRADER_FS + "\"");
         assertThat(supervisorLong(supervisor, "COMPILE_TIMEOUT_S") * 1000)
                 .isEqualTo(DockerEvaluator.COMPILE_BUDGET_MS);
         assertThat(supervisorLong(supervisor, "LIST_TIMEOUT_S") * 1000)

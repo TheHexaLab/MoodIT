@@ -1024,8 +1024,11 @@ describe('réconciliation via polling de secours', () => {
     ['lecture du résultat en échec', async () => {
       throw new Error('503');
     }, 'ILLISIBLE'],
-    // Résultat `null` : atteignable seulement en forçant les types (le fetcher est typé
-    // `Promise<QuizResult>`). Le hook ne pose alors AUCUN message : c'est le comportement épinglé.
+    // Résultat `null` : atteignable en forçant les types (le fetcher est typé
+    // `Promise<QuizResult>`), ou sans `onFetchAttemptResult` (prop facultative du hook et de
+    // QuizView) — `openSummary` n'a alors aucun résultat à montrer. Le hook ne pose AUCUN message :
+    // « Réessayez pour l'afficher » promettrait un résumé qu'aucune relecture ne peut charger.
+    // C'est le comportement épinglé.
     ['résultat absent (null)', async () => null, null],
   ])('correction aboutie, %s : brouillon non réécrit, le remontage ouvre le résumé', async (_case, failingResult, expectedError) => {
     // Revue #246 : `reconciling` repassé à faux en passation relançait la persistance, qui
@@ -1416,6 +1419,109 @@ describe('réconciliation via polling de secours', () => {
     await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
     expect(result.current.reconciling).toBe(false);
     expect(result.current.phase).toBe('taking');
+  });
+
+  it('verdict d’échec reçu AVANT l’envoi d’un autre onglet : ne conclut pas son attente', async () => {
+    // Revue #246 : l'onglet 1 a vu l'échec de la tentative 5 (supprimée, absente de l'historique) ;
+    // l'onglet 2, ouvert ensuite, soumet (marqueur sans id, connues [1..4]). L'onglet 1 ouvre le
+    // quiz pendant le POST : le Dashboard lui représente {5, échec}. Ce n'est pas le verdict de
+    // l'envoi (reçu avant lui) : sans quoi « non enregistrée », marqueur effacé, « Soumettre »
+    // rouvert — et un renvoi créait une seconde tentative.
+    const sentAt = Date.now();
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({ answers: {}, attemptsBefore: 4, knownAttemptIds: [1, 2, 3, 4], submittedAt: sentAt })
+    );
+    const stale: AttemptOutcome = { quizId: QUIZ_ID, attemptId: 5, ok: false, receivedAt: sentAt - 60_000 };
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [summary(1), summary(2, 2), summary(3, 3), summary(4, 4)]),
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        attemptOutcome: stale,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    expect(result.current.submitError).toBeNull();
+    expect(result.current.reconciling).toBe(true);
+    expect(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)).not.toBeNull();
+  });
+
+  it('verdict d’échec reçu APRÈS l’envoi (marqueur sans id) : conclut aussitôt', async () => {
+    // Pendant de la garde ci-dessus : le vrai verdict de l'envoi, reçu vue fermée, conclut toujours.
+    const sentAt = Date.now() - 10_000;
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({ answers: {}, attemptsBefore: 4, knownAttemptIds: [1, 2, 3, 4], submittedAt: sentAt })
+    );
+    const outcome: AttemptOutcome = { quizId: QUIZ_ID, attemptId: 5, ok: false, receivedAt: sentAt + 5_000 };
+    const { result } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [summary(1), summary(2, 2), summary(3, 3), summary(4, 4)]),
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        attemptOutcome: outcome,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+    expect(result.current.reconciling).toBe(false);
+    expect(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)).toBeNull();
+  });
+
+  it('envoi d’origine daté dans le futur (horloge reculée) : ramené à maintenant, le verdict conclut', async () => {
+    // Sans ce recalage, `sentAt` futur écartait tous les verdicts (reçus « avant » l'envoi).
+    const future = Date.now() + 60 * 60_000;
+    localStorage.setItem(
+      `moodit:quiz-pending-submission:${QUIZ_ID}`,
+      JSON.stringify({ answers: {}, attemptsBefore: 0, knownAttemptIds: [], submittedAt: future, sentAt: future })
+    );
+    let outcome: AttemptOutcome | null = null;
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        attemptOutcome: outcome,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.reconciling).toBe(true));
+    const marker = JSON.parse(localStorage.getItem(`moodit:quiz-pending-submission:${QUIZ_ID}`)!);
+    expect(marker.sentAt).toBeLessThanOrEqual(Date.now());
+    outcome = { quizId: QUIZ_ID, attemptId: 5, ok: false, receivedAt: Date.now() + 1 };
+    rerender();
+    await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+  });
+
+  it('409 « en_cours » sans id : un verdict reçu PENDANT le POST conclut l’attente', async () => {
+    // L'échéance part du 409 (`submittedAt`), mais la borne des verdicts est l'envoi (`sentAt`).
+    let outcome: AttemptOutcome | null = null;
+    let rejectPost!: (e: Error) => void;
+    const { result, rerender } = renderHook(() =>
+      useQuizAttempt({
+        initialQuiz,
+        onFetchQuiz: vi.fn(async () => makeQuiz({ allowRetry: true })),
+        onFetchAttempts: vi.fn(async () => [] as AttemptSummary[]),
+        onFetchAttemptResult: vi.fn(async (_q: number, id: number) => makeResult(id)),
+        onSubmitQuiz: vi.fn(() => new Promise<{ attemptId: number }>((_r, rej) => { rejectPost = rej; })),
+        attemptOutcome: outcome,
+        codeVerificationUnavailableMessage: 'CODE_KO',
+      })
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => { void result.current.submit(); });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    outcome = { quizId: QUIZ_ID, attemptId: 8, ok: false, receivedAt: Date.now() };
+    rerender();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await act(async () => { rejectPost(new SubmissionInProgressError()); });
+    await waitFor(() => expect(result.current.submitError).toBe('CODE_KO'));
+    expect(result.current.reconciling).toBe(false);
   });
 
   it('dernier verdict vu à l’envoi : inscrit au marqueur, il ne conclut pas l’attente au retour', async () => {

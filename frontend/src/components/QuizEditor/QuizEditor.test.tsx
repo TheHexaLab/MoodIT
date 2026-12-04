@@ -917,6 +917,64 @@ describe('QuizEditor — parcours complémentaires (2)', () => {
     expect(await screen.findByText(editorT.editQuizTitle)).toBeTruthy();
   });
 
+  it('détail arrivé après un autre choix (pastille « à revoir ») : la vue choisie reste affichée', async () => {
+    // Revue #246 : crayon de A (réseau lent), puis pastille de B ; la réponse de A remplaçait
+    // la vue « à revoir » de B par le formulaire de A.
+    let resolve!: (q: Quiz) => void;
+    const onFetchQuiz = vi.fn(() => new Promise<Quiz>((res) => (resolve = res)));
+    renderEditor({
+      quizzes: [
+        makeQuiz({ id: 1, title: 'A' }),
+        makeQuiz({ id: 2, title: 'B', reviewAttemptCount: 1 }),
+      ],
+      handlers: {
+        onFetchQuiz,
+        onFetchReviewAttempts: vi.fn(async () => []),
+        onRegradeAttempt: vi.fn(),
+      },
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.reviewAria('B', 1)));
+    expect(await screen.findByText(editorT.reviewTitle)).toBeTruthy();
+    await act(async () => resolve(makeQuiz({ id: 1, title: 'A' })));
+    expect(screen.getByText(editorT.reviewTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.editQuizTitle)).toBeNull();
+  });
+
+  it('deux crayons de suite : seule la DERNIÈRE ouverture navigue, et son spinner reste', async () => {
+    const resolvers = new Map<number, (q: Quiz) => void>();
+    const onFetchQuiz = vi.fn((id: number) => new Promise<Quiz>((res) => resolvers.set(id, res)));
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' }), makeQuiz({ id: 2, title: 'B' })],
+      handlers: { onFetchQuiz },
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByLabelText(listT.editAria('B')));
+    // A répond en premier : pas de navigation, et le crayon de B reste occupé.
+    await act(async () => resolvers.get(1)!(makeQuiz({ id: 1, title: 'A' })));
+    expect(screen.getByText(editorT.listTitle)).toBeTruthy();
+    expect(screen.getByLabelText(listT.editAria('B')).getAttribute('aria-busy')).toBe('true');
+    await act(async () => resolvers.get(2)!(makeQuiz({ id: 2, title: 'B' })));
+    expect(await screen.findByText(editorT.editQuizTitle)).toBeTruthy();
+    expect(screen.getByDisplayValue('B')).toBeTruthy();
+    expect(screen.queryByDisplayValue('A')).toBeNull();
+  });
+
+  it('échec du détail après un autre choix : pas de popup d’erreur sur la vue choisie', async () => {
+    let reject!: (e: Error) => void;
+    const onFetchQuiz = vi.fn(() => new Promise<Quiz>((_res, rej) => (reject = rej)));
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'A' })],
+      handlers: { onFetchQuiz },
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('A')));
+    fireEvent.click(screen.getByText(listT.create));
+    expect(await screen.findByText(editorT.newQuizTitle)).toBeTruthy();
+    await act(async () => reject(new Error('503')));
+    expect(screen.getByText(editorT.newQuizTitle)).toBeTruthy();
+    expect(screen.queryByText(editorT.loadError)).toBeNull();
+  });
+
   it('deux nouvelles questions reçoivent des identifiants distincts (aucune n’écrase l’autre)', async () => {
     renderEditor({
       quizzes: [makeQuiz({ id: 1, title: 'Q', questions: [] })],

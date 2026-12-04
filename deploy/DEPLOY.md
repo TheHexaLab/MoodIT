@@ -341,7 +341,7 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 > until [ "$(docker logs moodit_precheck 2>&1 | grep -c 'ready to accept connections')" -ge 2 ]; do sleep 1; done
 > # Dump frais pris ci-dessus sur le serveur, copié en local.
 > gunzip -c precheck-AAAAMMJJ-HHMMSS.sql.gz \
->   | docker exec -i moodit_precheck psql -q -v ON_ERROR_STOP=1 -1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+>   | docker exec -i moodit_precheck psql -q -v ON_ERROR_STOP=1 -1 -f - -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 > # Preuve que c'est bien le dump de la prod : sa DERNIÈRE migration appliquée est celle de la
 > # prod avant cette version (3 pour #116). Une base vide, ou déjà migrée plus loin, échoue ici.
 > PROD_VERSION=3
@@ -645,7 +645,7 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   mode exec des interprétés, SQL et vues, « Exécuter » et « Tester ») tourne dans
   des conteneurs jetables `moodit-runner-*` (réseau coupé, écritures étudiantes confinées aux
   tmpfs bornés `/box`, `/tmp` et `/dev/shm` — dimensionnés d'après la mémoire du conteneur et
-  comptés dedans —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
+  comptés dedans, comme `/noteur`, le tmpfs des fichiers du noteur, fermé à l'étudiant —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
   par UID), `SANDBOX_MEMORY_MB` de mémoire, 512 PID, `SANDBOX_CPUS`,
   `no-new-privileges` ; toutes les capacités retirées sauf le minimum du superviseur root). Dans le conteneur, le code étudiant
   tourne sous un UID dédié sans toolchain, harnais verrouillé en 700 root ; le verdict est

@@ -38,7 +38,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * des interprétés, SQL et vues ({@link RunnerExec}) — et en rapporte la sortie JSON du
  * superviseur. Un conteneur par évaluation : réseau coupé, écritures étudiantes confinées aux
  * trois tmpfs bornés {@code /box}, {@code /tmp} et {@code /dev/shm} (plus les files POSIX de
- * {@code /dev/mqueue}, bornées par RLIMIT_MSGQUEUE et vidées entre deux cas), mémoire/PID/CPU bornés,
+ * {@code /dev/mqueue}, bornées par RLIMIT_MSGQUEUE et vidées entre deux cas) — un quatrième tmpfs,
+ * {@code /noteur}, porte les fichiers du noteur des compilés et reste fermé à l'UID étudiant
+ * ({@link #GRADER_FS}) —, mémoire/PID/CPU bornés,
  * toutes les capacités retirées sauf le minimum du superviseur, {@code no-new-privileges}.
  * {@code SYS_PTRACE} n'est PLUS accordée : elle servait à tracer le code soumis pour détecter une
  * lecture du harnais, ce qui n'a plus d'objet depuis que le harnais n'entre dans aucun fichier ni
@@ -164,7 +166,8 @@ public class DockerSandbox {
      * inodes sur {@code /box} (Go, dont le cache de compilation domine ; moins de 70 pour Java,
      * Rust, C#, C et C++), 3 sur {@code /tmp}, 2 sur {@code /dev/shm}. Au plafond, les trois
      * tmpfs coûtent ensemble une cinquantaine de Mo de mémoire noyau, quelle que soit la mémoire
-     * du conteneur.
+     * du conteneur ; celui du noteur ({@link #GRADER_INODES}), que seuls root et le noteur
+     * remplissent, en ajoute au plus cinq.
      *
      * <p>MIROIR : deux constantes de supervisor.py sont dimensionnées sur ce plafond —
      * {@code BOX_MIN_FREE_INODES} (seuil d'inodes libres sous lequel /box est saturé) et
@@ -175,6 +178,26 @@ public class DockerSandbox {
     static final int BOX_INODES = 32_768;
     static final int TMP_INODES = 4_096;
     static final int SHM_INODES = 1_024;
+    /**
+     * Inodes du tmpfs du noteur ({@link #GRADER_FS}). Seuls root et le noteur y écrivent (jamais
+     * l'UID étudiant) : sources, binaire et sorties de compilation du noteur d'un cas, retirés
+     * après lui, et le cache Go du noteur, gardé tout le job (bibliothèque standard : environ
+     * 1 060 inodes à cache froid, cf. README des runners).
+     */
+    static final int GRADER_INODES = 4_096;
+
+    /**
+     * Point de montage du tmpfs du NOTEUR des compilés (miroir de {@code GRADER_PRIVATE} dans
+     * supervisor.py). Ses fichiers dépendent du harnais ; posés dans {@code /box}, même dans un
+     * dossier fermé, ils prenaient des numéros au compteur d'inodes de {@code /box}, propre à ce
+     * système de fichiers, et décalaient ceux des fichiers du code soumis créés ensuite : un
+     * code soumis qui compare les inodes des entrées de son cwd reconnaissait un canari dès son
+     * démarrage. Un tmpfs distinct a son propre compteur. Monté {@code mode=0700} (root), puis
+     * root:&lt;gid du noteur&gt; en 0710 par le superviseur : l'UID étudiant ne le traverse pas.
+     * {@code exec} : le binaire du noteur s'y exécute. Non compté parmi les points d'écriture de
+     * l'UID étudiant, mais compté dans la mémoire du conteneur comme les trois autres.
+     */
+    static final String GRADER_FS = "/noteur";
 
     /**
      * {@code oom_score_adj} du conteneur, donc du superviseur (PID 1) : -1000, « jamais tué par
@@ -524,6 +547,15 @@ public class DockerSandbox {
         return Math.max(16, memoryBytes / (1024 * 1024) * 2 / 100);
     }
 
+    /**
+     * Tmpfs du noteur ({@link #GRADER_FS}) : 15 % de la mémoire, au moins 128 Mo — cache Go du
+     * noteur (48 Mo à froid) plus la compilation d'un noteur et ses fichiers. Seuls root et le
+     * noteur y écrivent.
+     */
+    long graderSizeMb() {
+        return Math.max(128, memoryBytes / (1024 * 1024) * 15 / 100);
+    }
+
     /** Démon local par défaut selon l'OS (dev Windows : npipe ; Linux/conteneur : socket Unix). */
     static String defaultDockerHost() {
         String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
@@ -703,7 +735,8 @@ public class DockerSandbox {
                     .withMemorySwap(memoryBytes)
                     .withPidsLimit(pidsLimit)
                     .withNanoCPUs(effectiveNanoCpus(docker))
-                    // Écritures de l'UID étudiant CONFINÉES aux trois tmpfs bornés ci-dessous
+                    // Écritures de l'UID étudiant CONFINÉES aux trois premiers tmpfs bornés
+                    // ci-dessous (le quatrième, GRADER_FS, lui est fermé)
                     // (comptés dans la mémoire du conteneur) : les images verrouillent leurs
                     // répertoires monde-inscriptibles (/var/tmp, /go, cargo… — cf. Dockerfiles),
                     // il ne reste donc que /box, /tmp et /dev/shm (plus /dev/mqueue, monté
@@ -728,7 +761,12 @@ public class DockerSandbox {
                             // sans cette entrée, il échappait à l'inventaire des points
                             // d'écriture de l'UID étudiant. Borné et noexec comme /tmp.
                             "/dev/shm", "rw,nosuid,noexec,size=" + shmSizeMb() + "m,nr_inodes="
-                                    + SHM_INODES))
+                                    + SHM_INODES,
+                            // Fichiers du NOTEUR : compteur d'inodes à part de celui de /box
+                            // (cf. GRADER_FS), fermé à tous dès le montage (mode=0700), `exec`
+                            // pour son binaire.
+                            GRADER_FS, "rw,nosuid,exec,mode=0700,size=" + graderSizeMb()
+                                    + "m,nr_inodes=" + GRADER_INODES))
                     // IPC System V : mémoire comptée dans le cgroup mais HORS des tmpfs bornés,
                     // et qui survit au processus qui l'a créée (cf. IPC_SYSCTLS).
                     .withSysctls(IPC_SYSCTLS)

@@ -60,16 +60,30 @@ type PendingSubmission = {
    * toute l'attente (RECONCILE_CEILING_MS) à chaque retour sur le quiz, même des jours plus tard.
    */
   submittedAt?: number;
+  /**
+   * Instant de l'envoi d'ORIGINE (ms), quand `submittedAt` a été repoussé (409 « en_cours » sans
+   * id : l'échéance part du 409). Borne inférieure des verdicts acceptés (cf. outcomeMatches) : un
+   * verdict reçu pendant le POST reste celui de la correction attendue.
+   */
+  sentAt?: number;
 };
 
 /**
  * Le verdict poussé est-il celui de la soumission attendue ? Par son id s'il est connu ; sinon,
- * tout verdict d'une tentative absente de `knownAttemptIds`. Sans l'un ni l'autre (marqueur d'un
- * ancien format), AUCUN : on ne sait pas distinguer la nouvelle tentative d'une ancienne.
+ * tout verdict d'une tentative absente de `knownAttemptIds`, SAUF s'il a été reçu avant l'envoi :
+ * le Dashboard garde le dernier verdict de chaque quiz pour la session et le représente à
+ * l'ouverture. Un onglet qui avait vu l'échec d'une tentative supprimée (absente de l'historique,
+ * donc des connues d'un envoi fait ensuite dans un autre onglet) concluait à tort l'attente de cet
+ * envoi : « non enregistrée », marqueur effacé, et un renvoi créait une seconde tentative. Sans
+ * date de réception (appelant sans Dashboard), on s'en tient aux tentatives connues. Sans id ni
+ * tentatives connues (marqueur d'un ancien format), AUCUN : on ne sait pas distinguer la nouvelle
+ * tentative d'une ancienne.
  */
 function outcomeMatches(pending: PendingSubmission, outcome: AttemptOutcome): boolean {
   if (pending.attemptId != null) return outcome.attemptId === pending.attemptId;
   if (!pending.knownAttemptIds) return false;
+  const sent = pending.sentAt ?? pending.submittedAt;
+  if (outcome.receivedAt != null && sent != null && outcome.receivedAt < sent) return false;
   return !pending.knownAttemptIds.includes(outcome.attemptId);
 }
 
@@ -494,6 +508,11 @@ export function useQuizAttempt({
           pending = { ...pending, submittedAt: now };
           writePending(quizId, pending);
         }
+        // Idem pour l'envoi d'origine : dans le futur, il écartait tous les verdicts (outcomeMatches).
+        if (pending.sentAt != null && pending.sentAt > now) {
+          pending = { ...pending, sentAt: now };
+          writePending(quizId, pending);
+        }
         const started = pending.submittedAt ?? 0;
         // Attente bloquante éventuellement BORNÉE (marqueur sans id relu au remontage, cf. reload).
         const ceiling =
@@ -526,6 +545,8 @@ export function useQuizAttempt({
             setReconciling(false);
             return;
           }
+          // Sans `onFetchAttemptResult` (prop facultative), aucun résultat à montrer : l'attente
+          // conclut sans message — « Réessayer » ne pourrait pas davantage charger le résumé.
           const lastResult = fetchAttemptResultRef.current
             ? await fetchAttemptResultRef.current(quizId, attemptId)
             : null;
@@ -1103,6 +1124,7 @@ export function useQuizAttempt({
             knownAttemptIds,
             ...(fresh ? { landedKnownIds: fresh.map((a) => a.id) } : {}),
             submittedAt: Date.now(),
+            sentAt: submittedAt,
           };
         }
         // Marqueur d'un envoi plus récent (autre onglet) : laissé tel quel ; l'attente de cet onglet
