@@ -6938,6 +6938,91 @@ class PlatformInterruptionTest(unittest.TestCase):
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def test_grader_relay_of_submitted_text_is_bounded(self):
+        # Le runtime du noteur relaie sur grader.err du texte venu du code soumis (panique Go,
+        # exception Java, valeur citée par un assert_eq! Rust ou un Parse C#). Sans borne, 33 Mio
+        # de texte poussaient grader.err au plafond FSIZE_LIMIT et le cas accusait le HARNAIS
+        # (GRADER_ERR_CAPPED_DETAIL). Chaque relais est borné à GRADER_RELAY_CAP + marque.
+        cap, mark = str(supervisor.GRADER_RELAY_CAP), supervisor.GRADER_RELAY_MARK
+        self.assertEqual(4096, supervisor.GRADER_RELAY_CAP)
+        self.assertLess(supervisor.GRADER_RELAY_CAP + 64, supervisor.FSIZE_LIMIT)
+        java = supervisor.java_grader_source("return true;", "N")
+        self.assertIn("if (texte.length() <= %s) { return texte; }" % cap, java)
+        self.assertIn('return texte.substring(0, %s) + "%s";' % (cap, mark), java)
+        self.assertIn('"appel refuse par le code soumis : " + borne(reponse)', java)
+        self.assertIn('System.err.println("[MOODIT] harnais: " + MooditRpc.borne(', java)
+        go = supervisor.go_grader_source([("int64", "f", [])], "true", "N")
+        self.assertIn("if len(moodit_brut) > %s {" % cap, go)
+        self.assertIn('moodit_brut = moodit_brut[:%s] + "%s"' % (cap, mark), go)
+        self.assertIn("moodit_msg := []rune(moodit_brut)", go)
+        self.assertLess(go.index("moodit_brut := fmt.Sprint(r)"), go.index('"[MOODIT] harnais:"'))
+        rust = supervisor.rust_grader_source([], "true", "N")
+        self.assertIn("if moodit_msg.len() > %s {" % cap, rust)
+        self.assertIn("let mut moodit_fin = %s;" % cap, rust)
+        self.assertIn("while !moodit_msg.is_char_boundary(moodit_fin) {", rust)
+        self.assertIn("moodit_fin -= 1;", rust)
+        self.assertIn("moodit_msg.truncate(moodit_fin);", rust)
+        self.assertIn('moodit_msg.push_str("%s");' % mark, rust)
+        self.assertLess(rust.index("moodit_msg.truncate("), rust.index('"[MOODIT] harnais: {}"'))
+        cpp = supervisor.c_grader_source([], "return 1;", "N", cpp=True)
+        self.assertIn("if (moodit_n++ == %s) {" % cap, cpp)
+        self.assertIn('fputs("%s", stderr);' % mark, cpp)
+        cs = supervisor.cs_grader_source([], "return true;", "N", "Compteur")
+        self.assertIn("if (moodit_msg.Length > %s) {" % cap, cs)
+        self.assertIn('moodit_msg = moodit_msg.Substring(0, %s) + "%s";' % (cap, mark), cs)
+        self.assertIn('"[MOODIT] harnais: "\n                + moodit_msg.Replace(', cs)
+        # Exécution RÉELLE quand le compilateur est là (conteneur runner, hôte de CI) : un
+        # message de 10 000 caractères (multi-octets en Rust : coupe sur une frontière) sort
+        # borné, marque comprise, sur UNE ligne `[MOODIT] harnais:`.
+        work = tempfile.mkdtemp()
+        try:
+            checks = []
+            if shutil.which("g++"):
+                checks.append(("noteur.cpp", supervisor.c_grader_source(
+                    [], "static char m[10001];\n"
+                        "for (int i = 0; i < 10000; i++) { m[i] = 'x'; }\n"
+                        "struct E : std::exception {\n"
+                        "    const char *what() const noexcept override { return m; }\n"
+                        "};\nthrow E();", "NONCE42", cpp=True),
+                    [["g++", "-std=c++20", "-O1", "noteur.cpp", "-o", "noteur", "-lm"]], ["./noteur"]))
+            if shutil.which("rustc"):
+                checks.append(("noteur.rs", supervisor.rust_grader_source(
+                    # « éx » : 3 octets par motif, la coupe à 4096 tombe AU MILIEU d'un « é »
+                    # (préfixe `assertion … left: "` de 42 octets) et doit reculer d'un octet.
+                    [], 'assert_eq!("éx".repeat(4000), String::new());\ntrue', "NONCE42"),
+                    [["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"]], ["./noteur"]))
+            if shutil.which("go"):
+                checks.append(("noteur.go", supervisor.go_grader_source(
+                    [], 'panic(strings.Repeat("x", 10000))', "NONCE42"),
+                    [["go", "build", "-o", "noteur", "noteur.go"]], ["./noteur"]))
+            if not checks:
+                self.skipTest("ni g++, ni rustc, ni go sur cette machine : bornes non exécutées")
+            for name, source, builds, run in checks:
+                with self.subTest(name=name):
+                    with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                        f.write(source)
+                    for build in builds:
+                        built = subprocess.run(build, cwd=work, capture_output=True, text=True,
+                                               timeout=300)
+                        if built.returncode != 0 and name == "noteur.go":
+                            self.skipTest("noteur Go non compilable hors image : " + built.stderr[-300:])
+                        self.assertEqual(0, built.returncode, built.stderr[-800:])
+                    ran = subprocess.run([os.path.join(work, "noteur")], cwd=work,
+                                         capture_output=True, text=True, encoding="utf-8",
+                                         errors="replace", timeout=60)
+                    relayed = [l for l in ran.stderr.splitlines() if l.startswith("[MOODIT] harnais: ")]
+                    self.assertEqual(1, len(relayed), ran.stderr[:800])
+                    self.assertTrue(relayed[0].endswith(mark), relayed[0][-80:])
+                    # Borne en OCTETS dans ces trois langages.
+                    self.assertLessEqual(len(relayed[0].encode("utf-8")),
+                                         len("[MOODIT] harnais: ") + supervisor.GRADER_RELAY_CAP
+                                         + len(mark))
+                    self.assertGreater(len(relayed[0].encode("utf-8")),
+                                       len("[MOODIT] harnais: ") + supervisor.GRADER_RELAY_CAP - 4)
+                    self.assertNotIn("�", relayed[0])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def test_probe_sees_exactly_the_grader_headers(self):
         # Le noteur C++ inclut <exception> (relais des exceptions du harnais) : la sonde doit le
         # voir aussi, sinon `offsetof`, `ptrdiff_t`… échappaient au refus nommé et donnaient

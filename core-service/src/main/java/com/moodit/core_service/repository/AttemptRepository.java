@@ -76,7 +76,9 @@ public interface AttemptRepository extends JpaRepository<Attempt, Integer> {
     /**
      * Tentative VERROUILLÉE en écriture jusqu'à la fin de la transaction ({@code SELECT … FOR
      * UPDATE}). Sert à l'abandon d'une correction : le statut relu sous verrou dit si une autre
-     * passe l'a finalisée en {@code "done"} entre-temps, auquel cas elle n'est pas supprimée.
+     * passe l'a finalisée en {@code "done"} entre-temps, auquel cas elle n'est pas supprimée. Sert
+     * aussi à la relance de l'enseignant : deux relances simultanées de la même tentative « à
+     * revoir » se sérialisent, la seconde voit le statut {@code "pending"} et est refusée.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT a FROM Attempt a WHERE a.id = :id")

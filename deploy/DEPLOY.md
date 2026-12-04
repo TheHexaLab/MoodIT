@@ -648,8 +648,12 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   comptés dedans, comme `/opt/moodit/prive/noteur`, le tmpfs des fichiers du noteur, fermé à l'étudiant —, plus les files POSIX de `/dev/mqueue` bornées par RLIMIT_MSGQUEUE (800 Kio
   par UID), `SANDBOX_MEMORY_MB` de mémoire, 512 PID, `SANDBOX_CPUS`,
   `no-new-privileges` ; toutes les capacités retirées sauf le minimum du superviseur root). Dans le conteneur, le code étudiant
-  tourne sous un UID dédié sans toolchain, harnais verrouillé en 700 root ; le verdict est
-  fail-closed et gardé par des canaris anti-falsification (`docker/runners/README.md`).
+  tourne sous un UID non privilégié tiré au sort (sa compilation comprise). Pour les six
+  compilés, le harnais vit dans un programme séparé sous un autre UID (le noteur), sources
+  verrouillées en 700 root, et le verdict est fail-closed et gardé par des canaris. En mode
+  exec (interprétés, SQL, vues), noteur et code soumis partagent l'UID : la garantie est plus
+  faible et tient à `kernel.yama.ptrace_scope` ≥ 1, sans canaris (`docker/runners/README.md`,
+  `execution-service/ISOLATION.md`).
   Capacité : une correction compilée tient une place (au plus `EXEC_MAX_CONCURRENT − 1`, 2 en
   prod, pour les corrections) pendant TOUT son conteneur ; l'attente interne des corrections (`EXEC_INTERNAL_QUEUE_WAIT_MS`, 120 s)
   absorbe un pic — au-delà, la tentative échoue et l'étudiant resoumet (sauf relance de l'enseignant, ou plafond d'échecs atteint sur un quiz sans reprise : gardée « à revoir »).

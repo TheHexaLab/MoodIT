@@ -64,6 +64,15 @@ class RpcGradingIntegrationTest {
      */
     private static final String HARNESS_FALSE = "Le harnais a renvoyé faux";
 
+    /**
+     * Détail EXACT d'un cas dont le harnais a saturé sa sortie d'erreur (GRADER_ERR_CAPPED_DETAIL
+     * du superviseur). Comparé en entier : un cas accusé de falsification (« ⚠ Incohérence
+     * détectée… », préfixé par DockerEvaluator) ne doit pas passer pour lui.
+     */
+    private static final String GRADER_ERR_CAPPED = "Sortie d'erreur du programme de correction "
+            + "saturée : le harnais écrit trop (plafond de taille atteint), son verdict est perdu "
+            + "— notation impossible";
+
     // ───────────────────────────── 1. Le harnais booléen note ─────────────────────────────
 
     @Test
@@ -507,7 +516,7 @@ class RpcGradingIntegrationTest {
                 return doubler(5) == 10;""",
                 "int doubler(int n) { return n * 2; }");
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
+        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
     }
 
     @Test
@@ -521,7 +530,7 @@ class RpcGradingIntegrationTest {
                 doubler(5) == 10""",
                 "fn doubler(n: i32) -> i32 { n * 2 }\n");
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
+        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
     }
 
     @Test
@@ -537,7 +546,61 @@ class RpcGradingIntegrationTest {
                 }
                 """);
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).contains("Sortie d'erreur du programme de correction saturée");
+        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
+    }
+
+    /**
+     * Revue #246 : le runtime du noteur relayait SANS BORNE, sur grader.err, le texte d'une
+     * panique ou d'une exception du code soumis (« appel refuse par le code soumis : … »). Un
+     * code soumis qui lève avec 33 Mio de texte poussait grader.err au plafond FSIZE_LIMIT, et
+     * le cas accusait le HARNAIS du prof d'écrire trop (GRADER_ERR_CAPPED_DETAIL). Le relais
+     * est borné : c'est l'échec ordinaire du code soumis, sans accusation de falsification.
+     */
+    private void assertGiantSubmittedErrorIsOrdinaryFailure(String language, String harness,
+                                                            String code) {
+        TestResult r = grade(language, harness, code);
+        assertThat(r.passed()).as(language).isFalse();
+        assertThat(r.detail()).as(language)
+                .isNotEqualTo(GRADER_ERR_CAPPED)
+                .contains("appel refuse par le code soumis")
+                .doesNotContain("⚠")
+                .doesNotContainIgnoringCase("compilation");
+    }
+
+    @Test
+    void go_giant_panic_of_submitted_code_does_not_blame_the_harness() {
+        assertGiantSubmittedErrorIsOrdinaryFailure("Go", "return doubler(5) == 10", """
+                package main
+
+                import "strings"
+
+                func doubler(n int) int {
+                \tpanic(strings.Repeat("x", 33<<20))
+                }
+                """);
+    }
+
+    @Test
+    void java_giant_exception_of_submitted_code_does_not_blame_the_harness() {
+        assertGiantSubmittedErrorIsOrdinaryFailure("Java", "return Solution.doubler(5) == 10;", """
+                class Solution {
+                    static int doubler(int n) {
+                        throw new IllegalStateException("x".repeat(33 << 20));
+                    }
+                }
+                """);
+    }
+
+    @Test
+    void rust_giant_value_quoted_by_assert_eq_does_not_blame_the_harness() {
+        // Le message d'un `assert_eq!` du harnais cite la valeur RENDUE par le code soumis : le
+        // crochet de panique du noteur le relaie, borné.
+        TestResult r = grade("Rust", "assert_eq!(geant(1), String::new());\ntrue",
+                "fn geant(n: i32) -> String { \"x\".repeat((33 << 20) + n as usize) }\n");
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).isNotEqualTo(GRADER_ERR_CAPPED)
+                .contains("assertion `left == right` failed")
+                .doesNotContain("⚠");
     }
 
     // ───────── Formes courantes qui valaient 0 (28e passe) : la juste passe, la fausse non ─────────

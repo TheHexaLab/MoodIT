@@ -130,7 +130,8 @@ class ExitState:
     PID du conteneur), classé « espace » comme le reste, avec un détail qui le dit.
     Il l'est aussi, avec `grader_err_capped`, quand le noteur n'a pas rendu de jeton et que
     `grader.err` est au plafond FSIZE_LIMIT (note_grader_output_lost), quel que soit son code
-    de sortie : c'est alors le HARNAIS qui a trop écrit sur sa sortie d'erreur — même
+    de sortie : c'est alors le HARNAIS qui a trop écrit sur sa sortie d'erreur (le runtime du
+    noteur borne à GRADER_RELAY_CAP tout texte qu'il relaie du code soumis) — même
     traitement, détail qui le dit. Le noteur ignore SIGXFSZ (demote_grader) : l'écriture échoue
     en EFBIG au lieu de le tuer, dans tous les langages ; selon le langage, le noteur sort
     ensuite en 0 (C, Go…) ou en 1 (`eprintln!` panique en Rust, IOException en C#).
@@ -1998,8 +1999,10 @@ def note_grader_output_lost(code, passed, err_path=None):
 
     `err_path` : le `grader.err` du couple. Arrive a FSIZE_LIMIT, c'est le HARNAIS qui a trop
     ecrit (EFBIG, rlimit du noteur) : sortie perdue, comme avant (« espace »), QUEL QUE SOIT le
-    code de sortie du noteur. L'EFBIG ne laisse pas tous les noteurs sortir en 0 : en Rust,
-    `eprintln!` panique (catch_unwind rend faux, sortie 1), en C# `Console.Error.WriteLine` leve
+    code de sortie du noteur. Le code soumis seul ne peut pas l'y pousser : le runtime genere du
+    noteur borne a GRADER_RELAY_CAP tout texte venu de lui qu'il relaie (exception ou panique
+    de la fonction notee, valeur citee par un `assert_eq!` ou un Parse). L'EFBIG ne laisse pas
+    tous les noteurs sortir en 0 : en Rust, `eprintln!` panique (catch_unwind rend faux, sortie 1), en C# `Console.Error.WriteLine` leve
     une IOException (mesure : sortie 1 sous mono) — et limite a la sortie 0, le cas sortait
     « Le harnais a renvoye faux » ou le stderr de l'etudiant. Fail-closed : seul un cas SANS
     jeton est touche, il reste en echec et imputable (detail seul change, cf. execute_case).
@@ -2019,6 +2022,16 @@ def note_grader_output_lost(code, passed, err_path=None):
     if grader_output_lost(code, passed):
         note_grader_fs_full(EXIT_STATE, "noteur sorti en 0 sans jeton : écriture perdue sur son tmpfs")
 
+
+# Borne de tout texte que le runtime généré d'un noteur relaie sur `grader.err` et qui peut
+# venir du code soumis (ligne `[MOODIT] harnais:`, refus d'appel Java), suivie de
+# GRADER_RELAY_MARK ; en octets (Go, Rust, C++) ou en caractères UTF-16 (Java, C#). Sans elle,
+# une panique de 33 Mio du code soumis poussait `grader.err` au plafond FSIZE_LIMIT et le cas
+# accusait le harnais (GRADER_ERR_CAPPED_DETAIL). Écrite en dur dans chaque modèle de noteur
+# (Java, Go, Rust, C++, C#) : test_supervisor vérifie qu'ils la portent. Le noteur C n'a pas
+# d'exception : ses messages de runtime sont fixes et ne citent rien du code soumis.
+GRADER_RELAY_CAP = 4096
+GRADER_RELAY_MARK = "...(message tronque)"
 
 # Détail d'un cas dont le noteur n'a pas rendu de jeton, `grader.err` au plafond FSIZE_LIMIT
 # (note_grader_output_lost, quel que soit le code de sortie) : le harnais a trop écrit sur sa
@@ -3108,11 +3121,22 @@ final class MooditRpc {
         return String.valueOf(o);
     }
 
+    /**
+     * Borne un texte relaye sur grader.err qui peut venir du code soumis (GRADER_RELAY_CAP).
+     * Sans borne, un code soumis qui leve avec 33 Mio de texte poussait grader.err au plafond
+     * de taille, et le cas accusait le HARNAIS d ecrire trop (note_grader_output_lost).
+     */
+    static String borne(String texte) {
+        if (texte.length() <= 4096) { return texte; }
+        return texte.substring(0, 4096) + "...(message tronque)";
+    }
+
     private static String valeur(String reponse) {
         if (reponse.contains("\\"ok\\":false")) {
             // On relaie le message de l'etudiant : c'est le diagnostic du prof (exception dans
             // la fonction notee, methode absente, type inattendu). Aucun secret n'y transite.
-            throw new RuntimeException("appel refuse par le code soumis : " + reponse);
+            // BORNE : le texte vient du code soumis (cf. borne).
+            throw new RuntimeException("appel refuse par le code soumis : " + borne(reponse));
         }
         int i = reponse.indexOf("\\"value\\":");
         if (i < 0) { throw new RuntimeException("reponse sans valeur"); }
@@ -3210,8 +3234,10 @@ __CORPS__
             ok = false;
             // Texte relaye SANS saut de ligne : il contient des octets choisis par
             // l etudiant, et une ligne fabriquee est la matiere premiere d une forge.
-            System.err.println("[MOODIT] harnais: "
-                    + String.valueOf(t).replace((char) 10, ' ').replace((char) 13, ' '));
+            // BORNE (MooditRpc.borne) : une NumberFormatException d un bouchon cite la valeur
+            // rendue par le code soumis, en entier.
+            System.err.println("[MOODIT] harnais: " + MooditRpc.borne(
+                    String.valueOf(t).replace((char) 10, ' ').replace((char) 13, ' ')));
         }
         if (ok) {
             // Nonce sur STDERR : stdout est le tube vers l'étudiant, et l'étudiant ne tient
@@ -4186,7 +4212,14 @@ func main() {
                 // fail-closed, mais jamais en silence : c'est le code du PROF qui a levé.
                 // Texte relaye SANS saut de ligne : rep.Error est DECODE du JSON,
                 // il peut donc contenir ce que le wire une-ligne ne portait pas.
-                moodit_msg := []rune(fmt.Sprint(r))
+                // BORNE (GRADER_RELAY_CAP) : rep.Error est le texte d'une panique du code
+                // soumis ; sans borne, 33 Mio de texte poussaient grader.err au plafond et le
+                // cas accusait le HARNAIS d'ecrire trop (note_grader_output_lost).
+                moodit_brut := fmt.Sprint(r)
+                if len(moodit_brut) > 4096 {
+                    moodit_brut = moodit_brut[:4096] + "...(message tronque)"
+                }
+                moodit_msg := []rune(moodit_brut)
                 for i, c := range moodit_msg {
                     if c == 10 || c == 13 {
                         moodit_msg[i] = 32
@@ -5436,7 +5469,12 @@ def go_package_message(packages):
 CPP_GRADER_GUARD = r'''
 static void moodit_relaie(const char *moodit_texte) {
     fputs("[MOODIT] harnais: ", stderr);
+    unsigned long moodit_n = 0;
     for (const char *moodit_c = moodit_texte ? moodit_texte : ""; *moodit_c; moodit_c++) {
+        if (moodit_n++ == 4096) {
+            fputs("...(message tronque)", stderr);
+            break;
+        }
         fputc((*moodit_c == 10 || *moodit_c == 13) ? ' ' : *moodit_c, stderr);
     }
     fputc(10, stderr);
@@ -6221,13 +6259,25 @@ fn main() {
     // venir du code soumis, et une ligne fabriquée est la matière première d'une forge.
     ::std::panic::set_hook(::std::boxed::Box::new(|moodit_info| {
         let moodit_charge = moodit_info.payload();
-        let moodit_msg: ::std::string::String = match moodit_charge.downcast_ref::<&str>() {
+        let mut moodit_msg: ::std::string::String = match moodit_charge.downcast_ref::<&str>() {
             Some(moodit_s) => (*moodit_s).to_string(),
             None => match moodit_charge.downcast_ref::<::std::string::String>() {
                 Some(moodit_s) => moodit_s.clone(),
                 None => ::std::string::String::from("panique"),
             },
         };
+        // BORNE (GRADER_RELAY_CAP) : le message d'un `assert_eq!` cite la valeur rendue par le
+        // code soumis ; sans borne, une chaîne de 33 Mio poussait grader.err au plafond et le
+        // cas accusait le HARNAIS d'écrire trop (note_grader_output_lost). Coupe sur une
+        // frontière de caractère : `truncate` panique sinon.
+        if moodit_msg.len() > 4096 {
+            let mut moodit_fin = 4096;
+            while !moodit_msg.is_char_boundary(moodit_fin) {
+                moodit_fin -= 1;
+            }
+            moodit_msg.truncate(moodit_fin);
+            moodit_msg.push_str("...(message tronque)");
+        }
         // Écriture SANS panique (cf. plus bas) : une panique dans le crochet avorte le noteur.
         let _ = writeln!(::std::io::stderr(), "[MOODIT] harnais: {}",
                          moodit_msg.replace('\\n', " ").replace('\\r', " "));
@@ -6597,8 +6647,14 @@ public static class MooditRpc {
             // Texte relaye SANS saut de ligne, comme les autres noteurs : il peut porter
             // des octets choisis par l etudiant, et une ligne fabriquee est la matiere
             // premiere d une forge.
+            // BORNE (GRADER_RELAY_CAP) : le message d un Parse de bouchon peut citer la valeur
+            // rendue par le code soumis.
+            string moodit_msg = e.Message ?? "";
+            if (moodit_msg.Length > 4096) {
+                moodit_msg = moodit_msg.Substring(0, 4096) + "...(message tronque)";
+            }
             Console.Error.WriteLine("[MOODIT] harnais: "
-                + e.Message.Replace((char) 10, ' ').Replace((char) 13, ' '));
+                + moodit_msg.Replace((char) 10, ' ').Replace((char) 13, ' '));
             ok = false;
         }
         if (ok) {
