@@ -377,6 +377,20 @@ class HarnessProjectsTest {
             {"\"\\", "  "},                                         // \ en fin de source
             {"a \"bc", "a    "},                                    // chaîne non fermée
             {"c = '}';", "c =    ;"},                               // caractère
+            // Revue #246 : les deux branches de charLiteralEnd, épinglées par un contenu qui
+            // changerait le résultat si le littéral était mal lu.
+            {"c = '\\'';", "c =     ;"},                            // échappement
+            {"c = '\"'; \"x\"", "c =    ;    "},                    // guillemet dans un caractère
+            {"c = '😀';", "c =     ;"},                              // hors BMP (deux unités)
+            {"f<'a>('\"') \"y\"", "f<'a>(   )    "},                // durée de vie, puis caractère
+            {"x = '\\\n'; y", "x = '\\\n'; y"},                     // échappement de fin de ligne
+            // Chaînes brutes Rust et C++ : guillemet interne et barre finale n'y ferment rien.
+            {"p = r\"C:\\d\\\"; q", "p =         ; q"},
+            {"j = r##\"{\"a\": \"#\"}\"##; k", "j =                  ; k"},
+            {"b = br\"x\"; c", "b =      ; c"},
+            {"s = R\"(a\"b)\"; t", "s =         ; t"},
+            {"s = u8R\"d(x)\"y)d\"; t", "s =              ; t"},
+            {"bar\"x\" + 1", "bar    + 1"},                         // identifiant : pas une brute
             {"\"a\nb\"", "  \n  "},                                 // saut de ligne dans un littéral
             {"x\"\"", "x  "},                                       // chaîne vide en fin de source
             {"a/", "a/"},                                           // / seule en fin de source

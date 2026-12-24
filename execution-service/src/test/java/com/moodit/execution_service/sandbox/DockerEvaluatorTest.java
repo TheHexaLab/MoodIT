@@ -196,8 +196,23 @@ class DockerEvaluatorTest {
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "fn g<'a>(x: &'a str) -> bool { let t: &'a str = \"l'été\"; x == t }\n"
                         + "let m = \"#[test]\"; g(\"a\")")).isFalse();
-        // Littéraux caractère légitimes, y compris un échappement Unicode à accolades et un
-        // caractère hors BMP : toujours blanchis.
+        // Littéraux caractère qui CONTIENNENT un guillemet : mal lus, ils ouvriraient une chaîne
+        // fantôme et `#[test]` passerait pour du code. Échappement, guillemet nu, hors BMP.
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let q = '\"'; let s = \"#[test]\"; q != 'x'")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let q = '\\\"'; let s = \"#[test]\"; q != 'x'")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let v = ['😀','\"']; let s = \"#[test]\"; v.len() > 0")).isFalse();
+        // Chaînes brutes (Rust `r"…\"`, `r##"…"##` ; C++ `R"(…)"`) : un guillemet interne ou une
+        // barre finale n'y ferme rien, et le marqueur cité plus loin reste dans sa chaîne.
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let p = r\"C:\\dir\\\"; let s = \"#[test] doc\"; true")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let j = r##\"{\"name\": \"x #[test]\"}\"##; true")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("cpp",
+                "auto s = R\"(a\"b MOODIT_TEST( c)\"; return true;")).isFalse();
+        // Littéraux sans guillemet (échappement Unicode à accolades, hors BMP) : non-régression.
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "let a = '\\u{1F600}'; let b = '😀'; let s = \"#[test]\"; a == b && s.len() > 0"))
                 .isFalse();

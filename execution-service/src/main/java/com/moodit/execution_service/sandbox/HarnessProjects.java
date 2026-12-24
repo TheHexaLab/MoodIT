@@ -243,6 +243,9 @@ public final class HarnessProjects {
                 return -1;
             }
             if (ch == '\\') {
+                if (j + 1 < limit && source.charAt(j + 1) == '\n') {
+                    return -1;
+                }
                 j++;
             } else if (ch == '\'') {
                 return j;
@@ -263,12 +266,67 @@ public final class HarnessProjects {
      * passait pour du code, et la question entière était refusée comme « classe de test du
      * framework » (revue #246).
      */
+    /**
+     * Fin (exclusive) de la chaîne brute qui commence en {@code start}, ou -1 si aucune n'y
+     * commence : Rust {@code r"…"}, {@code r#"…"#} (autant de {@code #} à la fermeture),
+     * {@code br"…"} ; C++ {@code R"délim(…)délim"}, préfixes {@code u8}, {@code u}, {@code U},
+     * {@code L} compris. Jamais au milieu d'un identifiant ({@code bar"x"} n'en est pas une).
+     * Non fermée : jusqu'à la fin de la source, comme les autres littéraux.
+     */
+    private static int rawStringEnd(String source, int start) {
+        int n = source.length();
+        if (start > 0 && Character.isJavaIdentifierPart(source.charAt(start - 1))) {
+            return -1;
+        }
+        int i = start;
+        if (source.startsWith("br", i)) {
+            i += 2;
+        } else if (source.charAt(i) == 'r') {
+            i += 1;
+        } else {
+            for (String prefix : new String[] {"u8R", "uR", "UR", "LR", "R"}) {
+                if (source.startsWith(prefix + "\"", i)) {
+                    int open = i + prefix.length() + 1;
+                    int paren = source.indexOf('(', open);
+                    if (paren < 0 || paren - open > 16
+                            || source.substring(open, paren).matches(".*[\\s\\\\)].*")) {
+                        return -1;
+                    }
+                    String close = ")" + source.substring(open, paren) + "\"";
+                    int end = source.indexOf(close, paren + 1);
+                    return end < 0 ? n : end + close.length();
+                }
+            }
+            return -1;
+        }
+        int hashes = 0;
+        while (i < n && source.charAt(i) == '#') {
+            hashes++;
+            i++;
+        }
+        if (i >= n || source.charAt(i) != '"') {
+            return -1;
+        }
+        String close = "\"" + "#".repeat(hashes);
+        int end = source.indexOf(close, i + 1);
+        return end < 0 ? n : end + close.length();
+    }
+
     static String withoutCommentsOrLiterals(String source) {
         StringBuilder res = new StringBuilder(source.length());
         int i = 0;
         int n = source.length();
         while (i < n) {
             char c = source.charAt(i);
+            int rawEnd = rawStringEnd(source, i);
+            if (rawEnd > 0) {
+                // Chaîne brute Rust (`r"…"`, `r#"…"#`, `br"…"`) ou C++ (`R"délim(…)délim"`) :
+                // ni guillemet ni barre n'y ferment quoi que ce soit (revue #246).
+                for (; i < rawEnd; i++) {
+                    res.append(source.charAt(i) == '\n' ? '\n' : ' ');
+                }
+                continue;
+            }
             if (c == '/' && i + 1 < n && source.charAt(i + 1) == '/') {
                 while (i < n && source.charAt(i) != '\n') {
                     res.append(' ');
