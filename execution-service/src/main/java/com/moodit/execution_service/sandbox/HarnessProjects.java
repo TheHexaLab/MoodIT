@@ -219,6 +219,39 @@ public final class HarnessProjects {
     private static final Pattern PUBLIC_MOD = Pattern.compile("(?<![\\w-])public\\s");
 
     /**
+     * Fin du littéral caractère ouvert par l'apostrophe en {@code open}, ou -1 si ce n'en est
+     * pas un. Reconnu par son CONTENU : un seul caractère (point de code) puis l'apostrophe
+     * ({@code 'x'}), ou un échappement (barre oblique inverse, échappement Unicode, accolades
+     * Rust comprises) refermé sur la même ligne dans les 12 caractères. Toute autre apostrophe
+     * est une durée de vie Rust ({@code 'a}, {@code 'static}) : la prendre pour un littéral
+     * blanchissait jusqu'à l'apostrophe suivante, même proche.
+     */
+    private static int charLiteralEnd(String source, int open) {
+        int n = source.length();
+        int k = open + 1;
+        if (k >= n || source.charAt(k) == '\n') {
+            return -1;
+        }
+        if (source.charAt(k) != '\\') {
+            int end = k + Character.charCount(source.codePointAt(k));
+            return end < n && source.charAt(end) == '\'' ? end : -1;
+        }
+        int limit = Math.min(n, open + 13);
+        for (int j = k; j < limit; j++) {
+            char ch = source.charAt(j);
+            if (ch == '\n') {
+                return -1;
+            }
+            if (ch == '\\') {
+                j++;
+            } else if (ch == '\'') {
+                return j;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Source SANS commentaires ni littéraux (remplacés par des espaces, lignes préservées) :
      * un {@code class X} dans un commentaire ou une chaîne leurrait le choix de la classe
      * principale — un étudiant qui garde une ancienne version en commentaire voyait le fichier
@@ -230,29 +263,6 @@ public final class HarnessProjects {
      * passait pour du code, et la question entière était refusée comme « classe de test du
      * framework » (revue #246).
      */
-    /**
-     * Fin du littéral caractère ouvert par l'apostrophe en {@code open}, ou -1 s'il ne se ferme
-     * pas dans les 12 caractères suivants sur la même ligne. Un littéral caractère tient
-     * toujours là ({@code 'x'}, {@code '\n'}, un échappement Unicode, même à six chiffres entre
-     * accolades comme en Rust) ; au-delà,
-     * c'est une durée de vie Rust, pas un littéral.
-     */
-    private static int charLiteralEnd(String source, int open) {
-        int limit = Math.min(source.length(), open + 13);
-        for (int k = open + 1; k < limit; k++) {
-            char ch = source.charAt(k);
-            if (ch == '\n') {
-                return -1;
-            }
-            if (ch == '\\') {
-                k++;
-            } else if (ch == '\'') {
-                return k;
-            }
-        }
-        return -1;
-    }
-
     static String withoutCommentsOrLiterals(String source) {
         StringBuilder res = new StringBuilder(source.length());
         int i = 0;

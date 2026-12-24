@@ -188,6 +188,19 @@ class DockerEvaluatorTest {
                 "let s: &'static str = \"it's #[test]\"; s.len() > 0")).isFalse();
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "let c = '\\''; let s = \"#[test]\"; c != 'x' && s.len() > 0")).isFalse();
+        // Durée de vie COURTE (`'a`) suivie de près d'une autre apostrophe : reconnue par son
+        // contenu, pas par la distance à l'apostrophe suivante.
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "fn f<'a>(x: &'a str) -> bool { let s: &'a str = \"it's #[test]\"; "
+                        + "x.len() < s.len() }\nf(\"a\")")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "fn g<'a>(x: &'a str) -> bool { let t: &'a str = \"l'été\"; x == t }\n"
+                        + "let m = \"#[test]\"; g(\"a\")")).isFalse();
+        // Littéraux caractère légitimes, y compris un échappement Unicode à accolades et un
+        // caractère hors BMP : toujours blanchis.
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let a = '\\u{1F600}'; let b = '😀'; let s = \"#[test]\"; a == b && s.len() > 0"))
+                .isFalse();
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "fn premier<'a>(v: &'a str) -> &'a str { v }\n#[test]\nfn t() {}")).isTrue();
         // Littéraux qui DÉCLENCHERAIENT le motif sur le texte brut (attribut suivi d'une
