@@ -230,6 +230,29 @@ public final class HarnessProjects {
      * passait pour du code, et la question entière était refusée comme « classe de test du
      * framework » (revue #246).
      */
+    /**
+     * Fin du littéral caractère ouvert par l'apostrophe en {@code open}, ou -1 s'il ne se ferme
+     * pas dans les 12 caractères suivants sur la même ligne. Un littéral caractère tient
+     * toujours là ({@code 'x'}, {@code '\n'}, un échappement Unicode, même à six chiffres entre
+     * accolades comme en Rust) ; au-delà,
+     * c'est une durée de vie Rust, pas un littéral.
+     */
+    private static int charLiteralEnd(String source, int open) {
+        int limit = Math.min(source.length(), open + 13);
+        for (int k = open + 1; k < limit; k++) {
+            char ch = source.charAt(k);
+            if (ch == '\n') {
+                return -1;
+            }
+            if (ch == '\\') {
+                k++;
+            } else if (ch == '\'') {
+                return k;
+            }
+        }
+        return -1;
+    }
+
     static String withoutCommentsOrLiterals(String source) {
         StringBuilder res = new StringBuilder(source.length());
         int i = 0;
@@ -304,6 +327,13 @@ public final class HarnessProjects {
                 }
                 i = i + 2 < n ? i + 3 : n;
                 res.append("   ");
+            } else if (c == '\'' && charLiteralEnd(source, i) < 0) {
+                // Apostrophe qui ne ferme pas un littéral caractère proche : une durée de vie
+                // Rust (`&'static str`, `'a`). La prendre pour un littéral blanchissait jusqu'à
+                // la prochaine apostrophe, et la fin d'une chaîne passait pour du code (un
+                // `#[test]` cité y faisait refuser la question entière, revue #246).
+                res.append(c);
+                i++;
             } else if (c == '"' || c == '\'') {
                 char quote = c;
                 res.append(' ');

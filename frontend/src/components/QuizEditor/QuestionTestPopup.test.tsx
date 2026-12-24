@@ -164,7 +164,7 @@ describe('QuestionTestBody — correction Code via l’API', () => {
     expect(screen.queryByText('ignoré')).toBeNull();
   });
 
-  it('envoie le code de départ de la QUESTION et son temps limite, pas le code saisi', async () => {
+  it('envoie le code saisi, avec le code de départ de la QUESTION (startCode) et son temps limite', async () => {
     // Le code saisi part de code de départ : sans le modifier, le test ne distinguait pas les deux.
     const onEvaluateCode = vi.fn().mockResolvedValue([{ name: 'h1', passed: true, weight: 1 }]);
     renderBody({ ...codingDraft(), execTimeoutMs: 7000 }, { onEvaluateCode });

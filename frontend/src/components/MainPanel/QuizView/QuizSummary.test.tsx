@@ -145,7 +145,7 @@ describe('QuizSummary', () => {
   it('question Code sans verdict (tests null) → « Non évalué » sans spinner, score global affiché', () => {
     // Cause PERMANENTE (sans harnais, harnais remplacés, question ajoutée après la tentative) :
     // l'ancien « en attente » + score masqué ne se levaient jamais.
-    const pendingResult: QuizResult = {
+    const notEvaluatedResult: QuizResult = {
       quizId: 1,
       earned: 5,
       max: 15,
@@ -154,7 +154,7 @@ describe('QuizSummary', () => {
         { questionId: 11, earned: 0, max: 10, tests: null },
       ],
     };
-    renderSummary({ result: pendingResult });
+    renderSummary({ result: notEvaluatedResult });
     expect(screen.getByText('Mon quiz — terminé !')).toBeTruthy();
     expect(screen.getByText('33.3 %')).toBeTruthy();
     expect(screen.getByText('Non évalué')).toBeTruthy();

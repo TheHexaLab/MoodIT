@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * Bornes de charge du sandbox (#24), à deux niveaux :
+ * Bornes de charge du sandbox (#24), à trois niveaux :
  * <ul>
  *   <li><b>Par côté</b> : les appels publics (« Tester », « play ») et les corrections internes
  *       ont chacun au plus {@code maxConcurrent - 1} places (dès que {@code maxConcurrent ≥ 2}).

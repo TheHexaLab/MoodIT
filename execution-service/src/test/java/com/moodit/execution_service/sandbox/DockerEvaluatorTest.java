@@ -181,6 +181,15 @@ class DockerEvaluatorTest {
                 "/* @Test */ return true;")).isFalse();
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "// pas de #[test]\nsolution::f() == 1")).isFalse();
+        // Revue #246 : une durée de vie Rust n'ouvre pas de littéral caractère. Prise pour un
+        // littéral, elle se refermait sur l'apostrophe de la chaîne, et `#[test]` passait pour
+        // du code. Un vrai littéral caractère reste blanchi, échappement compris.
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let s: &'static str = \"it's #[test]\"; s.len() > 0")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let c = '\\''; let s = \"#[test]\"; c != 'x' && s.len() > 0")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "fn premier<'a>(v: &'a str) -> &'a str { v }\n#[test]\nfn t() {}")).isTrue();
         // Littéraux qui DÉCLENCHERAIENT le motif sur le texte brut (attribut suivi d'une
         // déclaration) : seul le blanchiment des chaînes les fait passer pour des données.
         assertThat(DockerEvaluator.frameworkMarkerFound("csharp",

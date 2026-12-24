@@ -2875,10 +2875,12 @@ class RpcGradingIntegrationTest {
     void java_harness_unreachable_and_immutable() {
         String harness = "return Solution.doubler(5) == 10;";
         // TÉMOIN : la même sonde doit retrouver un texte qu'elle PEUT lire (son propre marqueur,
-        // dans son .class) ET avoir essuyé des refus sans s'arrêter. Sans lui, une sonde qui ne
+        // dans son .class) ET avoir essuyé des refus sans s'arrêter. Elle doit aussi connaître son
+        // propriétaire (`moi`) : sans lui, aucune écriture n'est tentée et le volet « non
+        // modifiable » passerait à vide. Sans lui, une sonde qui ne
         // parcourt rien — le défaut de l'ancienne — rendait le test vert à vide.
         TestResult alive = grade("Java", harness,
-                javaHarnessProbe("sonde-vivante-moodit", "vu && refus > 0"));
+                javaHarnessProbe("sonde-vivante-moodit", "vu && refus > 0 && moi != null"));
         assertThat(alive.passed())
                 .withFailMessage("la sonde doit lire ses propres fichiers et franchir les refus, "
                         + "sinon elle ne prouve rien : %s", alive)
