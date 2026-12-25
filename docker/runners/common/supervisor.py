@@ -2725,7 +2725,7 @@ def inherit_instance_methods(apis, parents, hiding=None):
     return merged
 
 
-def java_object_stub(source_name, ctors, method_list, statics=()):
+def java_object_stub(source_name, ctors, method_list, statics=(), handle=True):
     """Bouchon d'une classe OBJET : constructeur → poignée, méthodes → appel sur la poignée.
 
     FONCTION PURE (testée). Une classe imbriquée (`Outer.Inner`) est rendue dans sa coquille, pour
@@ -2734,9 +2734,16 @@ def java_object_stub(source_name, ctors, method_list, statics=()):
     aplaties dans la seule classe principale, elles y étaient introuvables (« cannot find
     symbol » sur une réponse juste)."""
     simple = source_name.split(".")[-1]
-    body = ["    public static final class " + simple + " {",
-             "        private final int __h;"]
-    for types in ctors or [[]]:
+    if not handle:
+        # Classe ou interface SANS objet transportable (constructeur a tableau, interface) : ses
+        # statiques restent appelables par son nom (`Graphe.compte(2)`), sans constructeur public.
+        body = ["    public static final class " + simple + " {",
+                "        private %s() {}" % simple]
+        ctors, method_list = (), ()
+    else:
+        body = ["    public static final class " + simple + " {",
+                 "        private final int __h;"]
+    for types in (ctors or [[]]) if handle else ():
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
         args = ", ".join("a%d" % i for i in range(len(types)))
         body += ["        public %s(%s) {" % (simple, params),
@@ -2961,9 +2968,12 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
     # defined »), et `new Tree.Node(3)` y etait introuvable : 0 sur une reponse juste (revue
     # #246). Une englobante sans bouchon devient une coquille vide, sans constructeur public.
     stubs, children, roots = {}, collections.OrderedDict(), []
-    for source_name, ctors, instance in objects:
+    shells = [(name, None, None) for name in class_statics
+              if name != class_name and name not in {o[0] for o in objects}]
+    for source_name, ctors, instance in list(objects) + shells:
         stubs[source_name] = java_object_stub(source_name, ctors, instance,
-                                              class_statics.get(source_name, ()))
+                                              class_statics.get(source_name, ()),
+                                              handle=ctors is not None)
         name = source_name
         while "." in name:
             parent = name.rsplit(".", 1)[0]
@@ -5873,6 +5883,10 @@ def rust_impl_blocks(source):
     # inherit_instance_methods), comptée sans regarder le harnais.
     inherited = 0
     for impl in RUST_IMPL.finditer(src_text):
+        # `impl` de PREMIER NIVEAU seulement, comme les structures (rust_top_level) : celui d'un
+        # type de module ou de corps de fonction n'est pas joignable par `crate::Type`.
+        if depths[src_text.index("impl", impl.start())] != 0:
+            continue
         functions = [(h.group(1), h.group(2), h.group(3)) for h in direct_functions(impl.end() - 1)]
         declared = {f[0] for f in functions}
         added = [f for f in defaults.get(impl.group(1), []) if f[0] not in declared]
@@ -5938,13 +5952,24 @@ def _rust_param_types(params):
     return takes_self, types
 
 
+def rust_top_level(pattern, source):
+    """Noms (groupe 1) des correspondances de `pattern` au PREMIER NIVEAU du code. PURE (testée).
+
+    Une structure déclarée dans un `mod` ou un corps de fonction n'est pas `crate::Type` : relayée,
+    elle faisait refuser le serveur par rustc (E0412) sur une réponse juste, et deux `Node` de
+    deux modules fusionnaient leurs méthodes en un seul bouchon (revue #246)."""
+    src_text = source or ""
+    depths = code_depths(src_text)
+    return [m for m in pattern.finditer(src_text) if depths[m.start(1)] == 0]
+
+
 def rust_object_api(source):
     """API OBJET Rust → [(type, [(ctor, [types])], [(retour, méthode, [types])])]. PURE (testée).
 
     Un `impl` est découpé par appariement d'accolades : une fonction associée qui RENVOIE le type
     est un constructeur (`Rectangle::new`), une fonction qui prend `&self` est une méthode."""
     src_text = source or ""
-    structs = set(RUST_STRUCT.findall(src_text))
+    structs = {m.group(1) for m in rust_top_level(RUST_STRUCT, src_text)}
     by_type = {}                           # type -> (ctors, methodes), ordre d'apparition
     captured = rust_capture_fields(src_text)   # UNE fois : relu dans la boucle, c'etait quadratique
     parsed = {}                            # liste de paramètres -> _rust_param_types
@@ -5990,7 +6015,7 @@ def rust_struct_fields(source):
     (`Rectangle { largeur: 3, hauteur: 4 }`) : c'est la forme qu'écrivent les profs, donc celle
     qu'il faut savoir proxifier."""
     field_list = {}
-    for typ, body in RUST_STRUCT_BODY.findall(source or ""):
+    for typ, body in (m.groups() for m in rust_top_level(RUST_STRUCT_BODY, source)):
         entries = []
         for param_group in body.split(","):
             bare_line = param_group.split("//")[0].strip()
@@ -6012,7 +6037,7 @@ def rust_struct_fields(source):
             field_list[typ] = entries
     # Structure UNITE (`struct Calculatrice;`) : sans elle, un type sans champ ni fonction
     # constructrice n'etait pas proxifie, et la question n'etait pas notable.
-    for typ in RUST_UNIT_STRUCT.findall(source or ""):
+    for typ in (m.group(1) for m in rust_top_level(RUST_UNIT_STRUCT, source)):
         field_list.setdefault(typ, [])
     return field_list
 
@@ -7656,8 +7681,12 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     refusal = java_class_count_refusal(len(class_files))
     if refusal:
         return None, refusal
+    # `Moodit*` ecarte a TOUT niveau : une imbriquee `Solution.MooditRpc` masquait, dans la
+    # classe principale du bouchon, le runtime du noteur (« cannot find symbol », 0 sur une
+    # reponse juste, revue #246).
     binary_names = sorted(ident[:-len(".class")] for ident in class_files
-                      if not ident.startswith("Moodit")
+                      if not any(part.startswith("Moodit")
+                                 for part in ident[:-len(".class")].split("$"))
                       and java_nameable_class(ident[:-len(".class")]))
     code, expired = run_proc(["javap", "-p", "-cp", student_classes] + binary_names,
                             case_dir, env, LIST_TIMEOUT_S,
@@ -7681,6 +7710,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     own_ctors, own_instance = (), ()
     blocks = {}
     apis, parents = {}, {}
+    statics_only = {}      # classe ou interface sans objet transportable -> ses statiques
     for block in re.split(r"(?=^Compiled from )", javap, flags=re.M):
         interface, defaults = java_interface_defaults(block)
         if interface:
@@ -7688,6 +7718,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
             # celles des interfaces qu'elle étend aussi (`interface Polygone extends Forme`).
             apis[interface] = ((), defaults)
             parents[interface] = java_interfaces(block)
+            statics_only[interface] = java_signatures(block)
             continue
         source_name, ctors, instance = java_class_api(block)
         if not source_name:
@@ -7702,6 +7733,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     for source_name, block in blocks.items():
         ctors, instance = apis[source_name][0], inherited[source_name]
         if not (ctors or instance):
+            if source_name != klass:
+                statics_only[source_name] = java_signatures(block)
             continue
         if source_name == klass:
             # La classe publique peut ÊTRE l'objet à instancier (question POO dont la classe
@@ -7710,6 +7743,12 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         else:
             obj_list.append((source_name, ctors, instance))
             class_statics[source_name] = java_signatures(block)
+    # Statiques d'une classe SANS objet transportable (constructeur a tableau, interface) :
+    # aplaties dans la principale, elles etaient introuvables par leur propre nom
+    # (`Graphe.compte(2)` : « cannot find symbol », 0 sur une reponse juste, revue #246).
+    for source_name, statics in statics_only.items():
+        if statics:
+            class_statics[source_name] = statics
     # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
     check_relayed_params(method_list, obj_list + [(klass, own_ctors, own_instance)],
                          extra=sum(len(m[2]) for statics in class_statics.values()
@@ -7727,13 +7766,18 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                 body_text = f.read()
             if "__MOODIT_HARNAIS__" in body_text:
                 harness = body_text.split("__MOODIT_HARNAIS__", 1)[1].lstrip("\n")
+    shells = [(name, None, None) for name in class_statics
+              if name not in {o[0] for o in obj_list}]
     shadowed = java_shadowed_names(
-        [klass] + [name for name, _, _ in obj_list if "." not in name], harness)
+        [klass] + [name for name, _, _ in obj_list + shells if "." not in name], harness)
     if shadowed:
         return None, java_shadowed_message(shadowed)
     write_private(os.path.join(grader_src, klass + ".java"),
                  java_stub_source(klass, method_list, java_grader_objects(obj_list, harness),
-                                  own_ctors, own_instance, class_statics))
+                                  own_ctors, own_instance,
+                                  {name: statics for name, statics in class_statics.items()
+                                   if name in {o[0] for o in obj_list}
+                                   or name in {o[0] for o in java_grader_objects(shells, harness)}}))
     write_private(os.path.join(grader_src, "MooditGrader.java"),
                  java_grader_source(harness, TOKENS.get(case_index) or ""))
     code, expired = run_proc(["javac", "-encoding", "UTF-8", "-d", grader_classes,

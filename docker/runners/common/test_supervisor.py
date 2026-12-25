@@ -5201,6 +5201,63 @@ class Review246eTest(unittest.TestCase):
                                       cwd=tmp, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_java_statics_of_a_class_without_transportable_object_keep_their_name(self):
+        # Revue #246 : `class Graphe { Graphe(int[][] a) … static int compte(int n) }` n'a pas
+        # d'objet transportable ; ses statiques, aplaties dans la principale seulement, étaient
+        # introuvables par `Graphe.compte(2)` (« cannot find symbol », 0 sur une réponse juste).
+        statics = {"Graphe": [("int", "compte", ["int"])],
+                   "Forme": [("int", "unite", ["int"])],
+                   "Solution.Util": [("int", "sq", ["int"])]}
+        stub = supervisor.java_stub_source(
+            "Solution", [("int", "compte", ["int"]), ("int", "unite", ["int"]),
+                         ("int", "sq", ["int"])], [], class_statics=statics)
+        self.assertIn("final class Graphe {" + self.NL + "        private Graphe() {}", stub)
+        self.assertIn('MooditRpc.integer("Graphe#%s"' % supervisor.rpc_name("compte", ["int"]), stub)
+        self.assertNotIn("public Graphe(", stub)
+        self.assertIn('"Solution.Util#%s"' % supervisor.rpc_name("sq", ["int"]), stub)
+        if shutil.which("javac"):
+            harness = self.NL.join([
+                "class H {",
+                "    static boolean t() {",
+                "        return Graphe.compte(2) + Forme.unite(1) + Solution.Util.sq(3)",
+                "            + Solution.compte(1) > 0;",
+                "    }",
+                "}", ""])
+            rpc = self.NL.join([
+                "final class MooditRpc {",
+                "    static int integer(String n, Object[] a) { return 1; }",
+                "}", ""])
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, text in (("Solution.java", stub), ("H.java", harness),
+                                   ("MooditRpc.java", rpc)):
+                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                done = subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp,
+                                       "Solution.java", "H.java", "MooditRpc.java"],
+                                      cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_rust_struct_in_a_module_is_not_relayed(self):
+        # Revue #246 : une structure de `mod geo` était relayée comme `crate::Point`, absent de
+        # la racine du crate : rustc refusait le serveur sur une réponse juste.
+        source = self.NL.join([
+            "mod geo {",
+            "    pub struct Point { pub x: i32 }",
+            "    impl Point {",
+            "        pub fn new(x: i32) -> Self { Point { x } }",
+            "        pub fn get(&self) -> i32 { self.x }",
+            "    }",
+            "}",
+            "struct Carre { c: i32 }",
+            "impl Carre {",
+            "    fn new(c: i32) -> Self { Carre { c } }",
+            "    fn aire(&self) -> i32 { self.c * self.c }",
+            "}",
+            "pub fn double(n: i32) -> i32 { n * 2 }", ""])
+        self.assertEqual([t for t, _, _ in supervisor.rust_object_api(source)], ["Carre"])
+        self.assertEqual(list(supervisor.rust_struct_fields(source)), ["Carre"])
+        self.assertEqual([t for t, _ in supervisor.rust_impl_blocks(source)], ["Carre"])
+
     def test_java_flattened_static_does_not_duplicate_an_instance_method(self):
         source = supervisor.java_stub_source(
             "Solution", [("int", "calcul", ["int"]), ("int", "autre", [])],

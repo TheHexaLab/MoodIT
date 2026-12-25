@@ -48,7 +48,7 @@ class ClassifyTest(unittest.TestCase):
     def test_compiler_killed_under_driver_needs_check(self):
         # gcc, g++ et go build SURVIVENT à la mort de leur travailleur (OOM) et sortent en 1 :
         # le superviseur en faisait « Le harnais ne compile pas », que ce script classait
-        # BLOQUANT — et --unpublish fermait un quiz juste. Stderr RÉELS, relevés dans les images.
+        # BLOQUANT, non acquittable par --ack. Stderr RÉELS, relevés dans les images.
         start = "int f(int x) { return x; }"
         for stderr in ("gcc: fatal error: Killed signal terminated program cc1\ncompilation terminated.",
                        "g++: fatal error: Killed signal terminated program cc1plus\ncompilation terminated.",
@@ -63,7 +63,7 @@ class ClassifyTest(unittest.TestCase):
 
     def test_harness_build_aborted_needs_check(self):
         # Compilation du noteur expirée ou tuée sur une machine chargée : pas un diagnostic,
-        # jamais un quiz fermé par --unpublish. Ce test garde le RÉSULTAT, pas la branche des
+        # jamais BLOQUANT (acquittable par --ack). Ce test garde le RÉSULTAT, pas la branche des
         # préfixes : sans elle, le repli final rend aussi À VÉRIFIER (aucun détail ne peut les
         # distinguer). Que les préfixes suivent le superviseur, c'est SupervisorDriftTest.
         detail = ("Le harnais n'a pas fini de compiler (temps limite de compilation dépassé ou "
@@ -111,8 +111,8 @@ class ClassifyTest(unittest.TestCase):
 
     def test_member_or_type_missing_from_start_code_needs_check(self):
         # Squelette où l'étudiant doit ajouter une MÉTHODE, un champ ou un type : le compilateur
-        # ne dit pas « fonction introuvable » mais « pas de membre ». Sans ces formes, --unpublish
-        # fermait un quiz dont le harnais était juste.
+        # ne dit pas « fonction introuvable » mais « pas de membre ». Sans ces formes, le harnais
+        # juste était BLOQUANT, non acquittable par --ack.
         start = "struct Rect { int largeur; };"
         prefix = "Le harnais ne compile pas contre le code soumis :\n"
         for diagnostic in (
@@ -160,7 +160,7 @@ class ClassifyTest(unittest.TestCase):
 
     def test_name_only_in_comment_needs_check(self):
         # Le code de départ NOMME la fonction à écrire dans un commentaire, sans la déclarer :
-        # elle est absente, donc rien ne prouve que le harnais est faux — pas de quiz fermé.
+        # elle est absente, donc rien ne prouve que le harnais est faux — À VÉRIFIER, pas BLOQUANT.
         detail = "Le harnais ne compile pas contre le code soumis :\n./noteur.go:9:9: undefined: carre"
         for start in ("// A ecrire : func carre(n int) int\nfunc aide(n int) int { return n }",
                       "/* TODO :\n   func carre(n int) int\n*/\nfunc aide(n int) int { return n }"):
@@ -178,8 +178,8 @@ class ClassifyTest(unittest.TestCase):
 
     def test_start_code_without_transportable_function_needs_check(self):
         # Même message du superviseur pour un squelette sans aucune fonction (harnais peut-être
-        # juste) et pour des types non transportables : jamais BLOQUANT, donc jamais de quiz
-        # fermé par --unpublish sur ce seul message.
+        # juste) et pour des types non transportables : jamais BLOQUANT sur ce seul message
+        # (acquittable par --ack après rejeu).
         for detail in ("Aucune fonction exploitable dans le code soumis "
                        "(types acceptés : int, long, double).",
                        "Aucune méthode statique ni objet exploitable dans la classe Main "

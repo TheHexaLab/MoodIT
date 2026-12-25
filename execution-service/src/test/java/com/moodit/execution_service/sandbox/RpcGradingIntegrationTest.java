@@ -1037,6 +1037,53 @@ class RpcGradingIntegrationTest {
                     public static void main(String[] args) { }
                 }
                 """, "n * n", "n + n");
+        // Java (revue #246) : deux imbriquées de même nom simple dans deux englobantes, chacune
+        // rendue dans SA coquille (deux `class Node` dans la principale : « already defined »).
+        gradedThenWrong("Java", "return new Tree.Node(3).cle() == 6 && new Solution.Node(1).cle() == 1;", """
+                class Tree {
+                    static class Node {
+                        int v;
+                        Node(int v) { this.v = v; }
+                        int cle() { return v * 2; }
+                    }
+                }
+                public class Solution {
+                    static class Node {
+                        int v;
+                        Node(int v) { this.v = v; }
+                        int cle() { return v; }
+                    }
+                    static int f(int n) { return n; }
+                    public static void main(String[] args) { }
+                }
+                """, "v * 2", "v + 2");
+        // Java (revue #246) : statique d'une classe SANS objet transportable (constructeur à
+        // tableau) et d'une interface, appelées par leur nom.
+        gradedThenWrong("Java", "return Graphe.compte(2) == 3 && Forme.unite(4) == 4;", """
+                interface Forme {
+                    static int unite(int n) { return n; }
+                }
+                class Graphe {
+                    Graphe(int[][] a) { }
+                    static int compte(int n) { return n + 1; }
+                }
+                public class Solution {
+                    static int f(int n) { return n; }
+                    public static void main(String[] args) { }
+                }
+                """, "n + 1", "n + 2");
+        // Rust (revue #246) : une structure de module n'est pas relayée en `crate::Point`.
+        gradedThenWrong("Rust", "double(3) == 6", """
+                mod geo {
+                    pub struct Point { pub x: i32 }
+                    impl Point {
+                        pub fn new(x: i32) -> Self { Point { x } }
+                        pub fn get(&self) -> i32 { self.x }
+                    }
+                }
+                pub fn double(n: i32) -> i32 { geo::Point::new(n).get() * 2 }
+                fn main() {}
+                """, "* 2", "* 3");
         // C++ : `operator()` dans une classe, constructeur sur deux lignes, qualificatifs.
         gradedThenWrong("C++", "Rect r(3, 4); return somme_carres(3, 4) == 25 && r.aire() == 12;", """
                 struct Carre {

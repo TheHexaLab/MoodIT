@@ -401,6 +401,12 @@ class HarnessProjectsTest {
             {"R\"abcdefghijklmnopq(x)abcdefghijklmnopq\" y", "R                                        y"},  // délimiteur de 17
             {"R\"a b(x)a b\" y", "R            y"},  // délimiteur avec espace
             {"s = R\"abcdefghijklmnop(x)abcdefghijklmnop\"; t", "s =                                       ; t"},  // délimiteur de 16 : encore brut
+            {"x = r", "x = r"},  // préfixe en fin de source : du code
+            {"y = br", "y = br"},  // idem, br
+            {"return r#", "return r#"},  // r# sans guillemet : du code
+            {"let r = 1; r + 2", "let r = 1; r + 2"},  // identifiant r : du code
+            {"R\"a)b(x)a)b\" y", "R            y"},  // délimiteur avec ) : chaîne ordinaire
+            {"R\"a\\b(x)a\\b\" y", "R            y"},  // délimiteur avec \ : chaîne ordinaire
             {"\"a\nb\"", "  \n  "},                                 // saut de ligne dans un littéral
             {"x\"\"", "x  "},                                       // chaîne vide en fin de source
             {"a/", "a/"},                                           // / seule en fin de source

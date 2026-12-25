@@ -399,12 +399,13 @@ def classify(detail, passed, start_code=""):
     if text.startswith(HARNESS_BUILD_ERROR):
         # BLOQUANT seulement sur un vrai diagnostic du compilateur, et pas quand le harnais
         # appelle une fonction que le code de départ ne contient pas (squelette à compléter) :
-        # --unpublish ne ferme un quiz que si la preuve est là.
+        # sans preuve, À VÉRIFIER, que --ack lève après un rejeu à la main (sans --ack,
+        # --unpublish ferme le quiz pour l'un comme pour l'autre).
         diagnostic = text.split("\n", 1)[1].strip() if "\n" in text else ""
         if not diagnostic or missing_from_start_code(diagnostic, start_code):
             return TO_CHECK
-        # Compilateur TUÉ (OOM) sous gcc/g++/go build, qui sortent en 1 : pas un diagnostic, et
-        # --unpublish fermerait un quiz juste.
+        # Compilateur TUÉ (OOM) sous gcc/g++/go build, qui sortent en 1 : pas un diagnostic,
+        # donc pas BLOQUANT (acquittable par --ack après rejeu).
         if TOOL_KILLED.search(diagnostic):
             return TO_CHECK
         return BLOCKING
@@ -412,7 +413,7 @@ def classify(detail, passed, start_code=""):
         # Le superviseur rend le même message quand le code de départ déclare des fonctions aux
         # types non transportables (question insoluble) et quand il n'en déclare AUCUNE
         # (squelette à compléter : le harnais peut être juste). Rien ne prouve que le harnais
-        # casse : pas de fermeture automatique du quiz (--unpublish), rejouer à la main.
+        # casse : À VÉRIFIER, rejouer à la main puis acquitter (--ack).
         return TO_CHECK
     if text.startswith(HARNESS_RAN):
         # Le harnais a compilé et tourné ; il échoue contre un code de départ incomplet, c'est
