@@ -390,7 +390,7 @@ class HarnessProjectsTest {
             {"b = br\"x\"; c", "b =      ; c"},
             {"s = R\"(a\"b)\"; t", "s =         ; t"},
             {"s = u8R\"d(x)\"y)d\"; t", "s =              ; t"},
-            {"bar\"x\" + 1", "bar    + 1"},
+            {"bar\"x\" + 1", "bar    + 1"},  // identifiant : pas une brute
             {"c = cr\"a\\\"; d", "c =       ; d"},  // chaîne brute C Rust
             {"x = r\"ab", "x =     "},  // brute Rust non fermée
             {"x = R\"(ab", "x =      "},  // brute C++ non fermée
@@ -399,7 +399,8 @@ class HarnessProjectsTest {
             {"s = UR\"(a\"b)\"; t", "s =          ; t"},  // préfixe U
             {"x = R\"abc; y", "x = R       "},  // R" sans parenthèse
             {"R\"abcdefghijklmnopq(x)abcdefghijklmnopq\" y", "R                                        y"},  // délimiteur de 17
-            {"R\"a b(x)a b\" y", "R            y"},  // délimiteur avec espace                         // identifiant : pas une brute
+            {"R\"a b(x)a b\" y", "R            y"},  // délimiteur avec espace
+            {"s = R\"abcdefghijklmnop(x)abcdefghijklmnop\"; t", "s =                                       ; t"},  // délimiteur de 16 : encore brut
             {"\"a\nb\"", "  \n  "},                                 // saut de ligne dans un littéral
             {"x\"\"", "x  "},                                       // chaîne vide en fin de source
             {"a/", "a/"},                                           // / seule en fin de source
