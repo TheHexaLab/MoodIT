@@ -700,6 +700,59 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void rust_and_go_round_59_forms() {
+        // Revue #246, 59e tour. Rust : `impl super::Norme for P` (et `impl self::Local`) dans
+        // `mod geo` — le trait n'était pas importé dans le serveur, refusé (E0599) même pour un
+        // harnais qui n'appelle qu'une méthode inhérente.
+        gradedThenWrong("Rust", "P::new(3).double() == 6 && P::new(3).norme() == 3 && P::new(3).loc() == 4",
+                """
+                pub trait Norme { fn norme(&self) -> i32; }
+                mod geo {
+                    pub struct P { pub x: i32 }
+                    impl P {
+                        pub fn new(x: i32) -> Self { P { x } }
+                        pub fn double(&self) -> i32 { self.x * 2 }
+                    }
+                    impl super::Norme for P { fn norme(&self) -> i32 { self.x } }
+                    pub trait Local { fn loc(&self) -> i32; }
+                    impl self::Local for P { fn loc(&self) -> i32 { self.x + 1 } }
+                }
+                use geo::P;
+                """, "self.x * 2", "self.x * 3");
+        // Rust : `From<i32>` et `From<f64>` comptés comme deux traits, refus « méthode ambiguë »
+        // à tort dès que le harnais contenait `String::from("a")`.
+        gradedThenWrong("Rust", "String::from(\"a\").len() == 1 && P::new(2).get() == 2", """
+                pub struct P { x: i32 }
+                impl P {
+                    pub fn new(x: i32) -> Self { P { x } }
+                    pub fn get(&self) -> i32 { self.x }
+                }
+                impl From<i32> for P { fn from(x: i32) -> Self { P { x } } }
+                impl From<f64> for P { fn from(x: f64) -> Self { P { x: x as i32 } } }
+                """, "pub fn get(&self) -> i32 { self.x }", "pub fn get(&self) -> i32 { self.x + 1 }");
+        // Go : pile à champ non transportable et récepteur pointeur, sans constructeur. Refus
+        // explicite (elle sortait « Aucune fonction exploitable ») ; avec un constructeur, notée.
+        String pile = """
+                package main
+
+                type Pile struct {
+                    elems []int
+                }
+
+                func (p *Pile) Empiler(x int) int { p.elems = append(p.elems, x); return len(p.elems) }
+
+                func (p Pile) Taille() int { return len(p.elems) }
+                """;
+        TestResult refused = grade("Go", "p := Pile{}\np.Empiler(3)\nreturn p.Taille() == 1", pile);
+        assertThat(refused.passed()).isFalse();
+        assertThat(refused.detail()).contains("Type non notable").contains("`Pile`")
+                .contains("func NewPile() *Pile");
+        gradedThenWrong("Go", "p := NewPile()\np.Empiler(3)\nreturn p.Empiler(4) == 2 && p.Taille() == 2",
+                pile + "\nfunc NewPile() *Pile { return &Pile{} }\n",
+                "return len(p.elems) }\n\nfunc (p Pile)", "return 0 }\n\nfunc (p Pile)");
+    }
+
+    @Test
     void rust_constructor_returning_self() {
         String h = "Rect::new(3, 4).aire() == 12";
         String code = """
@@ -852,6 +905,59 @@ class RpcGradingIntegrationTest {
                     public static void main(String[] args) { }
                 }
                 """, "n * 2", "n * 3");
+    }
+
+    @Test
+    void cpp_round_59_inheritance_forms() {
+        // Revue #246, 59e tour. `using A::id;` en héritage multiple : la recherche s'arrête dans
+        // C et trouve A::id — l'appel était écarté pour ambiguïté (« has no member named 'id' »).
+        gradedThenWrong("C++", "C c; return c.id() == 1 && c.deux() == 2;", """
+                struct A { int id() { return 1; } };
+                struct B { int id() { return 2; } int deux() { return 2; } };
+                struct C : A, B { using A::id; };
+                """, "return 1;", "return 9;");
+        // `using` public sur une base PRIVÉE : les surcharges de A s'appellent sur C et sur E.
+        gradedThenWrong("C++", "C c; E e; return c.id() == 1 && c.id(5) == 5 && e.id(7) == 7;", """
+                struct A { int id() { return 1; } int id(int x) { return x; } };
+                class C : private A {
+                public:
+                    using A::id;
+                    int k() { return 0; }
+                };
+                struct E : C { };
+                """, "return x;", "return x + 1;");
+        // `using` PRIVÉ : `id` n'est pas relayé (le serveur ne compilait plus).
+        gradedThenWrong("C++", "C c; return c.k() == 4;", """
+                struct A { int id() { return 1; } };
+                struct C : A {
+                private:
+                    using A::id;
+                public:
+                    int k() { return 4; }
+                };
+                """, "return 4;", "return 5;");
+        // Losange NON virtuel : `f` est ambigu sur D, il n'est pas relayé, et le harnais qui
+        // n'appelle que `g` est noté (le serveur ne compilait plus).
+        gradedThenWrong("C++", "D d; return d.g() == 3;", """
+                struct A { int f() { return 1; } };
+                struct B : A { };
+                struct C2 : A { };
+                struct D : B, C2 { int g() { return 3; } };
+                """, "return 3;", "return 4;");
+        // Losange VIRTUEL : un seul sous-objet A, `d.f()` s'appelle.
+        gradedThenWrong("C++", "D d; return d.f() == 1 && d.g() == 3;", """
+                struct A { int f() { return 1; } };
+                struct B : virtual A { };
+                struct C2 : virtual A { };
+                struct D : B, C2 { int g() { return 3; } };
+                """, "return 1;", "return 6;");
+        // Domination : B::f l'emporte sur A::f, base virtuelle de B.
+        gradedThenWrong("C++", "D d; return d.f() == 2 && d.g() == 3;", """
+                struct A { int f() { return 1; } };
+                struct B : virtual A { int f() { return 2; } };
+                struct C2 : virtual A { };
+                struct D : B, C2 { int g() { return 3; } };
+                """, "return 2;", "return 7;");
     }
 
     @Test

@@ -4102,6 +4102,46 @@ def go_capture_fields(source):
             if not omitted or (typ not in pointer_types and typ not in ctor_types)}
 
 
+def check_go_uncapturable_types(source, harness):
+    """Refuse (SubmissionRefused) un cas dont le harnais nomme un type que la notation ne peut
+    pas proxifier : champ NON transportable ET méthode à récepteur pointeur, sans
+    fonction-constructeur relayée. FONCTION PURE (testée).
+
+    Idiome « pile » (revue #246) : `type Pile struct { elems []int }`, `func (p *Pile)
+    Empiler(x int)`, harnais `p := Pile{}; p.Empiler(3)`. La capture est exclue (cf.
+    go_capture_fields : l'objet reconstruit à chaque appel perdrait en silence ce que la méthode
+    écrit dans `elems`), et sans constructeur il n'y a pas de poignée : le cas sortait « Aucune
+    fonction exploitable » ou « Le harnais ne compile pas », 0 sur une réponse juste sans dire
+    pourquoi. Une poignée créée au premier appel partagerait l'objet entre deux copies de la
+    valeur (`q := p`), ce que Go ne fait pas : refus explicite plutôt qu'un verdict faux.
+    `source` est la source BLANCHIE ; le harnais est blanchi ici (un nom en commentaire ou en
+    chaîne ne compte pas)."""
+    layout = go_struct_layout(source)
+    if not any(omitted for _, omitted in layout.values()):
+        return
+    code = blank_code(harness or "", backticks=True)
+    captured = go_capture_fields(source)
+    handled = {typ for typ, _, _ in go_object_api(source)}
+    pointer_types = {receiver for receiver, _ in go_pointer_methods(source)}
+    bodies = dict(GO_STRUCT_BODY.findall(go_type_view(source)))
+    for typ, (_, omitted) in layout.items():
+        if (not omitted or typ in captured or typ in handled or typ not in pointer_types
+                or not re.search(r"\b%s\b" % re.escape(typ), code)):
+            continue
+        described = []
+        for src_line in bodies.get(typ, "").splitlines():
+            field = GO_FIELD_LINE.fullmatch(src_line.split("//")[0].strip())
+            if field and field.group(2) not in GO_TYPES:
+                described.append("`%s %s`" % (field.group(1), field.group(2)))
+        raise SubmissionRefused(
+            "Type non notable : `%s` a un champ non transportable (%s) et des méthodes à "
+            "récepteur pointeur. La notation reconstruit l'objet à chaque appel et perdrait ce "
+            "que ces méthodes écrivent dans ce champ. Ajoutez un constructeur `func New%s() "
+            "*%s` et écrivez le harnais avec lui (`p := New%s()`)."
+            % (typ, ", ".join(described) or ", ".join("`%s`" % n for n in omitted),
+               typ, typ, typ))
+
+
 def go_object_stub(obj_list, field_list=None, pointer_methods=None):
     """Bouchons OBJET Go : littéral à champs capturés ou poignée, et méthodes relayées.
 
@@ -4109,11 +4149,15 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
     méthodes gardent leur récepteur POINTEUR et recopient dans l'objet du harnais les champs
     relus chez l'étudiant après l'appel.
 
-    FONCTION PURE (testée). Quand tous les champs sont marshalables, le bouchon les MIROITE :
-    le harnais écrit son littéral habituel, et la méthode construit l'objet CHEZ l'étudiant au
-    moment de l'appel. Une fonction-constructeur reste proxifiée dans ce mode — elle s'exécute
-    chez l'étudiant et le bouchon RELIT les champs du résultat, ce qui garde la valeur simple et
-    autorise aussi bien `NewRectangle(3, 4)` que le littéral. Sinon : poignée du constructeur."""
+    FONCTION PURE (testée). Pour un type CAPTURÉ (`field_list`, décidé par go_capture_fields),
+    le bouchon MIROITE ses champs transportables : le harnais écrit son littéral habituel, et la
+    méthode construit l'objet CHEZ l'étudiant au moment de l'appel. C'est le cas d'une structure
+    aux champs tous transportables, mais aussi d'une structure à champ NON transportable
+    (`histo []int`) sans récepteur pointeur ni constructeur relayé : elle est miroitée SANS ce
+    champ, laissé à sa valeur zéro chez l'étudiant (revue #246 ; cf. go_capture_fields). Une
+    fonction-constructeur reste proxifiée dans ce mode — elle s'exécute chez l'étudiant et le
+    bouchon RELIT les champs du résultat, ce qui garde la valeur simple et autorise aussi bien
+    `NewRectangle(3, 4)` que le littéral. Sinon : poignée du constructeur."""
     field_list = field_list or {}
     pointer_methods = pointer_methods or frozenset()
     pieces = []
@@ -4990,7 +5034,8 @@ def cpp_object_api(source):
     # leur base (`using Forme::Forme;`) et classes qui n'en déclarent aucun : de quoi leur donner,
     # après coup, les constructeurs que C++ leur fournit (voir la fin).
     bases, inheriting_ctors = {}, set()
-    all_bases = {}        # classe -> toutes ses bases (tout accès), pour les noms ambigus
+    all_bases = {}        # classe -> [(base, virtuelle)] (tout accès), pour les noms ambigus
+    usings = {}           # classe -> [(base désignée, nom)] des `using Base::nom;` publics
     cover = span_cover(cpp_class_spans(src_text) + cpp_namespace_spans(src_text))
     heads = [m.start() for m in CPP_TEMPLATE_HEAD.finditer(src_text)]
     bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
@@ -5024,16 +5069,21 @@ def cpp_object_api(source):
         # TOUTES les bases, pas la première seulement (`struct C : A, B`) : une méthode héritée
         # de la deuxième base manquait au bouchon, et `C().deux()` ne compilait pas dans le
         # noteur — 0 sur une réponse juste (revue #246).
-        base_list = cpp_base_list(src_text[klass.end():begin], is_struct)
+        with_virtual = cpp_base_list(src_text[klass.end():begin], is_struct, with_virtual=True)
+        base_list = [(name, is_public) for name, is_public, _virtual in with_virtual]
         base = base_list[0][0] if base_list else None
         if base:
             bases[class_ident] = base
-            all_bases[class_ident] = [name for name, _public in base_list]
+            # Une fois par base : une base répétée (`: A, X, X, …`, refusée par le compilateur
+            # mais lue avant lui) était reparcourue pour chaque nom hérité — 25 000 répétitions
+            # et 4 000 méthodes faisaient 6 s par cas (revue #246).
+            all_bases[class_ident] = list(dict.fromkeys(
+                (name, virtual) for name, _public, virtual in with_virtual))
         public_bases = [name for name, is_public in base_list if is_public]
         if public_bases:
             parents[class_ident] = public_bases
         ctors, method_list, ctor_entries = [], [], []
-        declared_names, unhidden = set(), set()
+        declared_names, class_usings = set(), []
         declares_ctor = False
         depths = _closings(src_text)[0]
         level = depths[begin] + 1
@@ -5057,13 +5107,23 @@ def cpp_object_api(source):
             # Jusqu'au premier `=` : `int c = f(2);` initialise un champ, il ne declare pas `f`
             # (un argument par defaut `f(int a = 3)` garde, lui, son nom avant le `=`).
             head = CPP_QUALIF.sub("", bare_line.split("{", 1)[0].split("=", 1)[0])
-            using = re.match(r"using\s+[\w:]+::(\w+)\s*;", bare_line)
+            using = re.match(r"using\s+([\w:]+)::(\w+)\s*;", bare_line)
             if using:
-                unhidden.add(using.group(1))
+                designated = using.group(1).split("::")[-1]
                 # `using Forme::Forme;` : les constructeurs de la base deviennent ceux de la
                 # dérivée (avec leur accès), qui n'était sinon pas proxifiée.
-                if base and using.group(1) == base:
+                if base and using.group(2) == base:
                     inheriting_ctors.add(class_ident)
+                elif using.group(2) != designated:
+                    # `using A::id;` DÉCLARE `id` dans la classe : la recherche de nom s'y arrête
+                    # et trouve les `id` de A (et d'eux seuls). Il retirait au contraire `id` des
+                    # noms masquants, et `struct C : A, B { using A::id; }` voyait `id` déclaré
+                    # par A et par B — écarté pour ambiguïté, « 'class C' has no member named
+                    # 'id' » sur une réponse juste (revue #246). Public, il relaie les `id` de A
+                    # (cpp_resolve_usings) ; privé, il les masque sans rien relayer.
+                    declared_names.add(using.group(2))
+                    if public:
+                        class_usings.append((designated, using.group(2)))
             else:
                 declared = CPP_DECLARED_NAME.search(head)
                 if declared and declared.group(1) not in (class_ident, "~" + class_ident, "operator"):
@@ -5125,17 +5185,24 @@ def cpp_object_api(source):
             ctors = [[]]
         if class_ident not in apis:
             apis[class_ident] = (ctors, method_list)
-            hiding[class_ident] = declared_names - unhidden
+            hiding[class_ident] = declared_names
+            usings[class_ident] = class_usings
             found.append((class_ident, ctors, not abstract))
     # Methodes HERITEES d'une base publique du code soumis : `Carre c(3); c.aire()` avec un
     # `aire()` de `Forme` compile cote serveur (recherche de nom C++), mais le bouchon ne le
     # portait pas — et une derivee sans methode propre n'etait meme pas proxifiee (« 'Carre'
     # was not declared »). 0 sur une reponse juste qui herite au lieu de redefinir.
+    # Bases du code soumis seulement : une base inconnue (`std::vector`, un nom répété) ne
+    # déclare rien que l'extraction sache lire.
+    all_bases = {klass: [(b, virtual) for b, virtual in found if b in apis]
+                 for klass, found in all_bases.items()}
+    lookups = {}
+    cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
     merged = inherit_instance_methods(apis, parents, hiding)
     # Héritage MULTIPLE : un nom hérité de deux bases (`A::id` et `B::id`) est ambigu pour le
     # compilateur — l'appel `->id()` du serveur faisait refuser tout le programme, même si le
     # harnais ne s'en sert pas. Il n'est pas proxifié.
-    cpp_drop_ambiguous(merged, apis, all_bases, hiding)
+    cpp_drop_ambiguous(merged, apis, all_bases, hiding, lookups)
     # Constructeurs qu'une DÉRIVÉE reprend de sa base du code soumis par `using Base::Base;`
     # (ceux, publics, que la base déclare), le long des chaînes de dérivation.
     # 0 sur une réponse juste sinon : « 'Carre' was not declared ».
@@ -5187,14 +5254,15 @@ def cpp_inherit_constructors(apis, bases, inheriting_ctors):
                             % MAX_INHERITED_METHODS)
 
 
-def cpp_base_list(clause, is_struct):
+def cpp_base_list(clause, is_struct, with_virtual=False):
     """Bases d'une clause d'héritage C++ → [(nom, publique)], dans l'ordre. PURE (testée).
 
     `clause` : le texte entre le nom de la classe et l'accolade de son corps (` final : public
     A, B`). Découpée aux virgules de premier niveau : celles d'une base générique (`Paire<int,
     int>`) n'en séparent pas deux. Une base est publique si elle l'est écrite, ou si elle n'a pas
     d'accès écrit dans une `struct` (l'héritage d'une `class` est privé par défaut). Un nom
-    qualifié (`ns::A`) donne son premier mot, que l'extraction ne connaît pas : sans effet."""
+    qualifié (`ns::A`) donne son premier mot, que l'extraction ne connaît pas : sans effet.
+    `with_virtual` : [(nom, publique, virtuelle)] — `virtual` écrit avant ou après l'accès."""
     opened = re.match(r"\s*(?:final\s*)?:", clause or "")
     if not opened:
         return []
@@ -5213,48 +5281,194 @@ def cpp_base_list(clause, is_struct):
     for piece in pieces:
         hit = CPP_BASE_SPEC.match(piece.strip())
         if hit:
-            result.append((hit.group(2),
-                           hit.group(1) == "public" or (hit.group(1) is None and is_struct)))
+            public = hit.group(1) == "public" or (hit.group(1) is None and is_struct)
+            if with_virtual:
+                virtual = bool(re.match(r"\s*(?:(?:public|protected|private)\s+)?virtual\b",
+                                        piece))
+                result.append((hit.group(2), public, virtual))
+            else:
+                result.append((hit.group(2), public))
     return result
 
 
-def cpp_name_origins(klass, ident, all_bases, hiding):
-    """Classes du code soumis qui DÉCLARENT `ident` et que la recherche de nom atteint depuis les
-    bases de `klass` (toutes, tout accès : l'accès ne compte pas pour l'ambiguïté). PURE
-    (testée). Une classe qui déclare le nom arrête la recherche sur sa branche (masquage) ; une
-    même classe atteinte par deux chemins (losange) ne compte qu'une fois. Parcours borné à
-    MAX_ANCESTORS classes, comme l'héritage lui-même."""
-    origins, visited = set(), set()
-    queue = collections.deque(all_bases.get(klass, ()))
-    while queue and len(visited) <= MAX_ANCESTORS:
-        base = queue.popleft()
-        if base in visited or base == klass:
-            continue
-        visited.add(base)
-        if ident in hiding.get(base, ()):
-            origins.add(base)
+# Au plus autant de sous-objets distincts suivis par recherche de nom (cpp_name_origins) : au-delà,
+# le nom est tenu pour ambigu (non relayé). Un code réel en a un ou deux.
+MAX_LOOKUP_SOURCES = 8
+
+
+def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
+    """Sous-objets qui DÉCLARENT `ident` et que la recherche de nom C++ atteint depuis les bases
+    de `klass` (toutes, tout accès : l'accès ne compte pas pour l'ambiguïté) → liste triée de
+    (classe déclarante, base virtuelle qui la contient ou None), une entrée par sous-objet
+    distinct. PURE (testée) ; le nom est AMBIGU dès que la liste a plus d'une entrée.
+
+    `all_bases` : classe → [(base, virtuelle)], sans doublon ; `hiding` : classe → noms qu'elle
+    déclare (méthodes et `using Base::nom;`). Une classe qui déclare le nom arrête la recherche
+    sur sa branche (masquage). Une même classe atteinte par deux chemins NON virtuels est deux
+    sous-objets — losange `D : B, C` sur `A` sans `virtual` : `d.f()` est ambigu pour g++, comme
+    deux bases distinctes ; par des chemins `virtual`, elle n'en est qu'un (sous-objet partagé).
+    Domination : la déclaration d'une base virtuelle est écartée si une autre déclaration trouvée
+    est dans une classe qui a cette base virtuelle pour ancêtre (`B : virtual A` redéfinit `f` :
+    `D : B, C` appelle `B::f`).
+
+    `lookups` : mémo (classe, nom) → résultat, partagé entre les appels d'une même extraction ;
+    chaque classe n'est ainsi résolue qu'une fois par nom, sur ses bases une seule fois chacune.
+    Bornes : au plus MAX_ANCESTORS niveaux et MAX_ANCESTORS bases directes par classe, au plus
+    MAX_LOOKUP_SOURCES sous-objets ; au-delà (ou sur un cycle, impossible en C++ compilé), le
+    nom est tenu pour ambigu — deux entrées rendues — et n'est pas relayé."""
+    memo = {} if lookups is None else lookups
+    on_path = set()
+    ambiguous = [(klass, None), (klass, None)]
+
+    def has_virtual_base(holder, virtual_base):
+        # `virtual_base` est-elle une base VIRTUELLE de `holder` (à toute profondeur) ? Parcours
+        # borné à MAX_ANCESTORS classes.
+        seen, queue = {holder}, collections.deque([holder])
+        while queue:
+            for b, virtual in all_bases.get(queue.popleft(), ()):
+                if virtual and b == virtual_base:
+                    return True
+                if b not in seen and len(seen) <= MAX_ANCESTORS:
+                    seen.add(b)
+                    queue.append(b)
+        return False
+
+    def merge(bases, depth):
+        if len(bases) > MAX_ANCESTORS:
+            return None
+        sources = {}
+        for b, virtual in bases:
+            found = lookup(b, depth + 1)
+            if found is None:
+                return None
+            for (owner, shared), count in found.items():
+                if shared is None and virtual:
+                    shared = b
+                key = (owner, shared)
+                # Hors base virtuelle, deux chemins sont deux sous-objets : les nombres
+                # s'ajoutent (bornés à 2, assez pour conclure) ; dans une base virtuelle, le
+                # sous-objet est le même.
+                sources[key] = (min(2, sources.get(key, 0) + count) if shared is None
+                                else max(sources.get(key, 0), count))
+        if len(sources) > 1:
+            for key in [k for k in sources if k[1] is not None]:
+                if any(other != key and has_virtual_base(other[0], key[1]) for other in sources):
+                    del sources[key]
+        return sources if len(sources) <= MAX_LOOKUP_SOURCES else None
+
+    def lookup(name, depth):
+        if (name, ident) in memo:
+            return memo[(name, ident)]
+        if name in on_path or depth > MAX_ANCESTORS:
+            return None
+        if ident in hiding.get(name, ()):
+            found = {(name, None): 1}
         else:
-            queue.extend(all_bases.get(base, ()))
-    return origins
+            on_path.add(name)
+            found = merge(all_bases.get(name, ()), depth)
+            on_path.discard(name)
+        memo[(name, ident)] = found
+        return found
+
+    on_path.add(klass)
+    sources = merge(all_bases.get(klass, ()), 0)
+    if sources is None:
+        return ambiguous
+    return sorted(((owner, shared) for (owner, shared), count in sources.items()
+                   for _ in range(count)), key=lambda k: (k[0], k[1] or ""))
 
 
-def cpp_drop_ambiguous(merged, apis, all_bases, hiding):
+def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
+    """Ajoute (EN PLACE) aux méthodes de chaque classe celles qu'un `using Base::nom;` PUBLIC y
+    amène. PURE quant au reste (testée).
+
+    `using A::id;` déclare `id` dans la classe : `c.id()` appelle les `id` publics de A (les siens
+    ou ceux que la recherche trouve depuis A), même si A est une base privée, et une autre base
+    qui déclare `id` ne rend plus l'appel ambigu (revue #246). Les surcharges que la classe
+    déclare elle-même l'emportent (même nom, mêmes types). Chaque classe est résolue une fois,
+    ses bases désignées d'abord ; un nom ambigu depuis la base désignée (le `using` ne compile
+    pas) ou une base inconnue n'amènent rien."""
+    if not any(usings.values()):
+        return
+    memo = {} if lookups is None else lookups
+    done, in_progress = set(), set()
+    by_name = {}          # classe résolue -> nom -> ses méthodes : un `using` ne lit que les siennes
+
+    def methods_named(owner, ident):
+        if owner not in by_name:
+            index = by_name[owner] = {}
+            for method in apis[owner][1]:
+                index.setdefault(method[1], []).append(method)
+        return by_name[owner].get(ident, ())
+
+    def resolve(klass):
+        if klass in done or klass in in_progress or klass not in apis:
+            return
+        in_progress.add(klass)
+        own = apis[klass][1]
+        present = {(m[1], tuple(m[2])) for m in own}
+        for designated, ident in usings.get(klass, ()):
+            if designated not in apis:
+                continue
+            if ident in hiding.get(designated, ()):
+                owners = [(designated, None)]
+            else:
+                owners = cpp_name_origins(designated, ident, all_bases, hiding, memo)
+            if len(owners) != 1:
+                continue
+            resolve(owners[0][0])
+            if owners[0][0] in in_progress:
+                continue
+            for method in methods_named(owners[0][0], ident):
+                key = (method[1], tuple(method[2]))
+                if key not in present:
+                    present.add(key)
+                    own.append(method)
+        in_progress.discard(klass)
+        done.add(klass)
+
+    for klass in list(apis):
+        resolve(klass)
+
+
+def cpp_drop_ambiguous(merged, apis, all_bases, hiding, lookups=None):
     """Retire (EN PLACE) de `merged` les méthodes héritées dont le nom est AMBIGU en héritage
-    multiple : déclaré par deux bases distinctes, sans redéfinition dans la classe. PURE quant
-    au reste (testée). Le serveur appelle `->id()` pour chaque méthode proxifiée, et l'appel
-    ambigu faisait refuser tout le programme de l'étudiant, que le harnais s'en serve ou non.
-    Sans héritage multiple dans le code soumis, rien n'est parcouru."""
+    multiple (cpp_name_origins : deux sous-objets distincts le déclarent), sans redéclaration
+    dans la classe. PURE quant au reste (testée). Le serveur appelle `->id()` pour chaque méthode
+    proxifiée, et l'appel ambigu faisait refuser tout le programme de l'étudiant, que le harnais
+    s'en serve ou non. Un nom trouvé dans UNE classe ne garde que les signatures qu'elle déclare :
+    une surcharge d'une base qu'elle domine ne s'appelle pas sur la dérivée. Sans héritage
+    multiple dans le code soumis, rien n'est parcouru."""
     if not any(len(found) > 1 for found in all_bases.values()):
         return
+    memo = {} if lookups is None else lookups
+    signatures = {}       # classe -> nom -> types de ses méthodes, indexés une fois par classe
+
+    def signatures_of(owner):
+        if owner not in signatures:
+            index = signatures[owner] = {}
+            for m in apis[owner][1]:
+                index.setdefault(m[1], set()).add(tuple(m[2]))
+        return signatures[owner]
+
     for klass, methods in merged.items():
         own = {m[1] for m in apis[klass][1]} | set(hiding.get(klass, ()))
-        ambiguous = {}
+        allowed = {}
         kept = []
         for method in methods:
             ident = method[1]
-            if ident not in own and ident not in ambiguous:
-                ambiguous[ident] = len(cpp_name_origins(klass, ident, all_bases, hiding)) > 1
-            if ident in own or not ambiguous[ident]:
+            if ident in own:
+                kept.append(method)
+                continue
+            if ident not in allowed:
+                owners = cpp_name_origins(klass, ident, all_bases, hiding, memo)
+                if len(owners) > 1:
+                    allowed[ident] = set()
+                elif owners and owners[0][0] in apis:
+                    allowed[ident] = signatures_of(owners[0][0]).get(ident, set())
+                else:
+                    allowed[ident] = None
+            if allowed[ident] is None or tuple(method[2]) in allowed[ident]:
                 kept.append(method)
         merged[klass] = kept
 
@@ -5268,23 +5482,57 @@ CPP_USING_DECLARATION = re.compile(r"^[ \t]*using\s+(?:::\s*)?(\w+(?:\s*::\s*\w+
 CPP_NAMED_NAMESPACE = re.compile(r"\bnamespace\s+(\w+(?:\s*::\s*\w+)*)\s*\{")
 
 
-def cpp_namespace_blocks(source):
+def cpp_namespace_blocks(source, wanted=None):
     """Corps des espaces de noms NOMMÉS → [(nom complet, début, fin)], dans l'ordre. PURE (testée).
 
     Le nom complet suit l'imbrication : `namespace a { namespace b {` et `namespace a::b {` donnent
-    tous deux `a::b`. Un espace de noms rouvert donne un bloc par ouverture."""
+    tous deux `a::b`. Un espace de noms rouvert donne un bloc par ouverture. `wanted` (noms
+    complets) : seulement les blocs de ces noms.
+
+    Les noms ne sont pas recopiés de niveau en niveau : chaque bloc désigne un nœud d'un arbre
+    (parent, mot), et un nom complet n'est reconstruit que s'il est demandé. Recopié à chaque
+    niveau, `namespace a{` imbriqué 8 000 fois construisait 8 000 noms de 16 000 caractères en
+    moyenne — 103 Mo et 0,8 s par cas, avant toute compilation (revue #246)."""
     src_text = source or ""
-    blocks, stack = [], []
+    nodes = {}            # (nœud parent, mot) -> nœud ; 0 est la racine
+    chain = [None]        # nœud -> (nœud parent, mot)
+    placed, stack = [], []
     for hit in CPP_NAMED_NAMESPACE.finditer(src_text):
         begin = hit.end() - 1
         finish = block_end(src_text, begin)
         while stack and stack[-1][0] <= hit.start():
             stack.pop()
-        name = re.sub(r"\s+", "", hit.group(1))
-        full = (stack[-1][1] + "::" + name) if stack else name
-        blocks.append((full, begin, finish))
-        stack.append((finish, full))
-    return blocks
+        node = stack[-1][1] if stack else 0
+        for word in re.sub(r"\s+", "", hit.group(1)).split("::"):
+            child = nodes.get((node, word))
+            if child is None:
+                child = nodes[(node, word)] = len(chain)
+                chain.append((node, word))
+            node = child
+        placed.append((node, begin, finish))
+        stack.append((finish, node))
+    if wanted is None:
+        names = {}
+        for node, _begin, _finish in placed:
+            if node not in names:
+                words = []
+                current = node
+                while current:
+                    current, word = chain[current]
+                    words.append(word)
+                names[node] = "::".join(reversed(words))
+    else:
+        # Nom demandé → son nœud, mot à mot depuis la racine : coût de la longueur du nom.
+        names = {}
+        for full in wanted:
+            node = 0
+            for word in full.split("::"):
+                node = nodes.get((node, word))
+                if node is None:
+                    break
+            if node:
+                names[node] = full
+    return [(names[node], begin, finish) for node, begin, finish in placed if node in names]
 
 
 def cpp_namespace_imports(source, method_list=(), obj_list=()):
@@ -5316,7 +5564,7 @@ def cpp_namespace_imports(source, method_list=(), obj_list=()):
         return [], [], {}
     # Blocs indexés par nom complet : comparer chaque `using` à chaque bloc coûtait leur produit.
     blocks = {}
-    for full, begin, finish in cpp_namespace_blocks(src_text):
+    for full, begin, finish in cpp_namespace_blocks(src_text, {space for space, _ in imports}):
         blocks.setdefault(full, []).append((begin, finish))
     seen_methods = {(m[1], tuple(m[2])) for m in method_list}
     seen_classes = {o[0] for o in obj_list}
@@ -6244,7 +6492,7 @@ RUST_TRAIT = re.compile(r"^[ \t]*(?:pub(?:\([^)\n]{0,80}\))?\s+)?trait\s+(\w+)[^
 def rust_impl_blocks(source):
     """Blocs `impl` et leurs fonctions DIRECTES → [(type, [(nom, params, retour)])], dans l'ordre
     du texte. FONCTION PURE (testee). Cf. _rust_impl_entries, qui garde aussi le trait."""
-    return [(typ, functions) for typ, _, functions in _rust_impl_entries(source)]
+    return [(typ, functions) for typ, _, functions, _ in _rust_impl_entries(source)]
 
 
 def _rust_trait_name(path):
@@ -6253,8 +6501,10 @@ def _rust_trait_name(path):
 
 
 def _rust_impl_entries(source):
-    """Blocs `impl` → [(type, chemin du trait ou None, [(nom, params, retour)])], dans l'ordre
-    du texte. FONCTION PURE (testee).
+    """Blocs `impl` → [(type, chemin du trait ou None, [(nom, params, retour)], relayable)], dans
+    l'ordre du texte. FONCTION PURE (testee). `relayable` est faux pour un `impl` de trait que le
+    serveur ne peut pas mettre en portée (cf. _rust_trait_resolutions) : ses méthodes n'y sont
+    pas appelables.
 
     Une fonction imbriquee dans une methode n'est pas une methode du type : elle est ecartee par
     son niveau d'accolades, comme pour les fonctions libres.
@@ -6294,6 +6544,7 @@ def _rust_impl_entries(source):
     # inherit_instance_methods), comptée sans regarder le harnais.
     inherited = 0
     rooted = rust_root_names(src_text)
+    resolutions = _rust_trait_resolutions(src_text)
     for impl in RUST_IMPL.finditer(src_text):
         # `impl` de PREMIER NIVEAU seulement, comme les structures (rust_top_level) : celui d'un
         # type de module ou de corps de fonction n'est pas joignable par `crate::Type`.
@@ -6313,8 +6564,108 @@ def _rust_impl_entries(source):
                 "de méthodes par défaut ou d'implémentations." % MAX_INHERITED_METHODS)
         functions += added
         trait = re.sub(r"\s+", "", impl.group("trait")) if impl.group("trait") else None
-        blocks.append((impl.group("type"), trait, functions))
+        relayable = trait is None or resolutions[impl.start("kw")][1]
+        blocks.append((impl.group("type"), trait, functions, relayable))
     return blocks
+
+
+def _rust_module_paths(src_text, depths, positions):
+    """Chemin des modules (`mod a { mod b {` → ("a", "b")) qui contiennent chaque position, si
+    elle est DIRECTEMENT dans ces modules (pas dans un corps de fonction) ; None sinon. PURE.
+
+    Un seul balayage dans l'ordre du texte, avec une pile de modules ouverts : chercher les
+    modules englobants de chaque position serait quadratique sur des milliers de `mod`."""
+    events = [(m.end() - 1, 0, m) for m in RUST_MOD.finditer(src_text)]
+    events += [(pos, 1, None) for pos in positions]
+    events.sort(key=lambda e: (e[0], e[1]))
+    stack = []                             # (fin du bloc, nom)
+    paths = {}
+    for pos, kind, mod in events:
+        while stack and stack[-1][0] < pos:
+            stack.pop()
+        if kind == 0:
+            stack.append((block_end(src_text, pos), mod.group(1)))
+        else:
+            path = tuple(name for _, name in stack)
+            paths[pos] = path if depths[pos] == len(path) else None
+    return paths
+
+
+def _rust_trait_resolutions(src_text):
+    """Pour chaque `impl Trait for Type` (clé : position du mot `impl`) → (chemin à importer
+    depuis la racine ou None, méthodes relayables). FONCTION PURE (testée via
+    rust_implemented_traits et rust_object_api).
+
+    Le serveur vit dans un module à part : une méthode de trait ne s'y appelle que si le trait
+    y est en portée, donc importable par `use crate::<chemin> as _;`. Une seule décision pour
+    l'import ET pour le relais (revue #246) : `impl super::Norme for P` dans `mod geo` était
+    relayé sans être importé, et le serveur entier était refusé par rustc (E0599) — même pour
+    un harnais qui n'appelait qu'une méthode inhérente. Désormais :
+    - un chemin relatif (`self::`, `super::`, ou un nom/chemin écrit dans un module) est résolu
+      depuis le module de l'`impl`, et importé si le trait y est déclaré et visible de la racine
+      (`pub`, modules intermédiaires `pub`) ;
+    - restent les règles d'avant (nom de premier niveau, nom amené par `use`, `crate::…`) ;
+    - un trait du code soumis qui n'est pas importable (privé dans son module, chemin `self::`
+      ou `super::` qui ne se résout pas) : ses méthodes ne sont PAS relayées, le reste du type
+      l'est ;
+    - un trait étranger nommé seul (`From`, `Default`, du prélude) : pas d'import, relais comme
+      avant (il est en portée partout)."""
+    depths, _ = _closings(src_text)
+    impls = [m for m in RUST_IMPL.finditer(src_text) if m.group("trait")]
+    traits = list(RUST_TRAIT.finditer(src_text))
+    mods = list(RUST_MOD.finditer(src_text))
+    paths = _rust_module_paths(src_text, depths, [m.start("kw") for m in impls]
+                               + [t.start(1) for t in traits] + [m.start(1) for m in mods])
+    top_level = {t.group(1) for t in traits if depths[t.start(1)] == 0}
+    local_names = {t.group(1) for t in traits}
+    modules = {m.group(1) for m in mods if depths[m.start(1)] == 0}
+    rooted = rust_root_names(src_text)
+    def public(match):
+        return re.match(r"\s*(?:#\[[^\]\n]*\][ \t]*)*pub\b", match.group(0)) is not None
+    declared = {}                          # chemin absolu du trait -> visible de la racine
+    for t in traits:
+        where = paths.get(t.start(1))
+        if where is not None:
+            declared[where + (t.group(1),)] = public(t) or not where
+    public_mods = {paths[m.start(1)] + (m.group(1),) for m in mods
+                   if paths.get(m.start(1)) is not None and public(m)}
+    def visible(segments):
+        if not declared.get(segments, False):
+            return False
+        return all(segments[:k] in public_mods for k in range(2, len(segments)))
+    resolutions = {}
+    for impl in impls:
+        path = impl.group("trait")
+        where = paths.get(impl.start("kw"))
+        at_root = depths[impl.start("kw")] == 0
+        relative = path.startswith(("self::", "super::"))
+        found = None
+        if path.startswith("::"):
+            pass                           # chemin externe : jamais importé
+        elif path.startswith("crate::"):
+            found = path[len("crate::"):]
+        else:
+            segments = path.split("::")
+            base = list(where) if where is not None else None
+            while base is not None and segments and segments[0] in ("self", "super"):
+                if segments.pop(0) == "super":
+                    base = base[:-1] if base else None
+            if base is not None and visible(tuple(base + segments)):
+                found = "::".join(base + segments)
+            elif at_root:
+                rest = path[len("self::"):] if path.startswith("self::") else path
+                head, sep, _ = rest.partition("::")
+                if (head in top_level or head in rooted) if not sep else (head in modules or head in rooted):
+                    found = rest
+            elif base == [] and len(segments) == 1 and segments[0] in (top_level | rooted):
+                found = segments[0]    # `super::Norme` d'un module de premier niveau
+            elif not relative and path in top_level:
+                # `impl` d'un module (type réexporté) qui nomme seul un trait de premier niveau :
+                # importé comme avant (le module l'a amené par `use super::Forme;`).
+                found = path
+        local = relative or _rust_trait_name(path) in local_names
+        resolutions[impl.start("kw")] = (found, found is not None or not local)
+    return resolutions
 
 
 def rust_implemented_traits(source):
@@ -6328,34 +6679,13 @@ def rust_implemented_traits(source):
       importé, et `p.norme()` faisait refuser le serveur (E0599) sur une réponse juste ;
     - chemin (`impl formes::Norme for P`) dont le premier segment est un module de premier niveau
       ou un nom amené à la racine (`use std::fmt;` puis `fmt::Display`) ;
-    - chemin absolu `crate::…`, d'où qu'il soit écrit. `self::` au premier niveau vaut `crate::`.
-    Un chemin externe (`::std::…`) ou relatif à un module n'est pas importé : ses méthodes ne
-    sont pas relayables de toute façon, ou le trait n'est pas nommable depuis la racine."""
-    src_text = source or ""
-    depths, _ = _closings(src_text)
-    top_level = {t.group(1) for t in RUST_TRAIT.finditer(src_text) if depths[t.start(1)] == 0}
-    modules = {m.group(1) for m in RUST_MOD.finditer(src_text) if depths[m.start(1)] == 0}
-    rooted = rust_root_names(src_text)
-    paths = set()
-    for impl in RUST_IMPL.finditer(src_text):
-        if not impl.group("trait"):
-            continue
-        path = impl.group("trait")
-        if path.startswith("crate::"):
-            paths.add(path[len("crate::"):])
-            continue
-        if depths[impl.start("kw")] != 0:
-            # `impl` d'un module (type réexporté) : comme avant, seul un trait de premier niveau
-            # nommé seul est importé ; un chemin y serait relatif au module.
-            if path in top_level:
-                paths.add(path)
-            continue
-        if path.startswith("self::"):
-            path = path[len("self::"):]
-        head, sep, _ = path.partition("::")
-        if (head in top_level or head in rooted) if not sep else (head in modules or head in rooted):
-            paths.add(path)
-    return sorted(paths)
+    - chemin absolu `crate::…`, d'où qu'il soit écrit. `self::` au premier niveau vaut `crate::` ;
+    - chemin relatif à un module (`impl super::Norme for P` ou `impl self::T for P` dans
+      `mod geo`), résolu depuis ce module (cf. _rust_trait_resolutions, qui décide aussi du
+      relais de leurs méthodes).
+    Un chemin externe (`::std::…`) n'est pas importé."""
+    resolved = _rust_trait_resolutions(source or "")
+    return sorted({found for found, _ in resolved.values() if found})
 
 
 def rust_ambiguous_methods(source):
@@ -6370,18 +6700,40 @@ def rust_ambiguous_methods(source):
     return _rust_ambiguous(_rust_impl_entries(source))
 
 
-def _rust_ambiguous(entries):
-    """Cf. rust_ambiguous_methods, sur des blocs déjà lus (_rust_impl_entries). PURE."""
+def _rust_trait_collisions(entries):
+    """(méthodes AMBIGUËS [(type, nom, [traits distincts])], méthodes d'un même trait implémenté
+    plusieurs fois {(type, nom)}) sur des blocs déjà lus (_rust_impl_entries). PURE (testée).
+
+    Seuls les `impl` relayables comptent : un trait que le serveur ne met pas en portée n'y rend
+    rien ambigu. Revue #246 : `impl From<i32> for P` et `impl From<f64> for P` comptaient pour
+    deux traits (`From`, `From`), et le cas était refusé « méthode ambiguë » à tort. Un même
+    trait générique implémenté plusieurs fois n'est pas une ambiguïté E0034 entre traits, mais
+    `P::from(x)` ne se relaie pas sans annotation de type : la méthode est seulement écartée."""
     inherent = {}                          # type -> noms des fonctions inhérentes
     from_traits = {}                       # (type, nom) -> chemins des traits, ordre du texte
-    for typ, trait, functions in entries:
+    for typ, trait, functions, relayable in entries:
+        if not relayable:
+            continue
         for ident, _, _ in functions:
             if trait is None:
                 inherent.setdefault(typ, set()).add(ident)
             else:
                 from_traits.setdefault((typ, ident), []).append(trait)
-    return [(typ, ident, traits) for (typ, ident), traits in from_traits.items()
-            if len(traits) > 1 and ident not in inherent.get(typ, ())]
+    ambiguous, repeated = [], set()
+    for (typ, ident), traits in from_traits.items():
+        if len(traits) < 2 or ident in inherent.get(typ, ()):
+            continue
+        distinct = list(dict.fromkeys(traits))
+        if len(distinct) > 1:
+            ambiguous.append((typ, ident, distinct))
+        else:
+            repeated.add((typ, ident))
+    return ambiguous, repeated
+
+
+def _rust_ambiguous(entries):
+    """Cf. rust_ambiguous_methods, sur des blocs déjà lus (_rust_impl_entries). PURE."""
+    return _rust_trait_collisions(entries)[0]
 
 
 def check_rust_ambiguous_calls(source, harness):
@@ -6390,9 +6742,15 @@ def check_rust_ambiguous_calls(source, harness):
 
     Non relayée, elle manquerait au bouchon et le cas sortirait « Le harnais ne compile pas »,
     sans dire pourquoi. Un harnais qui ne l'appelle pas est noté normalement. Appel par point
-    (`p.m(`) ou par chemin (`<P as A>::m(`, `A::m(`) : aucun des deux n'existe dans le bouchon."""
+    (`p.m(`) ou par chemin sur le type ou l'un des traits (`<P as A>::m(`, `A::m(`, `P::m(`) :
+    aucun n'existe dans le bouchon. Cherché dans le harnais BLANCHI (sans commentaires ni
+    chaînes), et un chemin sur un AUTRE type (`String::from("a")`) ne compte pas (revue #246 :
+    il faisait refuser à tort)."""
+    code = blank_code(harness or "", rust=True)
     for typ, ident, traits in rust_ambiguous_methods(source):
-        if re.search(r"(?:\.|::)\s*%s\s*\(" % re.escape(ident), harness or ""):
+        owners = "|".join(re.escape(n) for n in [typ] + [_rust_trait_name(t) for t in traits])
+        pattern = r"(?:\.|(?:\b(?:%s)\s*|>)::)\s*%s\s*\(" % (owners, re.escape(ident))
+        if re.search(pattern, code):
             raise SubmissionRefused(
                 "Méthode ambiguë : `%s` de `%s` est déclarée par plusieurs traits implémentés "
                 "par ce type (%s). En Rust, l'appel `objet.%s()` est alors refusé (E0034) et la "
@@ -6400,7 +6758,6 @@ def check_rust_ambiguous_calls(source, harness):
                 "méthode un nom distinct dans chaque trait, ou définissez-la directement dans "
                 "un `impl %s { … }`." % (ident, typ, ", ".join("`%s`" % t for t in traits),
                                           ident, typ))
-
 
 
 def rust_send_args(types):
@@ -6492,9 +6849,13 @@ def rust_object_api(source):
     entries = _rust_impl_entries(src_text)
     # Méthode de deux traits à la fois (E0034 sur `objet.m()`) : non relayée, cf.
     # rust_ambiguous_methods. Le reste du type l'est, la réponse reste notable.
-    ambiguous = {(typ, ident) for typ, ident, _ in _rust_ambiguous(entries)}
-    for typ, _, functions in entries:
-        if typ not in structs:
+    # Méthode d'un trait implémenté plusieurs fois (`From<i32>`, `From<f64>`) : écartée aussi.
+    # Trait que le serveur ne peut pas mettre en portée : ses méthodes ne sont pas relayées
+    # (cf. _rust_trait_resolutions), elles y feraient refuser tout le serveur (E0599).
+    collisions, repeated = _rust_trait_collisions(entries)
+    ambiguous = {(typ, ident) for typ, ident, _ in collisions} | repeated
+    for typ, _, functions, relayable in entries:
+        if typ not in structs or not relayable:
             continue
         # Plusieurs blocs `impl` pour le meme type se CUMULENT : le constructeur d'un premier
         # bloc etait perdu quand les methodes venaient d'un second.
@@ -7287,6 +7648,10 @@ public static class MooditRpc {
 }
 
 public class %s {
+    // Bouchon toujours CLASSE, même pour une `struct` soumise (revue #246) : sémantique de
+    // RÉFÉRENCE. Dans le harnais, `var b = a;` partage la poignée au lieu de copier la valeur, et
+    // `Equals` compare les bouchons, pas les champs : un harnais ne doit tester ni la copie d'une
+    // struct ni son égalité de valeur (limite assumée, cf. docker/runners/README.md).
     // Pas de constructeur « à poignée » : personne ne l'appelait, et avec un constructeur du
     // code soumis prenant un seul int — `new Compteur(0)`, l'idiome le plus courant — les deux
     // signatures devenaient identiques. C# n'autorise pas la surcharge par accessibilité : le
@@ -8961,10 +9326,13 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     # Source NETTOYEE : commentaires et etiquettes `json:"x"` effaces, comme pour les
     # signatures — lue brute, une etiquette faisait perdre toute la structure.
     field_list = go_capture_fields(extraction)
+    harness = harness_rpc_body(case_dir) or ""
+    # Avant « Aucune fonction exploitable » : une pile sans constructeur est souvent le seul type
+    # du code soumis, et ce message-là ne disait pas quoi écrire.
+    check_go_uncapturable_types(extraction, harness)
     if not (method_list or obj_list):
         return None, ("Aucune fonction exploitable dans le code soumis (types acceptés : int, "
                       "int64, float64, bool, string).")
-    harness = harness_rpc_body(case_dir) or ""
     # Les bouchons du noteur portent le nom exact des fonctions soumises, au niveau du paquet :
     # une `func max(a, b int) int` soumise y masquait la fonction INTEGREE `max` du harnais.
     # Meme chose pour les NOMS DE TYPE et les CONSTRUCTEURS de l'API objet, eux aussi declares

@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import time
+import tracemalloc
 import re
 import shutil
 import stat
@@ -2556,6 +2557,178 @@ class CoverageRustTest(unittest.TestCase):
             self.assertLess(time.perf_counter() - begin, 10.0, chunk)
 
 
+class CoverageRound59Test(unittest.TestCase):
+    """Cinquante-neuvième tour de revue (#246) : Rust (trait d'un module, `From` répété), Go
+    (pile sans constructeur) et C# (contrainte générique `where`)."""
+
+    NORME = ("pub trait Norme { fn norme(&self) -> i32; }\n"
+             "mod geo {\n    pub struct P { pub x: i32 }\n"
+             "    impl P {\n        pub fn new(x: i32) -> Self { P { x } }\n"
+             "        pub fn double(&self) -> i32 { self.x * 2 }\n    }\n"
+             "    impl super::Norme for P { fn norme(&self) -> i32 { self.x } }\n}\n"
+             "use geo::P;\n")
+
+    def methods(self, src):
+        return {t: {m[1] for m in ms} for t, _, ms in supervisor.rust_object_api(src)}
+
+    def test_rust_super_trait_in_a_module_is_imported(self):
+        # Régression : relayée sans être importée, `norme` faisait refuser tout le serveur
+        # (E0599), même pour `P::new(3).double() == 6`.
+        self.assertEqual(["Norme"], supervisor.rust_implemented_traits(self.NORME))
+        self.assertEqual({"P": {"double", "norme"}}, self.methods(self.NORME))
+        server = supervisor.rust_server_source([], self.NORME, supervisor.rust_object_api(self.NORME))
+        self.assertIn("use crate::Norme as _;", server)
+
+    def test_rust_self_and_super_paths_resolved_from_the_module(self):
+        src = self.NORME.replace(
+            "}\nuse geo::P;",
+            "    pub trait Local { fn loc(&self) -> i32; }\n"
+            "    impl self::Local for P { fn loc(&self) -> i32 { 1 } }\n"
+            "    pub mod outils {\n        pub trait Outil { fn outil(&self) -> i32; }\n    }\n"
+            "    impl self::outils::Outil for P { fn outil(&self) -> i32 { 2 } }\n"
+            "}\nmod m {\n    pub trait T { fn t(&self) -> i32; }\n}\nuse geo::P;")
+        src = src.replace("impl super::Norme for P { fn norme(&self) -> i32 { self.x } }",
+                          "impl super::Norme for P { fn norme(&self) -> i32 { self.x } }\n"
+                          "    impl super::m::T for P { fn t(&self) -> i32 { 3 } }")
+        self.assertEqual(["Norme", "geo::Local", "geo::outils::Outil", "m::T"],
+                         supervisor.rust_implemented_traits(src))
+        self.assertEqual({"P": {"double", "norme", "loc", "outil", "t"}}, self.methods(src))
+        server = supervisor.rust_server_source([], src, supervisor.rust_object_api(src))
+        for path in ("Norme", "geo::Local", "geo::outils::Outil", "m::T"):
+            self.assertIn("use crate::%s as _;" % path, server)
+
+    def test_rust_trait_not_importable_is_not_relayed(self):
+        # Trait PRIVÉ du module, module intermédiaire privé, `super::` qui ne se résout pas :
+        # pas d'import possible depuis le serveur, donc pas de relais (E0599 sinon) ; les
+        # méthodes inhérentes restent relayées.
+        src = self.NORME.replace(
+            "}\nuse geo::P;",
+            "    trait Prive { fn prive(&self) -> i32; }\n"
+            "    impl self::Prive for P { fn prive(&self) -> i32 { 1 } }\n"
+            "    mod cache {\n        pub trait C { fn cache(&self) -> i32; }\n    }\n"
+            "    impl self::cache::C for P { fn cache(&self) -> i32 { 2 } }\n"
+            "    impl super::Absent for P { fn absent(&self) -> i32 { 3 } }\n"
+            "}\nuse geo::P;")
+        self.assertEqual(["Norme"], supervisor.rust_implemented_traits(src))
+        self.assertEqual({"P": {"double", "norme"}}, self.methods(src))
+        # Un trait étranger nommé seul (prélude) reste relayé sans import, comme avant.
+        prelude = ("pub struct Q { x: i32 }\nimpl Default for Q { fn default() -> Self { Q { x: 0 } } }\n"
+                   "impl Q { pub fn x(&self) -> i32 { self.x } }\n")
+        self.assertEqual([], supervisor.rust_implemented_traits(prelude))
+        self.assertEqual([("Q", [("default", [])], [("i32", "x", [])])],
+                         supervisor.rust_object_api(prelude))
+
+    def test_rust_module_paths_stay_linear(self):
+        for chunk in ("mod a { impl self::T for P { } ", "mod a { trait T { } } ",
+                      "mod a { impl super::super::T for P {} } "):
+            begin = time.perf_counter()
+            supervisor.rust_object_api(chunk * 5000)
+            supervisor.rust_implemented_traits(chunk * 5000)
+            self.assertLess(time.perf_counter() - begin, 10.0, chunk)
+
+    FROM = ("pub struct P { x: i32 }\n"
+            "impl P {\n    pub fn new(x: i32) -> Self { P { x } }\n"
+            "    pub fn get(&self) -> i32 { self.x }\n}\n"
+            "impl From<i32> for P { fn from(x: i32) -> Self { P { x } } }\n"
+            "impl From<f64> for P { fn from(x: f64) -> Self { P { x: x as i32 } } }\n")
+
+    def test_rust_same_generic_trait_twice_is_not_ambiguous(self):
+        # `From<i32>` et `From<f64>` : un seul trait, pas une ambiguïté E0034 entre traits.
+        self.assertEqual([], supervisor.rust_ambiguous_methods(self.FROM))
+        # `P::from(x)` ne se relaie pas sans annotation : écartée, sans refus.
+        self.assertEqual([("P", [("new", ["i32"])], [("i32", "get", [])])],
+                         supervisor.rust_object_api(self.FROM))
+        supervisor.check_rust_ambiguous_calls(
+            self.FROM, 'String::from("a").len() as i32 == P::new(1).get()')
+        # Une fois seul, `From` reste un constructeur relayé, comme avant.
+        once = self.FROM.replace(
+            "impl From<f64> for P { fn from(x: f64) -> Self { P { x: x as i32 } } }\n", "")
+        self.assertEqual([("from", ["i32"]), ("new", ["i32"])],
+                         sorted(supervisor.rust_object_api(once)[0][1]))
+
+    def test_rust_ambiguous_call_searched_in_the_blanked_harness_on_the_type(self):
+        src = ("pub trait A { fn m(&self) -> i32; }\npub trait B { fn m(&self) -> i32; }\n"
+               "pub struct P { x: i32 }\nimpl P { pub fn new(x: i32) -> Self { P { x } }\n"
+               "    pub fn s(&self) -> i32 { self.x } }\n"
+               "impl A for P { fn m(&self) -> i32 { 1 } }\nimpl B for P { fn m(&self) -> i32 { 2 } }\n")
+        # Dans une chaîne, un commentaire, ou sur un AUTRE type : pas un appel de `P::m`.
+        for harness in ('let t = ".m()"; P::new(1).s() == 1', "// p.m()\nP::new(1).s() == 1",
+                        "Autre::m(3) == 1 && P::new(1).s() == 1"):
+            supervisor.check_rust_ambiguous_calls(src, harness)
+        for harness in ("P::new(1).m() == 1", "P::m(&P::new(1)) == 1", "A::m(&P::new(1)) == 1",
+                        "<P as B>::m(&P::new(1)) == 2"):
+            with self.assertRaises(supervisor.SubmissionRefused, msg=harness):
+                supervisor.check_rust_ambiguous_calls(src, harness)
+        # Deux traits distincts, dont l'un implémenté deux fois : ambigu, traits nommés une fois.
+        twice = src.replace("pub trait B { fn m(&self) -> i32; }",
+                            "pub trait B<T> { fn m(&self) -> i32; }").replace(
+            "impl B for P { fn m(&self) -> i32 { 2 } }",
+            "impl B<i32> for P { fn m(&self) -> i32 { 2 } }\nimpl B<f64> for P { fn m(&self) -> i32 { 3 } }")
+        self.assertEqual([("P", "m", ["A", "B"])], supervisor.rust_ambiguous_methods(twice))
+
+    PILE = ("package main\n\ntype Pile struct {\n    elems []int\n}\n\n"
+            "func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }\n\n"
+            "func (p Pile) Taille() int { return len(p.elems) }\n")
+
+    def test_go_stack_without_constructor_is_refused_when_named(self):
+        extraction = supervisor.blank_code(self.PILE, backticks=True)
+        self.assertEqual(supervisor.go_object_api(extraction), [])
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.check_go_uncapturable_types(
+                extraction, "p := Pile{}\np.Empiler(3)\nreturn p.Taille() == 1")
+        message = str(refused.exception)
+        for word in ("`Pile`", "`elems []int`", "récepteur pointeur", "func NewPile() *Pile"):
+            self.assertIn(word, message)
+        # Le harnais ne le nomme pas (ou seulement en commentaire, en chaîne) : pas de refus.
+        for harness in ("return true", "// Pile\nreturn true", 'return "Pile" != ""'):
+            supervisor.check_go_uncapturable_types(extraction, harness)
+
+    def test_go_stack_forms_that_stay_notable_are_not_refused(self):
+        harness = "p := Pile{}\nreturn p.Taille() == 0"
+        # Avec un constructeur : poignée, comme avant.
+        with_ctor = self.PILE + "\nfunc NewPile() *Pile { return &Pile{} }\n"
+        supervisor.check_go_uncapturable_types(supervisor.blank_code(with_ctor, backticks=True), harness)
+        # Sans récepteur pointeur : miroitée sans le champ omis (go_capture_fields).
+        values = self.PILE.replace("func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }",
+                                   "func (p Pile) Vide() bool { return len(p.elems) == 0 }")
+        supervisor.check_go_uncapturable_types(supervisor.blank_code(values, backticks=True), harness)
+        # Tous les champs transportables : capture avec relecture des champs.
+        simple = self.PILE.replace("elems []int", "n int").replace(
+            "append(p.elems, x)", "p.n").replace("len(p.elems)", "p.n").replace("p.elems =", "p.n +=")
+        supervisor.check_go_uncapturable_types(supervisor.blank_code(simple, backticks=True), harness)
+
+    def test_go_object_stub_docstring_matches_capture(self):
+        # Structure à champ non transportable SANS récepteur pointeur ni constructeur : miroitée
+        # sans ce champ (la docstring de go_object_stub le dit désormais).
+        values = self.PILE.replace("func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }",
+                                   "func (p Pile) Vide() bool { return len(p.elems) == 0 }")
+        extraction = supervisor.blank_code(values, backticks=True)
+        fields = supervisor.go_capture_fields(extraction)
+        self.assertEqual(fields, {"Pile": []})
+        stub = supervisor.go_object_stub(supervisor.go_object_api(extraction), fields)
+        self.assertIn("type Pile struct {", stub)
+        self.assertNotIn("elems", stub)
+        self.assertIn("miroitée SANS ce", supervisor.go_object_stub.__doc__)
+
+    def test_csharp_generic_constraint_guards(self):
+        # `(?!where\b)` dans CS_CLASS ET CS_STRUCT : `where T : struct where U : class` ne fait
+        # ni une structure ni une classe nommée `where`.
+        src = ("public class Outil<T> where T : struct where U : class {\n"
+               "    public static int F(int x) { return x + 1; }\n}\n"
+               "class Autre<T> where T : class { public static int G(int x) { return x; } }\n")
+        self.assertNotIn("where", supervisor._cs_struct_names(src))
+        self.assertEqual(frozenset(), supervisor._cs_struct_names(src))
+        self.assertEqual([("int", "F", ["int"])], supervisor.cs_class_signatures(src, "Outil"))
+        self.assertEqual([("int", "G", ["int"])], supervisor.cs_class_signatures(src, "Autre"))
+        for static in (True, False):
+            self.assertNotIn("where", supervisor._cs_direct_members(src, static))
+        self.assertIn("Outil", supervisor._cs_direct_members(src, True))
+
+    def test_csharp_struct_stub_documents_reference_semantics(self):
+        stub = supervisor.cs_grader_source([], "return true;", "N", "Point", [[]], [])
+        self.assertIn("sémantique de\n    // RÉFÉRENCE", stub)
+
+
 class IncompleteGradingTest(unittest.TestCase):
     """Une PANNE ne doit jamais devenir une note ; une panne PROVOQUEE ne doit jamais devenir un
     reessai. grading_incomplete tranche entre les deux, et ces quatre cas la verrouillent."""
@@ -2718,9 +2891,11 @@ class CoverageCppJavaTest(unittest.TestCase):
         self.assertEqual([m[1] for m in api["C"]], ["un"])
         self.assertEqual([m[1] for m in api["D"]], ["id", "un"])
         self.assertEqual([m[1] for m in api["E"]], ["un"])
-        # Losange : la même classe atteinte par deux chemins n'est pas une ambiguïté.
-        self.assertEqual(supervisor.cpp_name_origins(
-            "D", "f", {"D": ["L", "R"], "L": ["T"], "R": ["T"]}, {"T": {"f"}}), {"T"})
+        # Losange VIRTUEL : la même classe atteinte par deux chemins n'est qu'un sous-objet ; non
+        # virtuel, elle en est deux, et le nom est ambigu (cf. CoverageCppRound59Test).
+        virtual = {"D": [("L", False), ("R", False)], "L": [("T", True)], "R": [("T", True)]}
+        self.assertEqual(supervisor.cpp_name_origins("D", "f", virtual, {"T": {"f"}}),
+                         [("T", "T")])
 
     # 4. Retour en fin de signature dans une classe.
     def test_trailing_return_method_is_extracted(self):
@@ -2762,6 +2937,156 @@ class CoverageCppJavaTest(unittest.TestCase):
                                            {"D": [("int", "util", ["int"])]})
         self.assertIn("public static int util(int a0)", stub)
         self.assertIn('"D#util(int)"', stub)
+
+
+class CoverageCppRound59Test(unittest.TestCase):
+    """Héritage C++ (revue #246, 59e tour) : `using Base::nom;` en héritage multiple, losanges
+    virtuels et non virtuels, et coût des bases répétées et des espaces de noms imbriqués."""
+
+    NL = chr(10)
+
+    def _api(self, src):
+        return {name: [(m[1], m[2]) for m in methods]
+                for name, _ctors, methods in supervisor.cpp_object_api(src)}
+
+    # 1. `using A::id;` : la recherche s'arrête dans la classe et trouve les `id` de A.
+    def test_using_declaration_resolves_multiple_inheritance(self):
+        src = self.NL.join(["struct A { int id() { return 1; } };",
+                            "struct B { int id() { return 2; } int deux() { return 2; } };",
+                            "struct C : A, B { using A::id; };",
+                            "struct E : C { };", ""])
+        api = self._api(src)
+        self.assertEqual(api["C"], [("id", []), ("deux", [])])
+        # La dérivée hérite le nom résolu par C : pas d'ambiguïté non plus.
+        self.assertEqual(api["E"], [("id", []), ("deux", [])])
+
+    def test_public_using_over_private_base_is_relayed(self):
+        # Idiome `class C : private A { public: using A::id; }` : les `id` de A, toutes
+        # surcharges, s'appellent sur C et sur ses dérivées publiques.
+        src = self.NL.join(["struct A { int id() { return 1; } int id(int x) { return x; } };",
+                            "class C : private A {", "public:", "    using A::id;",
+                            "    int k() { return 0; }", "};",
+                            "struct E : C { };", ""])
+        api = self._api(src)
+        self.assertEqual(api["C"], [("k", []), ("id", []), ("id", ["int"])])
+        self.assertEqual(api["E"], [("k", []), ("id", []), ("id", ["int"])])
+
+    def test_own_overload_and_using_are_both_kept(self):
+        src = self.NL.join(["struct A { int id() { return 1; } int id(int x) { return x; } };",
+                            "struct B { int id() { return 2; } };",
+                            "struct C : A, B { int id(int x) { return -x; } using A::id; };", ""])
+        # La surcharge de C l'emporte sur celle de A (mêmes types) ; B n'est pas consulté.
+        self.assertEqual(self._api(src)["C"], [("id", ["int"]), ("id", [])])
+
+    def test_private_using_hides_without_relaying(self):
+        # `private: using A::id;` déclare `id` privé dans C : `c.id()` ne compile pas, et le
+        # relayer faisait refuser tout le programme par le serveur.
+        src = self.NL.join(["struct A { int id() { return 1; } };",
+                            "struct C : A {", "private:", "    using A::id;", "public:",
+                            "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(src)["C"], [("k", [])])
+
+    def test_using_unknown_or_ambiguous_base_relays_nothing(self):
+        resolve = supervisor.cpp_resolve_usings
+        apis = {"A": ([[]], [("int", "id", [])]), "B": ([[]], [("int", "id", [])]),
+                "M": ([[]], []), "C": ([[]], [])}
+        all_bases = {"M": [("A", False), ("B", False)], "C": [("M", False)]}
+        hiding = {"A": {"id"}, "B": {"id"}, "C": {"id", "x"}}
+        # `using M::id;` alors que `M::id` est ambigu, et `using std::x;` : rien n'est amené.
+        resolve(apis, all_bases, hiding, {"C": [("M", "id"), ("std", "x")]})
+        self.assertEqual(apis["C"][1], [])
+        resolve(apis, all_bases, hiding, {})
+        self.assertEqual(apis["C"][1], [])
+
+    # 4. Losanges : non virtuel, deux sous-objets (ambigu) ; virtuel, un seul.
+    def test_non_virtual_diamond_is_ambiguous(self):
+        src = self.NL.join(["struct A { int f() { return 1; } };",
+                            "struct B : A { };", "struct C2 : A { };",
+                            "struct D : B, C2 { int g() { return 3; } };", ""])
+        # Relayé, `->f()` faisait refuser tout le programme, même pour un harnais `d.g()`.
+        self.assertEqual(self._api(src)["D"], [("g", [])])
+        plain = {"D": [("L", False), ("R", False)], "L": [("T", False)], "R": [("T", False)]}
+        self.assertEqual(supervisor.cpp_name_origins("D", "f", plain, {"T": {"f"}}),
+                         [("T", None), ("T", None)])
+        # Mixte : un chemin virtuel et un non virtuel font aussi deux sous-objets.
+        mixed = {"D": [("L", False), ("R", False)], "L": [("T", True)], "R": [("T", False)]}
+        self.assertEqual(len(supervisor.cpp_name_origins("D", "f", mixed, {"T": {"f"}})), 2)
+
+    def test_virtual_diamond_counts_once_and_dominance(self):
+        virtual = self.NL.join(["struct A { int f() { return 1; } };",
+                                "struct B : virtual A { };", "struct C2 : virtual A { };",
+                                "struct D : B, C2 { int g() { return 3; } };", ""])
+        self.assertEqual(self._api(virtual)["D"], [("g", []), ("f", [])])
+        # `B::f` domine `A::f` (A est une base virtuelle de B) : `d.f()` appelle `B::f`.
+        dominated = virtual.replace("struct B : virtual A { };",
+                                    "struct B : virtual A { int f() { return 2; } };")
+        self.assertEqual(self._api(dominated)["D"], [("g", []), ("f", [])])
+        bases = {"D": [("B", False), ("C", False)], "B": [("A", True)], "C": [("A", True)]}
+        self.assertEqual(supervisor.cpp_name_origins("D", "f", bases, {"A": {"f"}, "B": {"f"}}),
+                         [("B", None)])
+        # Une surcharge de la base dominée ne s'appelle pas sur la dérivée : écartée.
+        overload = self.NL.join(["struct A { int f() { return 1; } };",
+                                 "struct B : virtual A { int f(int x) { return x; } };",
+                                 "struct D : virtual A, B { int g() { return 3; } };", ""])
+        self.assertEqual(self._api(overload)["D"], [("g", [])])
+
+    def test_name_lookup_bounds_count_as_ambiguous(self):
+        origins = supervisor.cpp_name_origins
+        # Cycle (impossible en C++ compilé) et base trop large : tenus pour ambigus.
+        self.assertEqual(len(origins("A", "f", {"A": [("B", False)], "B": [("A", False)]}, {})), 2)
+        wide = {"D": [("B%d" % i, False) for i in range(supervisor.MAX_ANCESTORS + 1)]}
+        self.assertEqual(len(origins("D", "f", wide, {})), 2)
+        # Plus de MAX_LOOKUP_SOURCES déclarations distinctes : ambigu sans les énumérer.
+        many = {"D": [("B%d" % i, True) for i in range(supervisor.MAX_LOOKUP_SOURCES + 1)]}
+        hiding = {"B%d" % i: {"f"} for i in range(supervisor.MAX_LOOKUP_SOURCES + 1)}
+        self.assertEqual(len(origins("D", "f", many, hiding)), 2)
+        # Base introuvable : aucune déclaration.
+        self.assertEqual(origins("D", "f", {"D": [("X", False)]}, {}), [])
+        self.assertEqual(supervisor.cpp_base_list(" : public virtual A, virtual protected B, C",
+                                                  False, with_virtual=True),
+                         [("A", True, True), ("B", False, True), ("C", False, False)])
+
+    # 2. Bases répétées : une fois chacune, quel que soit le nombre de méthodes héritées.
+    def test_repeated_bases_are_linear(self):
+        def prepare(size):
+            src = ("struct A {" + self.NL + "".join("int m%d();" % i + self.NL
+                                                    for i in range(size // 40))
+                   + "};" + self.NL + "struct B { int b(); };" + self.NL
+                   + "struct C : A, B" + ", B" * (size // 4) + " {};" + self.NL)
+            return (supervisor.blank_code(src),)
+        # Mesuré : 0,8 à 1,0 ; 5,2 avant (bases reparcourues pour chaque méthode héritée).
+        ratio = growth_ratio(supervisor.cpp_object_api, prepare, 2_000, 18_000)
+        self.assertLess(ratio, 4, "bases répétées quadratiques (rapport %.1f)" % ratio)
+        api = self._api(prepare(400)[0])
+        self.assertEqual([m[0] for m in api["C"]], ["m%d" % i for i in range(10)] + ["b"])
+
+    # 3. Espaces de noms imbriqués : nom complet reconstruit seulement s'il est demandé.
+    def test_nested_namespace_names_are_linear(self):
+        def prepare(size):
+            src = ("using namespace a;" + self.NL + "namespace a{" * (size // 12)
+                   + "}" * (size // 12) + self.NL)
+            return (supervisor.blank_code(src),)
+        # Mesuré : 2,1 à 2,7 ; 5,5 avant (les noms recopiés à chaque niveau).
+        ratio = growth_ratio(supervisor.cpp_namespace_imports, prepare, 3_000, 96_000)
+        self.assertLess(ratio, 4, "noms d'espaces de noms quadratiques (rapport %.1f)" % ratio)
+        # Mémoire : 4 Mo pour 96 000 caractères, contre 102 Mo avant.
+        peaks = []
+        for size in (8_000, 96_000):
+            args = prepare(size)
+            supervisor._closings(args[0])
+            tracemalloc.start()
+            try:
+                supervisor.cpp_namespace_imports(*args)
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peaks[1], 24 * peaks[0], "mémoire quadratique (%d contre %d)" % tuple(peaks))
+        # Seuls les noms demandés sont rendus, chacun tel que demandé.
+        src = self.NL.join(["namespace a { namespace b { int f(); } }", "namespace a::b { }",
+                            "namespace c { }", ""])
+        self.assertEqual([b[0] for b in supervisor.cpp_namespace_blocks(src, {"a::b", "z"})],
+                         ["a::b", "a::b"])
+        self.assertEqual(supervisor.cpp_namespace_blocks(src, {"b"}), [])
 
 
 class Review24Test(unittest.TestCase):
