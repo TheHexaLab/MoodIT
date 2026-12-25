@@ -212,6 +212,8 @@ class DockerEvaluatorTest {
                 "let j = r##\"{\"name\": \"x #[test]\"}\"##; true")).isFalse();
         assertThat(DockerEvaluator.frameworkMarkerFound("cpp",
                 "auto s = R\"(a\"b MOODIT_TEST( c)\"; return true;")).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust",
+                "let s = cr\"a\\\"; let t = \"#[test]\"; true")).isFalse();
         // Littéraux sans guillemet (échappement Unicode à accolades, hors BMP) : non-régression.
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "let a = '\\u{1F600}'; let b = '😀'; let s = \"#[test]\"; a == b && s.len() > 0"))

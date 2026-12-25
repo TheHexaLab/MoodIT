@@ -109,7 +109,7 @@ describe('QuizSummary', () => {
     expect(screen.getByText('#2 · 15/15')).toBeTruthy();
   });
 
-  it('tentative à revoir (#116) : puce « à revoir », ignorée du meilleur score', () => {
+  it('tentative à revoir (#116) : puce « à revoir » cliquable, meilleur score des tentatives notées', () => {
     const attempts: AttemptSummary[] = [
       { id: 100, attemptNo: 1, earned: 8, max: 15 },
       { id: 101, attemptNo: 2, earned: null, max: 15, status: 'review' },

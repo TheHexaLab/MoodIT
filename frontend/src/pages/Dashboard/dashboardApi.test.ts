@@ -356,11 +356,11 @@ describe('fetchLanguages', () => {
 
 describe('fetchAttemptStatus', () => {
   it.each([
-    ['200 pending', { ok: true, status: 200, json: async () => ({ status: 'pending' }) }, 'pending'],
-    ['200 done', { ok: true, status: 200, json: async () => ({ status: 'done' }) }, 'done'],
-    ['200 review', { ok: true, status: 200, json: async () => ({ status: 'review' }) }, 'review'],
-    ['404 (tentative supprimée)', { ok: false, status: 404, json: async () => ({}) }, 'gone'],
-  ])('%s → %s', async (_case, response, expected) => {
+    ['200 pending', 'pending', { ok: true, status: 200, json: async () => ({ status: 'pending' }) }],
+    ['200 done', 'done', { ok: true, status: 200, json: async () => ({ status: 'done' }) }],
+    ['200 review', 'review', { ok: true, status: 200, json: async () => ({ status: 'review' }) }],
+    ['404 (tentative supprimée)', 'gone', { ok: false, status: 404, json: async () => ({}) }],
+  ])('%s → %s', async (_case, expected, response) => {
     mockedApiFetch.mockResolvedValueOnce(response as unknown as Response);
     expect(await fetchAttemptStatus(5, 9)).toBe(expected);
     expect(callArgs()[0]).toBe('/api/quizzes/5/attempts/9/status');

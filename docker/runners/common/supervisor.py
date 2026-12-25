@@ -2955,14 +2955,44 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
                        "    }"]
     else:
         src_lines.append("    private " + class_name + "() {}")
-    top_level = []
+    # Classe IMBRIQUEE : dans la coquille de SA classe englobante, comme l'etudiant l'a ecrite
+    # (`Solution.Carre`, mais aussi `Tree.Node` ou `Solution.A.Node`). Toutes rangees dans la
+    # classe principale, `Solution.Node` et `Tree.Node` y donnaient deux `class Node` (« already
+    # defined »), et `new Tree.Node(3)` y etait introuvable : 0 sur une reponse juste (revue
+    # #246). Une englobante sans bouchon devient une coquille vide, sans constructeur public.
+    stubs, children, roots = {}, collections.OrderedDict(), []
     for source_name, ctors, instance in objects:
-        statics = class_statics.get(source_name, ())
-        if "." in source_name:
-            # Classe IMBRIQUEE (Solution.Rectangle) : dans sa coquille, comme l'etudiant l'a ecrite.
-            src_lines.append(java_object_stub(source_name, ctors, instance, statics))
+        stubs[source_name] = java_object_stub(source_name, ctors, instance,
+                                              class_statics.get(source_name, ()))
+        name = source_name
+        while "." in name:
+            parent = name.rsplit(".", 1)[0]
+            siblings = children.setdefault(parent, [])
+            if name in siblings:
+                break
+            siblings.append(name)
+            name = parent
         else:
-            top_level.append(java_object_stub(source_name, ctors, instance, statics))
+            if name != class_name and name not in roots:
+                roots.append(name)
+
+    def render(name, level):
+        pad = "    " * (level - 1)
+        if name in stubs:
+            lines = stubs[name].split("\n")
+        else:
+            simple = name.split(".")[-1]
+            lines = ["    public static final class %s {" % simple,
+                     "        private %s() {}" % simple, "    }"]
+        out = [pad + line for line in lines[:-1]]
+        for child in children.get(name, ()):
+            out += render(child, level + 1)
+        out.append(pad + lines[-1])
+        return out
+
+    for child in children.get(class_name, ()):
+        src_lines += render(child, 1)
+    top_level = ["\n".join(render(root, 1)) for root in roots]
     # Une statique d'une AUTRE classe, aplatie ici, peut porter la signature d'une methode
     # d'instance de la classe principale : deux membres identiques (« already defined ») sur
     # une reponse juste. Elle reste appelable par sa propre classe (class_statics).

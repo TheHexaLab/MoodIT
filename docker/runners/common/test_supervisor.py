@@ -5158,6 +5158,49 @@ class Review246eTest(unittest.TestCase):
             class_statics={"Solution.Outil": [("int", "f", [])]})
         self.assertIn("        public static int f() {", nested)
 
+    def test_java_nested_stub_lives_in_its_own_enclosing_class(self):
+        # Revue #246 : tout bouchon imbriqué allait dans la classe principale. `Solution.Node`
+        # et `Tree.Node` y faisaient deux `class Node` (« already defined »), et
+        # `new Tree.Node(3)` y était introuvable : 0 sur une réponse juste.
+        objects = [("Solution.Node", [["int"]], [("int", "cle", [])]),
+                   ("Tree", [[]], [("int", "taille", [])]),
+                   ("Tree.Node", [["int"]], [("int", "cle", [])]),
+                   ("Graphe.Arete", [["int"]], [("int", "poids", [])]),
+                   ("Solution.A.Feuille", [[]], [("int", "v", [])])]
+        stub = supervisor.java_stub_source("Solution", [], objects)
+        solution, rest = stub.split(self.NL + "}" + self.NL, 1)
+        self.assertEqual(solution.count("class Node {"), 1)
+        tree = rest.split("final class Tree {", 1)[1].split(self.NL + "    }" + self.NL + "final", 1)[0]
+        self.assertIn("public static final class Node {", tree)
+        self.assertIn('"%s"' % supervisor.rpc_name("Tree.Node", ["int"]), tree)
+        # Englobante sans bouchon : coquille fermée, sans constructeur public.
+        self.assertIn("final class Graphe {" + self.NL + "        private Graphe() {}", rest)
+        self.assertIn("    public static final class A {" + self.NL + "        private A() {}"
+                      + self.NL + "        public static final class Feuille {", solution)
+        if shutil.which("javac"):
+            harness = self.NL.join([
+                "class H {",
+                "    static boolean t() {",
+                "        return new Tree.Node(3).cle() + new Solution.Node(1).cle()",
+                "            + new Graphe.Arete(2).poids() + new Solution.A.Feuille().v()",
+                "            + new Tree().taille() > 0;",
+                "    }",
+                "}", ""])
+            rpc = self.NL.join([
+                "final class MooditRpc {",
+                "    static int nouvelle(String n, Object[] a) { return 0; }",
+                "    static int minteger(int h, String n, Object[] a) { return 1; }",
+                "}", ""])
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, text in (("Solution.java", stub), ("H.java", harness),
+                                   ("MooditRpc.java", rpc)):
+                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                        fh.write(text)
+                done = subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp,
+                                       "Solution.java", "H.java", "MooditRpc.java"],
+                                      cwd=tmp, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_java_flattened_static_does_not_duplicate_an_instance_method(self):
         source = supervisor.java_stub_source(
             "Solution", [("int", "calcul", ["int"]), ("int", "autre", [])],

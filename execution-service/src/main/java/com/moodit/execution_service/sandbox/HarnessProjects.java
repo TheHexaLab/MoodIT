@@ -255,21 +255,9 @@ public final class HarnessProjects {
     }
 
     /**
-     * Source SANS commentaires ni littéraux (remplacés par des espaces, lignes préservées) :
-     * un {@code class X} dans un commentaire ou une chaîne leurrait le choix de la classe
-     * principale — un étudiant qui garde une ancienne version en commentaire voyait le fichier
-     * déposé nommé d'après la classe COMMENTÉE, et sa soumission correcte échouait à la
-     * compilation avec un diagnostic qui ne désigne pas la cause. Blocs de texte Java
-     * ({@code \"\"\"}) compris, ainsi que les chaînes brutes Go ({@code `…`}) et verbatim C#
-     * ({@code @"…"}, guillemet doublé, sans échappement par barre) : sans elles, un
-     * {@code func TestX(} ou un {@code [Test]} cité dans une telle chaîne d'un harnais booléen
-     * passait pour du code, et la question entière était refusée comme « classe de test du
-     * framework » (revue #246).
-     */
-    /**
      * Fin (exclusive) de la chaîne brute qui commence en {@code start}, ou -1 si aucune n'y
      * commence : Rust {@code r"…"}, {@code r#"…"#} (autant de {@code #} à la fermeture),
-     * {@code br"…"} ; C++ {@code R"délim(…)délim"}, préfixes {@code u8}, {@code u}, {@code U},
+     * {@code br"…"}, {@code cr"…"} ; C++ {@code R"délim(…)délim"}, préfixes {@code u8}, {@code u}, {@code U},
      * {@code L} compris. Jamais au milieu d'un identifiant ({@code bar"x"} n'en est pas une).
      * Non fermée : jusqu'à la fin de la source, comme les autres littéraux.
      */
@@ -279,7 +267,7 @@ public final class HarnessProjects {
             return -1;
         }
         int i = start;
-        if (source.startsWith("br", i)) {
+        if (source.startsWith("br", i) || source.startsWith("cr", i)) {
             i += 2;
         } else if (source.charAt(i) == 'r') {
             i += 1;
@@ -287,8 +275,11 @@ public final class HarnessProjects {
             for (String prefix : new String[] {"u8R", "uR", "UR", "LR", "R"}) {
                 if (source.startsWith(prefix + "\"", i)) {
                     int open = i + prefix.length() + 1;
-                    int paren = source.indexOf('(', open);
-                    if (paren < 0 || paren - open > 16
+                    // Délimiteur de 16 caractères au plus : recherche bornée, pour qu'une suite
+                    // de `R"` sans parenthèse ne coûte pas un parcours entier chacun.
+                    int paren = source.substring(open, Math.min(n, open + 17)).indexOf('(');
+                    paren = paren < 0 ? -1 : open + paren;
+                    if (paren < 0
                             || source.substring(open, paren).matches(".*[\\s\\\\)].*")) {
                         return -1;
                     }
@@ -312,6 +303,22 @@ public final class HarnessProjects {
         return end < 0 ? n : end + close.length();
     }
 
+    /**
+     * Source SANS commentaires ni littéraux (remplacés par des espaces, lignes préservées) :
+     * un {@code class X} dans un commentaire ou une chaîne leurrait le choix de la classe
+     * principale — un étudiant qui garde une ancienne version en commentaire voyait le fichier
+     * déposé nommé d'après la classe COMMENTÉE, et sa soumission correcte échouait à la
+     * compilation avec un diagnostic qui ne désigne pas la cause. Blocs de texte Java
+     * ({@code \"\"\"}) compris, ainsi que les chaînes brutes Go ({@code `…`}) et verbatim C#
+     * ({@code @"…"}, guillemet doublé, sans échappement par barre), les chaînes brutes Rust
+     * ({@code r"…"}, {@code r#"…"#}, {@code br"…"}, {@code cr"…"}) et C++
+     * ({@code R"délim(…)délim"}), voir {@link #rawStringEnd}, et les littéraux caractère
+     * reconnus par leur contenu, une durée de vie Rust ({@code 'a}) restant du code, voir
+     * {@link #charLiteralEnd} : sans elles, un
+     * {@code func TestX(} ou un {@code [Test]} cité dans une telle chaîne d'un harnais booléen
+     * passait pour du code, et la question entière était refusée comme « classe de test du
+     * framework » (revue #246).
+     */
     static String withoutCommentsOrLiterals(String source) {
         StringBuilder res = new StringBuilder(source.length());
         int i = 0;
