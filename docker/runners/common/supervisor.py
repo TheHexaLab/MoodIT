@@ -2539,6 +2539,16 @@ def rpc_name(ident, types):
     return "%s(%s)" % (ident, ",".join(types))
 
 
+def java_listed_class(binary_name):
+    """Vrai si la classe compilée entre dans l'inventaire javap (bouchons, serveur). PURE (testée).
+
+    Nommable (java_nameable_class), et sans segment `Moodit*` à AUCUN niveau : une imbriquée
+    `Solution.MooditRpc` masquait, dans la classe principale du bouchon, le runtime du noteur
+    (« cannot find symbol », 0 sur une réponse juste, revue #246)."""
+    return (java_nameable_class(binary_name)
+            and not any(part.startswith("Moodit") for part in binary_name.split("$")))
+
+
 def java_nameable_class(binary_name):
     """Vrai si la classe compilee peut etre NOMMEE dans du source Java. PURE (testee).
 
@@ -5882,10 +5892,11 @@ def rust_impl_blocks(source):
     # en donnait des millions, avant toute compilation. Même borne que l'héritage (cf.
     # inherit_instance_methods), comptée sans regarder le harnais.
     inherited = 0
+    rooted = rust_root_names(src_text)
     for impl in RUST_IMPL.finditer(src_text):
         # `impl` de PREMIER NIVEAU seulement, comme les structures (rust_top_level) : celui d'un
         # type de module ou de corps de fonction n'est pas joignable par `crate::Type`.
-        if depths[src_text.index("impl", impl.start())] != 0:
+        if depths[src_text.index("impl", impl.start())] != 0 and impl.group(2) not in rooted:
             continue
         functions = [(h.group(1), h.group(2), h.group(3)) for h in direct_functions(impl.end() - 1)]
         declared = {f[0] for f in functions}
@@ -5952,15 +5963,42 @@ def _rust_param_types(params):
     return takes_self, types
 
 
-def rust_top_level(pattern, source):
-    """Noms (groupe 1) des correspondances de `pattern` au PREMIER NIVEAU du code. PURE (testée).
+RUST_ROOT_USE = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)\n]{0,80}\))?\s+)?use\s+[\w:]{1,400}::(?:(\w+)|\{([\w\s,]{0,2000})\})\s*;",
+    re.M)
 
-    Une structure déclarée dans un `mod` ou un corps de fonction n'est pas `crate::Type` : relayée,
-    elle faisait refuser le serveur par rustc (E0412) sur une réponse juste, et deux `Node` de
-    deux modules fusionnaient leurs méthodes en un seul bouchon (revue #246)."""
+
+def rust_root_names(source):
+    """Noms amenés à la RACINE du crate par un `use` de premier niveau (`use geo::Point;`,
+    `pub use geo::{Point, Carre};`). FONCTION PURE (testée). Un `as` ou un glob n'en amène pas
+    ici : la structure reste alors non relayée, comme avant."""
     src_text = source or ""
     depths = code_depths(src_text)
-    return [m for m in pattern.finditer(src_text) if depths[m.start(1)] == 0]
+    names = set()
+    for m in RUST_ROOT_USE.finditer(src_text):
+        if depths[m.start()] != 0:
+            continue
+        if m.group(1):
+            names.add(m.group(1))
+        else:
+            names.update(n.strip() for n in m.group(2).split(",") if n.strip().isidentifier())
+    return names
+
+
+def rust_top_level(pattern, source):
+    """Correspondances de `pattern` joignables par `crate::Nom` : au PREMIER NIVEAU du code, ou
+    dans un module dont un `use` de premier niveau amène le nom à la racine. PURE (testée).
+
+    Une structure déclarée dans un `mod` ou un corps de fonction, sans `use` qui la remonte,
+    n'est pas `crate::Type` : relayée, elle faisait refuser le serveur par rustc (E0412) sur une
+    réponse juste, et deux `Node` de deux modules fusionnaient leurs méthodes en un seul bouchon
+    (revue #246). Réexportée (`pub use geo::Point;`), elle l'est : l'écarter notait 0 une
+    réponse juste qui passait avant ce filtre."""
+    src_text = source or ""
+    depths = code_depths(src_text)
+    rooted = rust_root_names(src_text)
+    return [m for m in pattern.finditer(src_text)
+            if depths[m.start(1)] == 0 or m.group(1) in rooted]
 
 
 def rust_object_api(source):
@@ -7685,9 +7723,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # classe principale du bouchon, le runtime du noteur (« cannot find symbol », 0 sur une
     # reponse juste, revue #246).
     binary_names = sorted(ident[:-len(".class")] for ident in class_files
-                      if not any(part.startswith("Moodit")
-                                 for part in ident[:-len(".class")].split("$"))
-                      and java_nameable_class(ident[:-len(".class")]))
+                      if java_listed_class(ident[:-len(".class")]))
     code, expired = run_proc(["javap", "-p", "-cp", student_classes] + binary_names,
                             case_dir, env, LIST_TIMEOUT_S,
                             os.path.join(case_dir, "javap.out"), os.path.join(case_dir, "javap.err"),
@@ -7727,6 +7763,12 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         apis[source_name] = (ctors, instance)
         superclass = java_superclass(block)
         parents[source_name] = ([superclass] if superclass else []) + java_interfaces(block)
+    # Statiques de la classe PRINCIPALE d'abord : la mise à plat garde la première signature vue,
+    # et une `Aide.f(int)` triée avant (javap suit l'ordre des noms) donnait son type de retour au
+    # bouchon de `Solution.f(int)` — « bad operand types », 0 sur une réponse juste (revue #246).
+    # C'est aussi l'ordre de recherche du serveur.
+    if klass in blocks:
+        method_list = dedupe_signatures(java_signatures(blocks[klass]) + method_list)
     # Méthodes héritées d'une autre classe du code soumis : le serveur les trouve en remontant
     # les classes mères (methode()), le bouchon doit donc les déclarer aussi.
     inherited = inherit_instance_methods(apis, parents)

@@ -295,7 +295,8 @@ public class DockerEvaluator {
         // question rendait 0 avec un diagnostic trompeur. Ce refus n'est qu'un diagnostic : un
         // vrai test framework qui y échapperait ne compilerait pas comme corps booléen.
         return harnessCode != null && frameworkMarker(runnerLanguage)
-                .matcher(HarnessProjects.withoutCommentsOrLiterals(harnessCode)).find();
+                .matcher(HarnessProjects.withoutCommentsOrLiterals(harnessCode,
+                        "rust".equals(runnerLanguage))).find();
     }
 
     private static java.util.regex.Pattern frameworkMarker(String runnerLanguage) {

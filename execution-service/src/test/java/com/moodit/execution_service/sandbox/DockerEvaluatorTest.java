@@ -214,6 +214,14 @@ class DockerEvaluatorTest {
                 "auto s = R\"(a\"b MOODIT_TEST( c)\"; return true;")).isFalse();
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "let s = cr\"a\\\"; let t = \"#[test]\"; true")).isFalse();
+        // Commentaires de bloc IMBRIQUÉS en Rust : un ancien test commenté qui en contient un
+        // autre reste un commentaire jusqu'à sa vraie fin. Pas en Java, où le premier ferme.
+        String nested = "/*\n/* vérifie le cas limite */\n#[test]\nfn old() {}\n*/\nsolution(2) == 4";
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust", nested)).isFalse();
+        assertThat(DockerEvaluator.frameworkMarkerFound("rust", nested + "\n#[test] fn t() {}"))
+                .isTrue();
+        assertThat(DockerEvaluator.frameworkMarkerFound("java",
+                "/* /* */ @Test void t() {} */ return true;")).isTrue();
         // Littéraux sans guillemet (échappement Unicode à accolades, hors BMP) : non-régression.
         assertThat(DockerEvaluator.frameworkMarkerFound("rust",
                 "let a = '\\u{1F600}'; let b = '😀'; let s = \"#[test]\"; a == b && s.len() > 0"))

@@ -1072,6 +1072,28 @@ class RpcGradingIntegrationTest {
                     public static void main(String[] args) { }
                 }
                 """, "n + 1", "n + 2");
+        // Java (revue #246) : une statique homonyme d'une classe d'aide triée AVANT, d'un autre
+        // type de retour, ne donne pas son type au bouchon de la principale.
+        gradedThenWrong("Java", "return Solution.f(3) == 6;", """
+                class Aide {
+                    static String f(int n) { return "x" + n; }
+                }
+                public class Solution {
+                    static int f(int n) { return n * 2; }
+                    public static void main(String[] args) { }
+                }
+                """, "n * 2", "n * 3");
+        // Rust (revue #246) : une structure de module RÉEXPORTÉE à la racine reste relayée.
+        gradedThenWrong("Rust", "Point { x: 3, y: 4 }.norme() == 25", """
+                mod geo {
+                    pub struct Point { pub x: i32, pub y: i32 }
+                    impl Point {
+                        pub fn norme(&self) -> i32 { self.x * self.x + self.y * self.y }
+                    }
+                }
+                pub use geo::Point;
+                fn main() {}
+                """, "self.y * self.y", "self.y");
         // Rust (revue #246) : une structure de module n'est pas relayée en `crate::Point`.
         gradedThenWrong("Rust", "double(3) == 6", """
                 mod geo {

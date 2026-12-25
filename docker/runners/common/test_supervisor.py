@@ -2691,7 +2691,7 @@ class Review28Test(unittest.TestCase):
                             "    virtual int aire() { return 0; }", "};", ""])
         self.assertEqual(supervisor.cpp_object_api(src), [("Rect", [["int"]], [("int", "aire", [])])])
 
-    def test_cpp_membres_sur_une_meme_ligne(self):
+    def test_cpp_members_on_a_single_line(self):
         # Constructeur et méthode sur UNE ligne : la méthode n'était pas extraite (0 sur une
         # réponse juste). Les sections d'accès en ligne restent respectées.
         src = self.NL.join(["class Rect {", "    int w, h;", "public:",
@@ -2701,7 +2701,7 @@ class Review28Test(unittest.TestCase):
         self.assertEqual(supervisor.cpp_object_api(supervisor.blank_code(src)),
                          [("Rect", [["int", "int"]], [("int", "aire", []), ("double", "k", [])])])
 
-    def test_member_pieces_redonnent_le_corps(self):
+    def test_member_pieces_rebuild_the_body(self):
         body = " int a; int f() { return 1; } int g();\n  Rect(int x) {}\n"
         src = "class R {" + body + "};"
         depths = supervisor.code_depths(src)
@@ -5237,6 +5237,14 @@ class Review246eTest(unittest.TestCase):
                                       cwd=tmp, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_java_moodit_classes_are_left_out_at_every_level(self):
+        # Revue #246 : seule la classe de premier niveau `Moodit*` était écartée ; une imbriquée
+        # `Solution.MooditRpc` masquait le runtime du noteur dans le bouchon.
+        for name in ("MooditServer", "Solution$MooditRpc", "A$B$MooditX", "Solution$1"):
+            self.assertFalse(supervisor.java_listed_class(name), name)
+        for name in ("Solution", "Solution$Node", "Tree$Node", "Moo"):
+            self.assertTrue(supervisor.java_listed_class(name), name)
+
     def test_rust_struct_in_a_module_is_not_relayed(self):
         # Revue #246 : une structure de `mod geo` était relayée comme `crate::Point`, absent de
         # la racine du crate : rustc refusait le serveur sur une réponse juste.
@@ -5257,6 +5265,15 @@ class Review246eTest(unittest.TestCase):
         self.assertEqual([t for t, _, _ in supervisor.rust_object_api(source)], ["Carre"])
         self.assertEqual(list(supervisor.rust_struct_fields(source)), ["Carre"])
         self.assertEqual([t for t, _ in supervisor.rust_impl_blocks(source)], ["Carre"])
+        # Réexportée à la racine (`pub use geo::Point;`), elle est joignable par `crate::Point` :
+        # l'écarter notait 0 une réponse juste qui passait avant ce filtre.
+        for use in ("pub use geo::Point;", "use geo::Point;", "use geo::{Point, Autre};"):
+            rooted = source + use + self.NL
+            self.assertEqual(sorted(t for t, _, _ in supervisor.rust_object_api(rooted)),
+                             ["Carre", "Point"], use)
+            self.assertEqual(sorted(supervisor.rust_struct_fields(rooted)), ["Carre", "Point"])
+        self.assertEqual(supervisor.rust_root_names("use std::io::Write;\nmod m { use a::B; }\n"
+                                                    "use x::{Y, Z as W};\n"), {"Write", "Y"})
 
     def test_java_flattened_static_does_not_duplicate_an_instance_method(self):
         source = supervisor.java_stub_source(

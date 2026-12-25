@@ -320,6 +320,16 @@ public final class HarnessProjects {
      * framework » (revue #246).
      */
     static String withoutCommentsOrLiterals(String source) {
+        return withoutCommentsOrLiterals(source, false);
+    }
+
+    /**
+     * Idem ; {@code nestedComments} : les commentaires de bloc S'IMBRIQUENT (Rust). Un ancien
+     * test mis en commentaire qui en contient un autre se refermait au premier {@code *}{@code /}
+     * intérieur, et son {@code #[test]} passait pour du code : question valide refusée comme
+     * « framework » (revue #246). Faux pour les autres langages, où le premier ferme.
+     */
+    static String withoutCommentsOrLiterals(String source, boolean nestedComments) {
         StringBuilder res = new StringBuilder(source.length());
         int i = 0;
         int n = source.length();
@@ -327,7 +337,7 @@ public final class HarnessProjects {
             char c = source.charAt(i);
             int rawEnd = rawStringEnd(source, i);
             if (rawEnd > 0) {
-                // Chaîne brute Rust (`r"…"`, `r#"…"#`, `br"…"`) ou C++ (`R"délim(…)délim"`) :
+                // Chaîne brute Rust (`r"…"`, `r#"…"#`, `br"…"`, `cr"…"`) ou C++ (`R"délim(…)délim"`) :
                 // ni guillemet ni barre n'y ferment quoi que ce soit (revue #246).
                 for (; i < rawEnd; i++) {
                     res.append(source.charAt(i) == '\n' ? '\n' : ' ');
@@ -342,14 +352,23 @@ public final class HarnessProjects {
             } else if (c == '/' && i + 1 < n && source.charAt(i + 1) == '*') {
                 res.append("  ");
                 i += 2;
-                while (i < n && !(source.charAt(i) == '*'
-                        && i + 1 < n && source.charAt(i + 1) == '/')) {
-                    res.append(source.charAt(i) == '\n' ? '\n' : ' ');
-                    i++;
-                }
-                if (i < n) {
-                    res.append("  ");
-                    i += 2;
+                int depth = 1;
+                while (i < n) {
+                    if (source.charAt(i) == '*' && i + 1 < n && source.charAt(i + 1) == '/') {
+                        res.append("  ");
+                        i += 2;
+                        if (--depth == 0) {
+                            break;
+                        }
+                    } else if (nestedComments && source.charAt(i) == '/' && i + 1 < n
+                            && source.charAt(i + 1) == '*') {
+                        res.append("  ");
+                        i += 2;
+                        depth++;
+                    } else {
+                        res.append(source.charAt(i) == '\n' ? '\n' : ' ');
+                        i++;
+                    }
                 }
             } else if (c == '`') {   // chaîne brute Go : jusqu'au prochain accent grave
                 res.append(' ');
