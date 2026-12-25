@@ -631,6 +631,75 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void rust_legitimate_forms_round_58() {
+        // Formes Rust légitimes qui valaient 0 (revue #246, 58e tour), chacune par compilation
+        // réelle : la juste passe, la fausse non.
+        // Trait déclaré dans un module et amené à la racine par `use` : seul un trait de premier
+        // niveau était importé dans le serveur, qui ne compilait pas (E0599).
+        gradedThenWrong("Rust", "Point::new(3, 4).norme() == 7", """
+                mod formes {
+                    pub trait Norme { fn norme(&self) -> i32; }
+                }
+                use formes::Norme;
+                pub struct Point { x: i32, y: i32 }
+                impl Point {
+                    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }
+                }
+                impl Norme for Point {
+                    fn norme(&self) -> i32 { self.x + self.y }
+                }
+                """, "self.x + self.y", "self.x * self.y");
+        // Trait désigné par son chemin, méthode par défaut comprise : l'`impl` était ignoré.
+        gradedThenWrong("Rust", "Point::new(3, 4).double() == 14", """
+                mod formes {
+                    pub trait Norme {
+                        fn norme(&self) -> i32;
+                        fn double(&self) -> i32 { 2 * self.norme() }
+                    }
+                }
+                pub struct Point { x: i32, y: i32 }
+                impl Point {
+                    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }
+                }
+                impl formes::Norme for Point {
+                    fn norme(&self) -> i32 { self.x + self.y }
+                }
+                """, "self.x + self.y", "self.x * self.y");
+        // Attribut sur la ligne de l'`impl`.
+        gradedThenWrong("Rust", "Point::new(3, 4).somme() == 7", """
+                pub struct Point { x: i32, y: i32 }
+                #[allow(dead_code)] impl Point {
+                    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }
+                    pub fn somme(&self) -> i32 { self.x + self.y }
+                }
+                """, "self.x + self.y", "self.x * self.y");
+        // `impl` sur la ligne de la structure.
+        gradedThenWrong("Rust", "P::new(5).double() == 10", """
+                struct P { x: i32 } impl P { pub fn new(x: i32) -> Self { P { x } } pub fn double(&self) -> i32 { self.x * 2 } }
+                """, "self.x * 2", "self.x * 3");
+        // Méthode déclarée par deux traits : le serveur appelait `objet.m()` (E0034). Elle n'est
+        // plus relayée, et le reste du type se note normalement...
+        String ambiguous = """
+                pub trait A { fn m(&self) -> i32; }
+                pub trait B { fn m(&self) -> i32; }
+                pub struct Point { x: i32, y: i32 }
+                impl Point {
+                    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }
+                    pub fn somme(&self) -> i32 { self.x + self.y }
+                }
+                impl A for Point { fn m(&self) -> i32 { self.x } }
+                impl B for Point { fn m(&self) -> i32 { self.y } }
+                """;
+        gradedThenWrong("Rust", "Point::new(3, 4).somme() == 7", ambiguous,
+                "self.x + self.y", "self.x * self.y");
+        // ... mais un harnais qui l'appelle est refusé, avec un message qui la nomme.
+        TestResult refused = grade("Rust", "Point::new(3, 4).m() == 3", ambiguous);
+        assertThat(refused.passed()).isFalse();
+        assertThat(refused.detail()).contains("Méthode ambiguë").contains("`m`").contains("`A`")
+                .contains("`B`");
+    }
+
+    @Test
     void rust_constructor_returning_self() {
         String h = "Rect::new(3, 4).aire() == 12";
         String code = """
@@ -733,6 +802,56 @@ class RpcGradingIntegrationTest {
                 """;
         assertThat(grade("C#", h, code).passed()).isTrue();
         assertThat(grade("C#", h, code.replace("n / 2", "n / 3")).passed()).isFalse();
+    }
+
+    @Test
+    void cpp_and_java_legitimate_forms_round_58() {
+        // Revue #246 (58e tour) : formes légitimes C++ et Java qu'une réponse juste notait 0.
+        // C++ : fonction et classe d'un espace de noms amenées au premier niveau par `using`.
+        gradedThenWrong("C++", "return doubler(4) == 8 && Rect(2, 3).aire() == 6;", """
+                namespace util {
+                    int doubler(int n) { return n * 2; }
+                }
+                using util::doubler;
+                namespace geo {
+                    struct Rect {
+                        int l, h;
+                        Rect(int a, int b) { l = a; h = b; }
+                        int aire() { return l * h; }
+                    };
+                }
+                using namespace geo;
+                """, "n * 2", "n * 3");
+        // C++ : méthode héritée de la DEUXIÈME base.
+        gradedThenWrong("C++", "return C().un() == 1 && C().deux() == 2;", """
+                struct A { int un() { return 1; } };
+                struct B { int deux() { return 2; } };
+                struct C : A, B { };
+                """, "return 2;", "return 5;");
+        // C++ : retour en fin de signature dans une classe.
+        gradedThenWrong("C++", "return Rect(3, 4).aire() == 12;", """
+                class Rect {
+                    int l, h;
+                public:
+                    Rect(int a, int b) : l(a), h(b) {}
+                    auto aire() const -> int { return l * h; }
+                };
+                """, "l * h", "l + h");
+        // C++ : retour DÉDUIT, refusé avec un message qui dit quoi écrire.
+        TestResult deduced = grade("C++", "return doubler(4) == 8;",
+                "auto doubler(int n) { return n * 2; }\n");
+        assertThat(deduced.passed()).isFalse();
+        assertThat(deduced.detail()).contains("auto").contains("int doubler(int n)");
+        // Java : statique héritée appelée par la sous-classe.
+        gradedThenWrong("Java", "return D.util(2) == 4;", """
+                class Base {
+                    static int util(int n) { return n * 2; }
+                }
+                class D extends Base { }
+                public class Solution {
+                    public static void main(String[] args) { }
+                }
+                """, "n * 2", "n * 3");
     }
 
     @Test
@@ -865,6 +984,47 @@ class RpcGradingIntegrationTest {
                         + "func (b any) Valeur() int { return b.v }\n");
         assertThat(type.passed()).isFalse();
         assertThat(type.detail()).contains("réservé").contains("« any »");
+    }
+
+    @Test
+    void go_legitimate_forms_round_58() {
+        // Revue #246 : deux formes Go légitimes, « undefined: Rect » dans le harnais (0).
+        String harness = "return Rect{L: 3, H: 4}.Aire() == 12";
+        // 1. Champ NON TRANSPORTABLE : seuls les champs transportables sont miroités, `histo`
+        //    reste à sa valeur zéro chez l'étudiant, comme dans le littéral du harnais.
+        String extraField = """
+                package main
+
+                type Rect struct {
+                	L, H  int
+                	histo []int
+                }
+
+                func (r Rect) Aire() int { return r.L*r.H + len(r.histo) }
+                """;
+        gradedThenWrong("Go", harness, extraField, "r.L*r.H", "r.L+r.H");
+        // Le harnais qui nomme le champ omis ne compile pas : échec explicite, jamais forgé.
+        TestResult named = grade("Go", "return Rect{L: 3, H: 4, histo: nil}.Aire() == 12",
+                extraField);
+        assertThat(named.passed()).isFalse();
+        assertThat(named.detail()).contains("histo");
+        // 2. Types déclarés dans un GROUPE `type ( … )` (forme gofmt), récepteur pointeur compris.
+        gradedThenWrong("Go", harness + " && (&Carre{C: 2}).Aire() == 4", """
+                package main
+
+                type (
+                	Rect struct {
+                		L, H int
+                	}
+                	Carre struct {
+                		C int
+                	}
+                )
+
+                func (r Rect) Aire() int { return r.L * r.H }
+
+                func (c *Carre) Aire() int { return c.C * c.C }
+                """, "r.L * r.H", "r.L + r.H");
     }
 
     @Test
@@ -1608,6 +1768,45 @@ class RpcGradingIntegrationTest {
                 """;
         assertThat(grade("C#", h, code).passed()).isTrue();
         assertThat(grade("C#", h, code.replace("return 2 * n;", "return n;")).passed()).isFalse();
+    }
+
+    @Test
+    void csharp_legitimate_forms_round_58() {
+        // Revue #246 : une STRUCTURE n'était pas proxifiée (CS0246), alors que la même chose
+        // en `class` réussissait.
+        gradedThenWrong("C#", "return new Rectangle(3, 4).Aire() == 12;", """
+                public struct Rectangle {
+                    private int l, h;
+                    public Rectangle(int l, int h) { this.l = l; this.h = h; }
+                    public int Aire() { return l * h; }
+                }
+                """, "l * h", "l + h");
+        // Constructeur IMPLICITE d'une structure qui en déclare un autre (mise à zéro) ; l'état
+        // muté reste celui de l'objet construit chez l'étudiant.
+        gradedThenWrong("C#", "var p = new Point(); p.Avance(); p.Avance(); "
+                + "return p.Position() == 2 && new Point(5).Position() == 5;", """
+                public struct Point {
+                    private int x;
+                    public Point(int depart) { x = depart; }
+                    public int Avance() { x++; return x; }
+                    public int Position() { return x; }
+                }
+                """, "x++;", "x += 2;");
+        // Attribut sur la ligne d'une statique : la méthode était perdue.
+        gradedThenWrong("C#", "return Solution.F(4) == 5;", """
+                using System;
+                public class Solution {
+                    [Obsolete] public static int F(int x) { return x + 1; }
+                }
+                """, "x + 1", "x - 1");
+        // Classe d'aide AVANT la principale, statique homonyme d'un autre type de retour : son
+        // `string` passait au bouchon de `Solution.F(int)` (CS0019).
+        gradedThenWrong("C#", "return Solution.F(3) == 6;", """
+                class Aide { public static string F(int x) { return "a" + x; } }
+                public class Solution {
+                    public static int F(int x) { return x * 2; }
+                }
+                """, "x * 2", "x * 3");
     }
 
     @Test

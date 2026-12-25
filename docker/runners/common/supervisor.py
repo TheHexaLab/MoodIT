@@ -2735,6 +2735,46 @@ def inherit_instance_methods(apis, parents, hiding=None):
     return merged
 
 
+def java_inherited_statics(own_statics, superclasses):
+    """Statiques de chaque classe, les siennes puis celles de ses classes MÈRES du code soumis
+    qu'elle ne redéclare pas (même nom, mêmes types). FONCTION PURE (testée).
+
+    `own_statics` : classe → ses statiques ; `superclasses` : classe → sa classe mère ou None.
+    En Java, `D.util(2)` appelle la statique `util` de `Base` quand `D extends Base` ; celles
+    d'une INTERFACE ne s'héritent pas (`I.f()` seulement) et ne sont donc pas suivies. Mêmes
+    bornes que inherit_instance_methods (SubmissionRefused) : au plus MAX_ANCESTORS classes
+    mères par classe, au plus MAX_INHERITED_METHODS statiques héritées en tout."""
+    result = {}
+    inherited = 0
+    for name, own in own_statics.items():
+        methods = list(own)
+        seen = {(m[1], tuple(m[2])) for m in methods}
+        visited = {name}
+        current = superclasses.get(name)
+        while current in own_statics and current not in visited:
+            visited.add(current)
+            if len(visited) - 1 > MAX_ANCESTORS:
+                raise SubmissionRefused(
+                    "Hiérarchie trop profonde pour la notation : « %s » hérite de plus de %d "
+                    "classes du code soumis. Réduisez la profondeur d'héritage."
+                    % (name, MAX_ANCESTORS))
+            for method in own_statics[current]:
+                key = (method[1], tuple(method[2]))
+                if key not in seen:
+                    seen.add(key)
+                    methods.append(method)
+                    inherited += 1
+                    if inherited > MAX_INHERITED_METHODS:
+                        raise SubmissionRefused(
+                            "Hiérarchie trop étendue pour la notation : l'héritage donne plus de "
+                            "%d méthodes statiques héritées à relayer, toutes classes "
+                            "confondues. Réduisez la profondeur d'héritage ou le nombre de "
+                            "méthodes statiques des classes de base." % MAX_INHERITED_METHODS)
+            current = superclasses.get(current)
+        result[name] = methods
+    return result
+
+
 def java_object_stub(source_name, ctors, method_list, statics=(), handle=True):
     """Bouchon d'une classe OBJET : constructeur → poignée, méthodes → appel sur la poignée.
 
@@ -3378,13 +3418,19 @@ public final class MooditServer {
         // le meme perimetre — sinon une statique d'une classe secondaire etait declaree par le
         // bouchon puis introuvable ici, et une reponse juste etait notee 0.
         for (String __c : classes) {
-            for (Method m : Class.forName(__c).getDeclaredMethods()) {
-                // STATIQUE exigee : une methode d'instance de meme signature dans une autre
-                // classe etait retenue la premiere, et son invocation sans objet levait.
-                if (m.getName().equals(nom) && java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                        && signe(m.getParameterTypes(), appel, args.length)) {
-                    cible = m;
-                    break;
+            // Classe NOMMEE (`D#util`) : elle, puis ses classes meres — une statique heritee de
+            // `Base` est declaree par le bouchon de `D` (java_inherited_statics), elle doit etre
+            // trouvee ici. Sans classe nommee, chaque classe soumise seule, comme avant.
+            for (Class<?> __k = Class.forName(__c); __k != null && cible == null;
+                    __k = diese >= 0 ? __k.getSuperclass() : null) {
+                for (Method m : __k.getDeclaredMethods()) {
+                    // STATIQUE exigee : une methode d'instance de meme signature dans une autre
+                    // classe etait retenue la premiere, et son invocation sans objet levait.
+                    if (m.getName().equals(nom) && java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                            && signe(m.getParameterTypes(), appel, args.length)) {
+                        cible = m;
+                        break;
+                    }
                 }
             }
             if (cible != null) { break; }
@@ -3685,10 +3731,40 @@ def go_hidden_names(names, harness_code):
 GO_PACKAGE_DECL = re.compile(r"^(?:func|type|var|const)\s+(\w+)", re.M)
 GO_GROUP_OPEN = re.compile(r"^(?:var|const|type)\s*\(\s*\n", re.M)
 GO_GROUP_CLOSE = re.compile(r"^\)", re.M)
+GO_TYPE_GROUP_OPEN = re.compile(r"^type\s*\(\s*\n", re.M)
+# Spécification de type DANS un groupe `type (` : indentée (gofmt), sans le mot-clé `type`.
+# Ancré sur `^` (re.M) : sans ancre, `[ \t]*` repartait de chaque blanc d'une ligne
+# (quadratique pour qui le parcourt avec finditer, cf. test_source_analysis_is_linear).
+GO_GROUPED_TYPE_SPEC = re.compile(r"^[ \t]*([A-Za-z_]\w*[ \t]+struct\b.*)", re.M)
 
 
-def go_group_bodies(source):
+def go_type_view(source):
+    """Source où chaque structure d'un groupe `type ( … )` est AUSSI écrite au premier niveau.
+
+    FONCTION PURE (testée). `type ( Rect struct {…} )` est la forme que gofmt garde quand on
+    groupe ses types : GO_STRUCT et GO_STRUCT_BODY, ancrés sur `^type`, ne la voyaient pas, et
+    `Rect{L: 3, H: 4}.Aire()` était « undefined: Rect » dans le harnais (revue #246). Les
+    spécifications du groupe sont recopiées à la suite de la source avec leur mot-clé : seules
+    celles de profondeur 0 (un champ `pos struct {…}` d'une structure du groupe n'est pas un
+    type). Une passe par ligne, sans motif imbriqué : coût linéaire. Ne sert qu'à LIRE l'API ;
+    la source compilée reste celle de l'étudiant."""
+    src_text = source or ""
+    extra = []
+    for body in go_group_bodies(src_text, GO_TYPE_GROUP_OPEN):
+        depth = 0
+        for line in body.splitlines():
+            spec = GO_GROUPED_TYPE_SPEC.fullmatch(line) if depth == 0 else None
+            extra.append("type " + spec.group(1) if spec else line)
+            depth = max(0, depth + line.count("{") - line.count("}"))
+    if not extra:
+        return src_text
+    return src_text + "\n" + "\n".join(extra) + "\n"
+
+
+def go_group_bodies(source, opener=GO_GROUP_OPEN):
     """Corps des déclarations groupées (`var (` … `)` en début de ligne). PURE (testée).
+
+    `opener` restreint au besoin le mot-clé (GO_TYPE_GROUP_OPEN : groupes `type (` seuls).
 
     En DEUX recherches enchaînées, pas en un seul motif `ouverture(.*?)^\\)` : celui-ci
     repartait de chaque ouverture jusqu'à la fin du texte quand aucune `)` ne la fermait —
@@ -3698,7 +3774,7 @@ def go_group_bodies(source):
     bodies = []
     position = 0
     while True:
-        opened = GO_GROUP_OPEN.search(src_text, position)
+        opened = opener.search(src_text, position)
         if not opened:
             break
         closed = GO_GROUP_CLOSE.search(src_text, opened.end())
@@ -3796,7 +3872,7 @@ def go_object_api(source):
     champs (cf. go_object_stub). Un type sans méthode marshalable n'est pas proxifié : le harnais
     qui l'appelle ne compilera pas — message au prof, jamais un faux verdict."""
     field_list = go_capture_fields(source)
-    structs = set(GO_STRUCT.findall(source or ""))
+    structs = set(GO_STRUCT.findall(go_type_view(source)))
     if not structs:
         return []
     by_type = {s: ([], []) for s in structs}
@@ -3869,7 +3945,7 @@ def go_embedded_types(source):
     """Types EMBARQUÉS de chaque structure (champ anonyme `T` ou `*T`, étiquette admise).
     FONCTION PURE (testée)."""
     found = {}
-    for typ, body in GO_STRUCT_BODY.findall(source or ""):
+    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
         for src_line in body.splitlines():
             bare_line = src_line.split("//")[0].strip()
             field = re.fullmatch(r"\*?([A-Za-z_]\w*)(?:\s+`[^`]*`)?", bare_line)
@@ -3929,38 +4005,54 @@ GO_CONV = {"int": "int(mooditEntier(%s))", "int64": "mooditEntier(%s)",
 GO_STRUCT_BODY = re.compile(r"^type\s+(\w+)\s+struct\s*\{([^{}]*)\}", re.M | re.S)
 
 
-def go_struct_fields(source):
-    """Champs des structures du code étudiant → {type: [(champ, type)]}. PURE (testée).
+# Ligne de champ NOMMÉ : `a int`, `a, b int`, `histo []int`, `ch chan int`. Le type est tout
+# le reste de la ligne (étiquettes et commentaires déjà effacés par blank_code) : découper sur
+# les blancs faisait de `ch chan int` deux champs `ch int` et `chan int`.
+GO_FIELD_LINE = re.compile(r"([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(\S.*)")
 
-    Sert à proxifier l'IDIOME Go : `Rectangle{largeur: 3, hauteur: 4}`. Il n'y a pas de
-    constructeur dans ce langage, donc exiger une fonction-constructeur écarterait la façon
-    normale d'écrire — et c'est celle que les profs emploient."""
-    field_list = {}
-    for typ, body in GO_STRUCT_BODY.findall(source or ""):
-        entries = []
+
+def go_struct_layout(source):
+    """Champs des structures du code étudiant → {type: ([(champ, type)], [champs omis])}.
+
+    FONCTION PURE (testée). Le premier membre liste les champs TRANSPORTABLES (types de
+    GO_TYPES), le second les champs nommés d'un autre type (`histo []int`, `m map[string]int`).
+    Une structure à champ EMBARQUÉ (`Rectangle`, `*Rectangle`) ou à ligne illisible est
+    écartée : ses champs et méthodes promus ne se miroitent pas."""
+    layout = {}
+    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
+        entries, omitted = [], []
         for src_line in body.splitlines():
             bare_line = src_line.split("//")[0].strip()
             if not bare_line:
                 continue
-            pieces = bare_line.replace(",", " ").split()
-            if len(pieces) < 2 or pieces[-1] not in GO_TYPES:
+            # Seul chemin ou du texte etudiant LIBRE entrait dans la source du NOTEUR :
+            # contraint a des identifiants stricts, tout le reste ecarte la structure.
+            field = GO_FIELD_LINE.fullmatch(bare_line)
+            if not field:
                 entries = None
                 break
-            for ident in pieces[:-1]:
-                # Seul chemin ou du texte etudiant LIBRE entrait dans la source du NOTEUR :
-                # contraint a un identifiant strict, tout le reste ecarte la structure.
-                if not re.fullmatch(r"[A-Za-z_]\w*", ident):
-                    entries = None
-                    break
-                entries.append((ident, pieces[-1]))
-            if entries is None:
-                break
+            names = [n.strip() for n in field.group(1).split(",")]
+            if field.group(2) in GO_TYPES:
+                entries += [(n, field.group(2)) for n in names]
+            else:
+                omitted += names
         # Une structure SANS CHAMP (`type Calculatrice struct{}`) est capturable aussi : son
         # littéral `Calculatrice{}` est la seule façon de la construire, et l'écarter rendait
         # la question impossible à noter (« Aucune fonction exploitable »).
         if entries is not None:
-            field_list[typ] = entries
-    return field_list
+            layout[typ] = (entries, omitted)
+    return layout
+
+
+def go_struct_fields(source):
+    """Champs des structures aux champs TOUS transportables → {type: [(champ, type)]}. PURE.
+
+    Sert à proxifier l'IDIOME Go : `Rectangle{largeur: 3, hauteur: 4}`. Il n'y a pas de
+    constructeur dans ce langage, donc exiger une fonction-constructeur écarterait la façon
+    normale d'écrire — et c'est celle que les profs emploient. Les structures à champ non
+    transportable sont décidées par go_capture_fields."""
+    return {typ: fields for typ, (fields, omitted) in go_struct_layout(source).items()
+            if not omitted}
 
 
 def go_pointer_methods(source):
@@ -3975,7 +4067,7 @@ def go_pointer_methods(source):
 
 
 def go_capture_fields(source):
-    """Champs CAPTURABLES : ceux des structures aux champs tous marshalables. PURE (testée).
+    """Champs CAPTURABLES → {type: [(champ, type)]}. FONCTION PURE (testée).
 
     Décision prise ICI et nulle part ailleurs : bouchon, aiguillage et lecture d'API doivent
     s'accorder, sinon un type est miroité d'un côté et traité par poignée de l'autre.
@@ -3983,8 +4075,31 @@ def go_capture_fields(source):
     Un récepteur pointeur n'écarte PLUS la capture : c'est l'étudiant qui choisit son récepteur,
     et `func (r *Rectangle) aire() int` — réponse juste à un harnais qui construit par littéral —
     était notée 0 (« Aucune fonction exploitable »). La modification éventuelle de l'objet est
-    reportée par relecture des champs (go_pointer_methods)."""
-    return go_struct_fields(source)
+    reportée par relecture des champs (go_pointer_methods).
+
+    Structure à champ NON TRANSPORTABLE (`histo []int`, revue #246) : elle était écartée tout
+    entière, et `Rect{L: 3, H: 4}.Aire()` était « undefined: Rect » dans le harnais. Un littéral
+    à champs nommés reste valide en Go sans ce champ : seuls les champs transportables sont
+    miroités, et l'objet construit chez l'étudiant a le champ omis à sa valeur ZÉRO — exactement
+    ce que donne le littéral du harnais, qui ne peut pas le nommer (le bouchon ne le porte pas :
+    « unknown field » à la compilation du harnais, jamais un verdict). Admis SEULEMENT quand
+    cette équivalence est exacte :
+    - aucune méthode à récepteur POINTEUR : l'objet étant reconstruit à chaque appel, ce
+      qu'elle écrirait dans le champ omis serait perdu en silence (la relecture ne porte que
+      les champs transportables) — une réponse juste notée fausse ;
+    - aucune fonction-constructeur relayée : elle peut initialiser le champ omis
+      (`make(map…)`), et la capture relirait le résultat sans lui. Ce type reste à POIGNÉE,
+      comme avant (l'objet vit chez l'étudiant, champ omis compris).
+    Une méthode à récepteur valeur ne voit qu'une copie : sur un champ omis à zéro (nil pour
+    une tranche, une table, un pointeur), elle ne peut rien changer que le harnais verrait."""
+    layout = go_struct_layout(source)
+    if not any(omitted for _, omitted in layout.values()):
+        return {typ: fields for typ, (fields, _) in layout.items()}
+    pointer_types = {receiver for receiver, _ in go_pointer_methods(source)}
+    ctor_types = {(ret or "").lstrip("*") for ident, params, ret in go_funcs(source)
+                  if ident != "main" and _go_param_types(params) is not None}
+    return {typ: fields for typ, (fields, omitted) in layout.items()
+            if not omitted or (typ not in pointer_types and typ not in ctor_types)}
 
 
 def go_object_stub(obj_list, field_list=None, pointer_methods=None):
@@ -4821,7 +4936,22 @@ CPP_DECLARED_NAME = re.compile(r"(?:(?<!\w)|(?=~))(~?\w+)\s*\(")
 CPP_LEADING_CALL = re.compile(r"(\w+)\s*\(")
 CPP_LEADING_CTOR = re.compile(r"(\w+)\s*\(([^()]*)\)")
 # Methode virtuelle PURE : `= 0;` apres la parenthese fermante (et ses qualificatifs).
-CPP_PURE_VIRTUAL = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?=\s*0\s*;")
+# Retour en fin de signature admis (`virtual auto aire() const -> int = 0;`, cf. CPP_TRAILING_METHOD).
+CPP_PURE_VIRTUAL = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*\w+\s*)?(?:override\s*)?"
+                              r"=\s*0\s*;")
+# Méthode à retour en FIN de signature : `auto aire() const -> int`, puis `override`, `final`,
+# le corps, `;` ou `= 0`. Un `-> int*` (pointeur) ou `-> int&` n'est pas un scalaire transporté :
+# le motif exige que le type soit suivi de l'une de ces fins.
+CPP_TRAILING_METHOD = re.compile(
+    r"auto\s+(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?(?:&{1,2}\s*)?"
+    r"(?:noexcept(?:\s*\([^()]*\))?\s*)?->\s*(" + C_SCALAR_RET + r")"
+    r"(?=\s*(?:override\b|final\b|\{|;|=|$))")
+# Une base dans la clause d'héritage : accès et `virtual` dans un ordre ou l'autre, puis le nom.
+# Appliqué au morceau débarrassé de ses blancs, sans `\s*` libre en tête ni entre accès et nom :
+# un blanc facultatif suivi d'un mot obligatoire faisait repartir le moteur de chaque position
+# d'une longue suite de blancs (temps quadratique, cf. test_source_analysis_is_linear).
+CPP_BASE_SPEC = re.compile(r"(?:virtual\s+)?(?:(public|protected|private)\s+)?"
+                           r"(?:virtual\s+)?(?:::\s*)?(\w+)")
 
 
 def cpp_class_body_start(src_text, head_end, bounds):
@@ -4860,6 +4990,7 @@ def cpp_object_api(source):
     # leur base (`using Forme::Forme;`) et classes qui n'en déclarent aucun : de quoi leur donner,
     # après coup, les constructeurs que C++ leur fournit (voir la fin).
     bases, inheriting_ctors = {}, set()
+    all_bases = {}        # classe -> toutes ses bases (tout accès), pour les noms ambigus
     cover = span_cover(cpp_class_spans(src_text) + cpp_namespace_spans(src_text))
     heads = [m.start() for m in CPP_TEMPLATE_HEAD.finditer(src_text)]
     bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
@@ -4890,12 +5021,17 @@ def cpp_object_api(source):
         # s'appellent sur la derivee. L'heritage d'une `class` est PRIVE par defaut.
         # `final` avant la liste des bases, `virtual` avant OU après l'accès : `class Carre final
         # : public Forme` n'enregistrait pas sa base, et ses méthodes héritées manquaient.
-        base = re.match(r"\s*(?:final\s*)?:\s*(?:virtual\s+)?(public|protected|private)?\s*"
-                        r"(?:virtual\s+)?(\w+)", src_text[klass.end():begin])
+        # TOUTES les bases, pas la première seulement (`struct C : A, B`) : une méthode héritée
+        # de la deuxième base manquait au bouchon, et `C().deux()` ne compilait pas dans le
+        # noteur — 0 sur une réponse juste (revue #246).
+        base_list = cpp_base_list(src_text[klass.end():begin], is_struct)
+        base = base_list[0][0] if base_list else None
         if base:
-            bases[class_ident] = base.group(2)
-        if base and (base.group(1) == "public" or (base.group(1) is None and is_struct)):
-            parents[class_ident] = base.group(2)
+            bases[class_ident] = base
+            all_bases[class_ident] = [name for name, _public in base_list]
+        public_bases = [name for name, is_public in base_list if is_public]
+        if public_bases:
+            parents[class_ident] = public_bases
         ctors, method_list, ctor_entries = [], [], []
         declared_names, unhidden = set(), set()
         declares_ctor = False
@@ -4926,7 +5062,7 @@ def cpp_object_api(source):
                 unhidden.add(using.group(1))
                 # `using Forme::Forme;` : les constructeurs de la base deviennent ceux de la
                 # dérivée (avec leur accès), qui n'était sinon pas proxifiée.
-                if base and using.group(1) == base.group(2):
+                if base and using.group(1) == base:
                     inheriting_ctors.add(class_ident)
             else:
                 declared = CPP_DECLARED_NAME.search(head)
@@ -4950,22 +5086,29 @@ def cpp_object_api(source):
                     ctor_entries.append((None, class_ident, types, trailing_defaults(ctor.group(2))))
                 continue
             meth = re.match(r"(" + C_SCALAR_RET + r")\s+(\w+)\s*\(([^()]*)\)", bare_line)
+            # (retour, nom, paramètres) ; retour en FIN de signature (`auto aire() const ->
+            # int`) admis comme pour une fonction libre (C_FUNC_TRAILING) : la méthode était
+            # ignorée, et `r.aire()` ne compilait pas dans le noteur (revue #246).
+            parts = (meth.group(1), meth.group(2), meth.group(3)) if meth else None
+            if parts is None:
+                trailing = CPP_TRAILING_METHOD.match(bare_line)
+                if trailing:
+                    parts = (trailing.group(3), trailing.group(1), trailing.group(2))
             # `int operator()(int)` : un opérateur n'est pas une méthode nommée `operator` — le
             # serveur générait `->operator()`, qui ne compilait pas même sans que le harnais
             # nomme la classe.
-            if meth and meth.group(2) == "operator":
-                meth = None
-            if meth:
-                types = _c_param_types(meth.group(3))
+            if parts and parts[1] == "operator":
+                parts = None
+            if parts:
+                types = _c_param_types(parts[2])
                 # Retour hors des types transportables malgré le motif (`signed long signed
                 # int`, que C_SCALAR_RET accepte et que c_scalar_type refuse) : écarté, comme
                 # dans c_signatures. Gardé avec un retour None, il levait KeyError dans
                 # cpp_object_dispatch — « erreur interne », job incomplet, 502 à volonté pour du
                 # code qui compile (dans une suite de `#define` inutilisée, par exemple).
-                ret = c_scalar_type(meth.group(1))
+                ret = c_scalar_type(parts[0])
                 if types is not None and ret is not None:
-                    method_list.append((ret, meth.group(2), types,
-                                        trailing_defaults(meth.group(3))))
+                    method_list.append((ret, parts[1], types, trailing_defaults(parts[2])))
         ctors = [types for _r, _n, types in with_default_arities(ctor_entries)]
         # Une fois par signature : `int valeur() const` et `int valeur()` (surcharge sur
         # `const`) donnaient deux bouchons identiques, refusés par le compilateur du noteur.
@@ -4989,6 +5132,10 @@ def cpp_object_api(source):
     # portait pas — et une derivee sans methode propre n'etait meme pas proxifiee (« 'Carre'
     # was not declared »). 0 sur une reponse juste qui herite au lieu de redefinir.
     merged = inherit_instance_methods(apis, parents, hiding)
+    # Héritage MULTIPLE : un nom hérité de deux bases (`A::id` et `B::id`) est ambigu pour le
+    # compilateur — l'appel `->id()` du serveur faisait refuser tout le programme, même si le
+    # harnais ne s'en sert pas. Il n'est pas proxifié.
+    cpp_drop_ambiguous(merged, apis, all_bases, hiding)
     # Constructeurs qu'une DÉRIVÉE reprend de sa base du code soumis par `using Base::Base;`
     # (ceux, publics, que la base déclare), le long des chaînes de dérivation.
     # 0 sur une réponse juste sinon : « 'Carre' was not declared ».
@@ -5038,6 +5185,226 @@ def cpp_inherit_constructors(apis, bases, inheriting_ctors):
                             "par `using Base::Base;` dépassent %d, toutes classes confondues. "
                             "Réduisez le nombre de constructeurs ou de classes dérivées."
                             % MAX_INHERITED_METHODS)
+
+
+def cpp_base_list(clause, is_struct):
+    """Bases d'une clause d'héritage C++ → [(nom, publique)], dans l'ordre. PURE (testée).
+
+    `clause` : le texte entre le nom de la classe et l'accolade de son corps (` final : public
+    A, B`). Découpée aux virgules de premier niveau : celles d'une base générique (`Paire<int,
+    int>`) n'en séparent pas deux. Une base est publique si elle l'est écrite, ou si elle n'a pas
+    d'accès écrit dans une `struct` (l'héritage d'une `class` est privé par défaut). Un nom
+    qualifié (`ns::A`) donne son premier mot, que l'extraction ne connaît pas : sans effet."""
+    opened = re.match(r"\s*(?:final\s*)?:", clause or "")
+    if not opened:
+        return []
+    rest = clause[opened.end():]
+    pieces, depth, start = [], 0, 0
+    for i, c in enumerate(rest):
+        if c in "<(":
+            depth += 1
+        elif c in ">)" and depth:
+            depth -= 1
+        elif c == "," and depth == 0:
+            pieces.append(rest[start:i])
+            start = i + 1
+    pieces.append(rest[start:])
+    result = []
+    for piece in pieces:
+        hit = CPP_BASE_SPEC.match(piece.strip())
+        if hit:
+            result.append((hit.group(2),
+                           hit.group(1) == "public" or (hit.group(1) is None and is_struct)))
+    return result
+
+
+def cpp_name_origins(klass, ident, all_bases, hiding):
+    """Classes du code soumis qui DÉCLARENT `ident` et que la recherche de nom atteint depuis les
+    bases de `klass` (toutes, tout accès : l'accès ne compte pas pour l'ambiguïté). PURE
+    (testée). Une classe qui déclare le nom arrête la recherche sur sa branche (masquage) ; une
+    même classe atteinte par deux chemins (losange) ne compte qu'une fois. Parcours borné à
+    MAX_ANCESTORS classes, comme l'héritage lui-même."""
+    origins, visited = set(), set()
+    queue = collections.deque(all_bases.get(klass, ()))
+    while queue and len(visited) <= MAX_ANCESTORS:
+        base = queue.popleft()
+        if base in visited or base == klass:
+            continue
+        visited.add(base)
+        if ident in hiding.get(base, ()):
+            origins.add(base)
+        else:
+            queue.extend(all_bases.get(base, ()))
+    return origins
+
+
+def cpp_drop_ambiguous(merged, apis, all_bases, hiding):
+    """Retire (EN PLACE) de `merged` les méthodes héritées dont le nom est AMBIGU en héritage
+    multiple : déclaré par deux bases distinctes, sans redéfinition dans la classe. PURE quant
+    au reste (testée). Le serveur appelle `->id()` pour chaque méthode proxifiée, et l'appel
+    ambigu faisait refuser tout le programme de l'étudiant, que le harnais s'en serve ou non.
+    Sans héritage multiple dans le code soumis, rien n'est parcouru."""
+    if not any(len(found) > 1 for found in all_bases.values()):
+        return
+    for klass, methods in merged.items():
+        own = {m[1] for m in apis[klass][1]} | set(hiding.get(klass, ()))
+        ambiguous = {}
+        kept = []
+        for method in methods:
+            ident = method[1]
+            if ident not in own and ident not in ambiguous:
+                ambiguous[ident] = len(cpp_name_origins(klass, ident, all_bases, hiding)) > 1
+            if ident in own or not ambiguous[ident]:
+                kept.append(method)
+        merged[klass] = kept
+
+
+# Directive et déclaration `using` de PREMIER NIVEAU : `using namespace geo;`, `using
+# util::doubler;` (nom qualifié, au moins un `::`). Un alias `using T = int;` n'en est pas une.
+CPP_USING_NAMESPACE = re.compile(r"^[ \t]*using\s+namespace\s+(?:::\s*)?(\w+(?:\s*::\s*\w+)*)\s*;",
+                                 re.M)
+CPP_USING_DECLARATION = re.compile(r"^[ \t]*using\s+(?:::\s*)?(\w+(?:\s*::\s*\w+)*)\s*::\s*(\w+)\s*;",
+                                   re.M)
+CPP_NAMED_NAMESPACE = re.compile(r"\bnamespace\s+(\w+(?:\s*::\s*\w+)*)\s*\{")
+
+
+def cpp_namespace_blocks(source):
+    """Corps des espaces de noms NOMMÉS → [(nom complet, début, fin)], dans l'ordre. PURE (testée).
+
+    Le nom complet suit l'imbrication : `namespace a { namespace b {` et `namespace a::b {` donnent
+    tous deux `a::b`. Un espace de noms rouvert donne un bloc par ouverture."""
+    src_text = source or ""
+    blocks, stack = [], []
+    for hit in CPP_NAMED_NAMESPACE.finditer(src_text):
+        begin = hit.end() - 1
+        finish = block_end(src_text, begin)
+        while stack and stack[-1][0] <= hit.start():
+            stack.pop()
+        name = re.sub(r"\s+", "", hit.group(1))
+        full = (stack[-1][1] + "::" + name) if stack else name
+        blocks.append((full, begin, finish))
+        stack.append((finish, full))
+    return blocks
+
+
+def cpp_namespace_imports(source, method_list=(), obj_list=()):
+    """Fonctions et classes d'un espace de noms NOMMÉ amenées au premier niveau par `using`.
+    FONCTION PURE (testée). Rend (fonctions, classes, portées) à ajouter à l'API.
+
+    `using namespace geo;` ou `using util::doubler;` au premier niveau : le harnais écrit
+    `doubler(4)`, comme l'étudiant dans son `main`, mais l'extraction écartait tout espace de
+    noms nommé (cf. cpp_namespace_spans) — « Le harnais ne compile pas », 0 sur une réponse
+    juste (revue #246). Le bouchon du noteur porte le nom tel que le harnais l'écrit ; le
+    serveur appelle par le nom QUALIFIÉ (`::util::doubler`, `::geo::Rect`), qui ne dépend ni de
+    l'ordre des `using` ni d'un homonyme d'un autre espace de noms. `portées` : (nom, types) →
+    espace de noms pour une fonction, nom → espace de noms pour une classe.
+
+    Ce que le premier niveau déclare déjà (`method_list`, `obj_list`) l'emporte, comme pour la
+    recherche qualifiée `::f` de C++ ; `std` n'est jamais importé (ce n'est pas du code soumis)."""
+    src_text = source or ""
+    depths = _closings(src_text)[0] if src_text else []
+    imports = []          # (espace de noms, nom ou None pour tout l'espace)
+    for hit in CPP_USING_NAMESPACE.finditer(src_text):
+        if depths[hit.start(1)] == 0:
+            imports.append((re.sub(r"\s+", "", hit.group(1)), None))
+    for hit in CPP_USING_DECLARATION.finditer(src_text):
+        if depths[hit.start(1)] == 0:
+            imports.append((re.sub(r"\s+", "", hit.group(1)), hit.group(2)))
+    imports = [(space, name) for space, name in dict.fromkeys(imports)
+               if space != "std" and not space.startswith("std::")]
+    if not imports:
+        return [], [], {}
+    # Blocs indexés par nom complet : comparer chaque `using` à chaque bloc coûtait leur produit.
+    blocks = {}
+    for full, begin, finish in cpp_namespace_blocks(src_text):
+        blocks.setdefault(full, []).append((begin, finish))
+    seen_methods = {(m[1], tuple(m[2])) for m in method_list}
+    seen_classes = {o[0] for o in obj_list}
+    methods, objects, scopes = [], [], {}
+    extracted = {}
+    for space, name in imports:
+        for begin, finish in blocks.get(space, ()):
+            if (begin, finish) not in extracted:
+                # Extraites UNE fois par bloc, et rangées par nom : une déclaration `using
+                # util::f;` ne parcourt que les `f` du bloc, pas toutes ses fonctions.
+                body = src_text[begin + 1:finish]
+                by_name = {}
+                for method in c_signatures(body, cpp=True):
+                    by_name.setdefault(method[1], []).append(method)
+                found = cpp_object_api(body)
+                extracted[(begin, finish)] = (by_name, found, {o[0]: [o] for o in found})
+            by_name, found_objects, objects_by_name = extracted[(begin, finish)]
+            chosen = ([m for group in by_name.values() for m in group] if name is None
+                      else by_name.get(name, []))
+            for method in chosen:
+                key = (method[1], tuple(method[2]))
+                if key not in seen_methods:
+                    seen_methods.add(key)
+                    methods.append(method)
+                    scopes[key] = space
+            for obj in found_objects if name is None else objects_by_name.get(name, []):
+                if obj[0] not in seen_classes:
+                    seen_classes.add(obj[0])
+                    objects.append(obj)
+                    scopes[obj[0]] = space
+    return methods, objects, scopes
+
+
+# Fonction ou méthode à type de retour DÉDUIT : `auto f(int n) {` (ou `decltype(auto)`), sans
+# `->` avant le corps. Qualificatifs bornés comme dans C_FUNC.
+CPP_DEDUCED_RETURN = re.compile(
+    r"^[ \t]*" + C_ATTRIBUTES
+    + r"(?:(?:static|inline|constexpr|consteval|friend)\s+){0,8}"
+    r"(?:decltype\s*\(\s*auto\s*\)|auto)\s+(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?(?:&{1,2}\s*)?"
+    r"(?:noexcept(?:\s*\([^()]*\))?\s*)?(?:(?:override|final)\s*){0,2}\{", re.M)
+
+
+def cpp_deduced_return_refusal(source, harness_code, method_list=(), obj_list=()):
+    """Refus d'une fonction ou méthode à retour DÉDUIT que le harnais appelle, sinon None.
+    FONCTION PURE (testée).
+
+    `auto doubler(int n) { return n * 2; }` : le type rendu n'est connu que du compilateur, et
+    le bouchon du noteur, qui ne voit pas le code soumis, ne peut pas le déclarer — la fonction
+    était ignorée et le harnais ne compilait pas, sans dire pourquoi. Le refus nomme la forme et
+    dit quoi écrire. Seulement si le HARNAIS l'appelle — une fonction d'aide `auto` est libre —
+    et si aucune fonction ou méthode transportable du même nom n'est déjà relayée : appel libre
+    `doubler(` (ni `x.`, ni `->`, ni `::` devant : `std::max` n'appelle pas une `auto max`
+    soumise), appel de méthode `.aire(` ou `->aire(`."""
+    src_text = source or ""
+    hits = list(CPP_DEDUCED_RETURN.finditer(src_text))
+    if not hits:
+        return None
+    harness = blank_code(harness_code or "")
+    classes = span_cover(cpp_class_spans(src_text))
+    namespaces = span_cover(cpp_namespace_spans(src_text))
+    relayed = ({m[1] for m in method_list} | {o[0] for o in obj_list}
+               | {m[1] for o in obj_list for m in o[2]})
+    names = []
+    for hit in hits:
+        ident = hit.group(1)
+        # Filtre par les MOTS du harnais (ensemble en cache) d'abord : un motif compilé et
+        # cherché pour chacune de milliers de fonctions `auto` soumises coûtait leur produit.
+        if (ident in relayed or not harness_mentions(harness_code, ident)
+                or any(n == ident for n, _ in names)):
+            continue
+        if covered(classes, hit.start(1)):
+            called = re.search(r"(?:\.|->)\s*%s\s*\(" % re.escape(ident), harness)
+        elif covered(namespaces, hit.start(1)):
+            continue
+        else:
+            called = re.search(r"(?<![\w.:>])%s\s*\(" % re.escape(ident), harness)
+        if called:
+            names.append((ident, " ".join(hit.group(2).split())))
+    if not names:
+        return None
+    listed = ", ".join("« %s »" % n for n, _ in names)
+    ident, params = names[0]
+    return ("Type de retour déduit non pris en charge : %s %s déclarée%s avec « auto » sans type "
+            "de retour écrit, que la notation ne peut pas connaître sans compiler votre code. "
+            "Écrivez le type de retour (int, long ou double), par exemple « int %s(%s) { … } » "
+            "ou « auto %s(%s) -> int { … } »."
+            % (listed, "est" if len(names) == 1 else "sont",
+               "" if len(names) == 1 else "s", ident, params, ident, params))
 
 
 def _member_pieces(body, offset, depths, level):
@@ -5187,11 +5554,14 @@ C_SERVER_KEYWORDS = ("static", "extern", "const", "char", "int", "long", "double
 C_SERVER_READ = {"int": "moodit_lit_int", "long": "moodit_lit_long", "double": "moodit_lit_double"}
 
 
-def cpp_object_dispatch(obj_list):
+def cpp_object_dispatch(obj_list, scopes=None):
     """Aiguillage OBJET côté étudiant : une table PAR CLASSE, construction réelle. PURE (testée).
 
     Table de pointeurs et `new`, sans `<vector>` : le serveur n'inclut AUCUN en-tête (cf.
-    C_SERVER_RUNTIME), et `new K(…)` ne demande à la classe ni copie ni déplacement."""
+    C_SERVER_RUNTIME), et `new K(…)` ne demande à la classe ni copie ni déplacement. `scopes` :
+    classe → espace de noms d'une classe importée par `using` (cf. cpp_namespace_imports), que
+    le serveur nomme qualifiée (`::geo::Rect`) ; les identifiants `moodit_` gardent le nom nu."""
+    scopes = scopes or {}
     stacks, branches = [], []
     if obj_list:
         # Construction VÉRIFIÉE à la compilation : une classe restée abstraite sans le déclarer
@@ -5212,8 +5582,9 @@ def cpp_object_dispatch(obj_list):
     for klass, ctors, method_list in obj_list:
         # `::K` : avec un `using namespace std;` soumis, une classe `list` ou `pair` était
         # ambiguë pour le serveur ; le nom qualifié désigne celle du code soumis.
+        typed = scopes[klass] + "::" + klass if klass in scopes else klass
         stacks.append("static ::%s **moodit_objets_%s = 0;\nstatic int moodit_n_%s = 0;"
-                      % (klass, klass, klass))
+                      % (typed, klass, klass))
         for types in ctors:
             reads = "\n".join(
                 "        %s moodit_a%d = %s(moodit_jeton());"
@@ -5234,8 +5605,8 @@ def cpp_object_dispatch(obj_list):
         moodit_printf("\\n%%s|ok|%%d\\n", moodit_id, moodit_n_%s - 1);
         moodit_fflush(moodit_stdout);
         return;
-    }""" % (c_dispatch_key(klass, types), reads, klass, klass, args, klass, klass, klass, klass,
-            klass, klass, klass, klass))
+    }""" % (c_dispatch_key(klass, types), reads, typed, typed, args, klass, typed, klass, klass,
+            typed, klass, klass, klass))
         for ret, ident, types in method_list:
             reads = "\n".join(
                 "        %s moodit_a%d = %s(moodit_jeton());"
@@ -5735,11 +6106,14 @@ def c_binary_linked_symbols(code, expired, nm_out):
         return []
 
 
-def c_server_source(methods, student_source, cpp=False, obj_list=()):
+def c_server_source(methods, student_source, cpp=False, obj_list=(), scopes=None):
     """Programme ÉTUDIANT C/C++ : son code (main renommé) + aiguillage typé. PURE (testée).
 
     Après le code soumis, le serveur n'emploie QUE des mots-clés, des noms `moodit_` et les
-    noms des fonctions et classes soumises (cf. C_SERVER_RUNTIME)."""
+    noms des fonctions et classes soumises (cf. C_SERVER_RUNTIME). `scopes` (C++) : espace de
+    noms des fonctions et classes importées par `using` (cf. cpp_namespace_imports), appelées
+    par leur nom qualifié."""
+    scopes = scopes or {}
     branches = []
     for ret, ident, types in methods:
         reads = []
@@ -5753,6 +6127,8 @@ def c_server_source(methods, student_source, cpp=False, obj_list=()):
         # `divides`, `modulus`, `plus` ou `identity` portait le nom d'un type de la bibliothèque
         # et l'appel nu du serveur était ambigu — la réponse ne compilait plus.
         scope = "::" if cpp else ""
+        if cpp and (ident, tuple(types)) in scopes:
+            scope = "::" + scopes[(ident, tuple(types))] + "::"
         branches.append("""    if (moodit_egal(moodit_op, "call") && moodit_egal(moodit_nom, "%s")) {
 %s
         moodit_printf("\\n%%s|ok|%s\\n", moodit_id, (%s) %s%s(%s));
@@ -5760,7 +6136,7 @@ def c_server_source(methods, student_source, cpp=False, obj_list=()):
         return;
     }""" % (c_dispatch_key(ident, types), "\n".join(reads), C_TYPES[ret], ret, scope, ident,
             args))
-    stacks, object_branches = cpp_object_dispatch(obj_list)
+    stacks, object_branches = cpp_object_dispatch(obj_list, scopes)
     return ("#define main __moodit_student_main\n"
             + (student_source or "")
             + "\n#undef main\n"
@@ -5843,9 +6219,23 @@ def rust_signatures(source):
 RUST_STRUCT = re.compile(
     r"^[ \t]*(?:#\[[^\]\n]{0,200}\][ \t]*){0,8}(?:pub(?:\([^)\n]{0,80}\))?\s+)?struct\s+(\w+)", re.M)
 # `impl Type {` et `impl Trait for Type {` (génériques tolérés) : les méthodes d'un trait
-# implémenté s'appellent sur l'objet comme les autres. Groupe 1 : le trait, groupe 2 : le type.
+# implémenté s'appellent sur l'objet comme les autres. Groupes nommés : `trait` (le chemin du
+# trait), `type`, et `kw` (le mot `impl`, dont la profondeur dit le premier niveau).
+# Revue #246, formes légitimes qui valaient 0 :
+# - trait désigné par un CHEMIN (`impl formes::Norme for Point`) : l'`impl` était ignoré ;
+# - attributs sur la ligne (`#[allow(dead_code)] impl Point {`), bornés comme dans RUST_STRUCT ;
+# - `impl` après `}` ou `;` sur la même ligne (`struct P { x: i32 } impl P {`), comme RUST_FN :
+#   le premier niveau se juge par code_depths, pas par l'indentation.
+# Chemin borné (8 segments) et sans fin de ligne, comme les autres motifs (temps linéaire).
 RUST_IMPL = re.compile(
-    r"^[ \t]*impl(?:\s*<[^<>{};]*>)?\s+(?:(\w+)(?:\s*<[^<>{};]*>)?\s+for\s+)?(\w+)\s*\{", re.M)
+    r"(?:^|(?<=[{};]))[ \t]*(?:#\[[^\]\n]{0,200}\][ \t]*){0,8}(?:unsafe[ \t]+)?(?P<kw>impl)"
+    r"(?:\s*<[^<>{};]*>)?\s+"
+    r"(?:(?P<trait>(?:::)?(?:\w+::){0,8}\w+)(?:\s*<[^<>{};]*>)?\s+for\s+)?(?P<type>\w+)\s*\{",
+    re.M)
+# Module de premier niveau (`mod formes {`) : un trait désigné par `formes::Norme` y est joignable
+# par `crate::formes::Norme`.
+RUST_MOD = re.compile(
+    r"^[ \t]*(?:#\[[^\]\n]{0,200}\][ \t]*){0,8}(?:pub(?:\([^)\n]{0,80}\))?\s+)?mod\s+(\w+)\s*\{", re.M)
 # En-tête de trait borné (1 000 caractères) : sans borne, `trait a` répété sans accolade faisait
 # lire tout le reste depuis chaque occurrence (temps quadratique, revue #246).
 RUST_TRAIT = re.compile(r"^[ \t]*(?:pub(?:\([^)\n]{0,80}\))?\s+)?trait\s+(\w+)[^{};]{0,1000}\{", re.M)
@@ -5853,6 +6243,17 @@ RUST_TRAIT = re.compile(r"^[ \t]*(?:pub(?:\([^)\n]{0,80}\))?\s+)?trait\s+(\w+)[^
 
 def rust_impl_blocks(source):
     """Blocs `impl` et leurs fonctions DIRECTES → [(type, [(nom, params, retour)])], dans l'ordre
+    du texte. FONCTION PURE (testee). Cf. _rust_impl_entries, qui garde aussi le trait."""
+    return [(typ, functions) for typ, _, functions in _rust_impl_entries(source)]
+
+
+def _rust_trait_name(path):
+    """Dernier segment d'un chemin de trait (`formes::Norme` → `Norme`). PURE."""
+    return path.rsplit("::", 1)[-1] if path else path
+
+
+def _rust_impl_entries(source):
+    """Blocs `impl` → [(type, chemin du trait ou None, [(nom, params, retour)])], dans l'ordre
     du texte. FONCTION PURE (testee).
 
     Une fonction imbriquee dans une methode n'est pas une methode du type : elle est ecartee par
@@ -5896,11 +6297,14 @@ def rust_impl_blocks(source):
     for impl in RUST_IMPL.finditer(src_text):
         # `impl` de PREMIER NIVEAU seulement, comme les structures (rust_top_level) : celui d'un
         # type de module ou de corps de fonction n'est pas joignable par `crate::Type`.
-        if depths[src_text.index("impl", impl.start())] != 0 and impl.group(2) not in rooted:
+        # Profondeur du MOT `impl` (groupe `kw`) : un attribut sur la ligne peut contenir le texte
+        # « impl » et fausser une recherche du mot.
+        if depths[impl.start("kw")] != 0 and impl.group("type") not in rooted:
             continue
         functions = [(h.group(1), h.group(2), h.group(3)) for h in direct_functions(impl.end() - 1)]
         declared = {f[0] for f in functions}
-        added = [f for f in defaults.get(impl.group(1), []) if f[0] not in declared]
+        added = [f for f in defaults.get(_rust_trait_name(impl.group("trait")), [])
+                 if f[0] not in declared]
         inherited += len(added)
         if inherited > MAX_INHERITED_METHODS:
             raise SubmissionRefused(
@@ -5908,20 +6312,94 @@ def rust_impl_blocks(source):
                 "les `impl` dépassent %d, toutes implémentations confondues. Réduisez le nombre "
                 "de méthodes par défaut ou d'implémentations." % MAX_INHERITED_METHODS)
         functions += added
-        blocks.append((impl.group(2), functions))
+        trait = re.sub(r"\s+", "", impl.group("trait")) if impl.group("trait") else None
+        blocks.append((impl.group("type"), trait, functions))
     return blocks
 
 
 def rust_implemented_traits(source):
-    """Traits de PREMIER NIVEAU du code soumis implémentés par un de ses types. PURE (testée).
+    """Chemins, depuis la racine, des traits implémentés dans le code soumis et JOIGNABLES par
+    `crate::…`. PURE (testée).
 
     Le serveur vit dans un module à part : une méthode de trait ne s'y appelle que si le trait est
-    en portée. Ils y sont importés en `use crate::Trait as _;` (aucun nom ajouté)."""
+    en portée. Ils y sont importés en `use crate::<chemin> as _;` (aucun nom ajouté). Joignable :
+    - nom seul (`impl Norme for P`, `impl` de premier niveau) déclaré au premier niveau, ou amené
+      à la racine par un `use` (`use formes::Norme;`) — revue #246 : seul le premier cas était
+      importé, et `p.norme()` faisait refuser le serveur (E0599) sur une réponse juste ;
+    - chemin (`impl formes::Norme for P`) dont le premier segment est un module de premier niveau
+      ou un nom amené à la racine (`use std::fmt;` puis `fmt::Display`) ;
+    - chemin absolu `crate::…`, d'où qu'il soit écrit. `self::` au premier niveau vaut `crate::`.
+    Un chemin externe (`::std::…`) ou relatif à un module n'est pas importé : ses méthodes ne
+    sont pas relayables de toute façon, ou le trait n'est pas nommable depuis la racine."""
     src_text = source or ""
     depths, _ = _closings(src_text)
     top_level = {t.group(1) for t in RUST_TRAIT.finditer(src_text) if depths[t.start(1)] == 0}
-    return sorted({impl.group(1) for impl in RUST_IMPL.finditer(src_text)
-                   if impl.group(1) in top_level})
+    modules = {m.group(1) for m in RUST_MOD.finditer(src_text) if depths[m.start(1)] == 0}
+    rooted = rust_root_names(src_text)
+    paths = set()
+    for impl in RUST_IMPL.finditer(src_text):
+        if not impl.group("trait"):
+            continue
+        path = impl.group("trait")
+        if path.startswith("crate::"):
+            paths.add(path[len("crate::"):])
+            continue
+        if depths[impl.start("kw")] != 0:
+            # `impl` d'un module (type réexporté) : comme avant, seul un trait de premier niveau
+            # nommé seul est importé ; un chemin y serait relatif au module.
+            if path in top_level:
+                paths.add(path)
+            continue
+        if path.startswith("self::"):
+            path = path[len("self::"):]
+        head, sep, _ = path.partition("::")
+        if (head in top_level or head in rooted) if not sep else (head in modules or head in rooted):
+            paths.add(path)
+    return sorted(paths)
+
+
+def rust_ambiguous_methods(source):
+    """Méthodes AMBIGUËS → [(type, méthode, [traits])]. FONCTION PURE (testée).
+
+    Deux traits qui déclarent la même méthode, implémentés par le même type, sans méthode
+    inhérente de ce nom (qui, elle, aurait la priorité) : en Rust, `objet.m()` est refusé
+    (E0034) dès que les deux traits sont en portée — c'est le cas dans le serveur, qui les
+    importe tous. Revue #246 : le serveur appelait `objet.m()` et ne compilait pas, « Échec de
+    compilation » sur une réponse juste. Ces méthodes ne sont pas relayées (rust_object_api), et
+    un harnais qui les appelle est refusé avec un message qui les nomme (run_rust_rpc)."""
+    return _rust_ambiguous(_rust_impl_entries(source))
+
+
+def _rust_ambiguous(entries):
+    """Cf. rust_ambiguous_methods, sur des blocs déjà lus (_rust_impl_entries). PURE."""
+    inherent = {}                          # type -> noms des fonctions inhérentes
+    from_traits = {}                       # (type, nom) -> chemins des traits, ordre du texte
+    for typ, trait, functions in entries:
+        for ident, _, _ in functions:
+            if trait is None:
+                inherent.setdefault(typ, set()).add(ident)
+            else:
+                from_traits.setdefault((typ, ident), []).append(trait)
+    return [(typ, ident, traits) for (typ, ident), traits in from_traits.items()
+            if len(traits) > 1 and ident not in inherent.get(typ, ())]
+
+
+def check_rust_ambiguous_calls(source, harness):
+    """Refuse (SubmissionRefused) un cas dont le harnais appelle une méthode AMBIGUË du code
+    soumis (rust_ambiguous_methods). FONCTION PURE (testée).
+
+    Non relayée, elle manquerait au bouchon et le cas sortirait « Le harnais ne compile pas »,
+    sans dire pourquoi. Un harnais qui ne l'appelle pas est noté normalement. Appel par point
+    (`p.m(`) ou par chemin (`<P as A>::m(`, `A::m(`) : aucun des deux n'existe dans le bouchon."""
+    for typ, ident, traits in rust_ambiguous_methods(source):
+        if re.search(r"(?:\.|::)\s*%s\s*\(" % re.escape(ident), harness or ""):
+            raise SubmissionRefused(
+                "Méthode ambiguë : `%s` de `%s` est déclarée par plusieurs traits implémentés "
+                "par ce type (%s). En Rust, l'appel `objet.%s()` est alors refusé (E0034) et la "
+                "notation ne peut pas choisir l'un des traits à votre place. Donnez à cette "
+                "méthode un nom distinct dans chaque trait, ou définissez-la directement dans "
+                "un `impl %s { … }`." % (ident, typ, ", ".join("`%s`" % t for t in traits),
+                                          ident, typ))
 
 
 
@@ -6011,13 +6489,19 @@ def rust_object_api(source):
     by_type = {}                           # type -> (ctors, methodes), ordre d'apparition
     captured = rust_capture_fields(src_text)   # UNE fois : relu dans la boucle, c'etait quadratique
     parsed = {}                            # liste de paramètres -> _rust_param_types
-    for typ, functions in rust_impl_blocks(src_text):
+    entries = _rust_impl_entries(src_text)
+    # Méthode de deux traits à la fois (E0034 sur `objet.m()`) : non relayée, cf.
+    # rust_ambiguous_methods. Le reste du type l'est, la réponse reste notable.
+    ambiguous = {(typ, ident) for typ, ident, _ in _rust_ambiguous(entries)}
+    for typ, _, functions in entries:
         if typ not in structs:
             continue
         # Plusieurs blocs `impl` pour le meme type se CUMULENT : le constructeur d'un premier
         # bloc etait perdu quand les methodes venaient d'un second.
         ctors, method_list = by_type.setdefault(typ, ([], []))
         for ident, params, ret in functions:
+            if (typ, ident) in ambiguous:
+                continue
             # Lu UNE fois par liste de paramètres : une méthode par défaut d'un trait est la même
             # chaîne dans chaque `impl` qui la reçoit, et la relire à chaque fois coûtait 70 s
             # (une méthode de 4 000 paramètres reportée sur 1 500 types).
@@ -6566,8 +7050,14 @@ def rust_without_main(source):
 # `static` etaient relues depuis chacune d'elles — une trentaine de secondes par cas.
 CS_MODS = (r"(?:public|internal|protected|private|static|new|virtual|override|sealed"
            r"|abstract|extern|unsafe|partial)")
+# Attributs ECRITS SUR LA LIGNE de la declaration (`[Obsolete] public static int F(int x)`) :
+# l'ancre exigeait un modificateur ou le type juste apres le debut de ligne, et la methode
+# etait perdue — bouchon absent, « le harnais ne compile pas » sur une reponse juste (revue
+# #246). Bornes a huit, sans crochet ni fin de ligne a l'interieur : chaque tentative s'arrete
+# au crochet suivant, donc pas de relecture quadratique d'une ligne de `[` jamais fermes.
+CS_ATTRS = r"(?:\[[^\[\]\n]*\][ \t]*){0,8}"
 CS_METHOD = re.compile(
-    r"(?:^|[{};])[ \t]*(?=(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
+    r"(?:^|[{};])[ \t]*" + CS_ATTRS + r"(?=(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
     r"(int|long|double|bool|string)\s+(\w+)\s*\(([^()]*)\)", re.M)
 CS_TYPES = {"int": "int", "long": "long", "double": "double", "bool": "bool", "string": "string"}
 
@@ -6954,9 +7444,17 @@ public static class MooditServer {
                 if (nom == "new") {
                     Type cible2 = global::MooditCibles.PRINCIPALE;
                     bool construit = false;
+                    // STRUCTURE sans argument : son constructeur implicite (mise à zéro), que
+                    // GetConstructors ne rend pas. Avant les constructeurs déclarés, comme en
+                    // C# : `new Point()` ne prend jamais un `Point(int x = 1)` à défauts.
+                    if (cible2.IsValueType && parts.Length == 3) {
+                        OBJETS.Add(Activator.CreateInstance(cible2));
+                        construit = true;
+                    }
                     foreach (var c in ParArite(cible2.GetConstructors(
                             BindingFlags.Public | BindingFlags.NonPublic
                             | BindingFlags.Instance))) {
+                        if (construit) { break; }
                         if (!Signe(c.GetParameters(), parts[2], parts.Length - 3)) { continue; }
                         OBJETS.Add(c.Invoke(Convertis(c.GetParameters(), parts, 3)));
                         construit = true;
@@ -7025,10 +7523,11 @@ public static class MooditServer {
 # Meme relaxation qu en Java, et pour la meme raison : en C# un membre est prive PAR DEFAUT.
 # ANCREES EN DEBUT DE LIGNE : sans cela, `public` devenu facultatif, un `new Rectangle(3, 4)`
 # au milieu d une expression serait pris pour une declaration de constructeur.
-CS_CTOR_TPL = (r"(?:^|[{};])[ \t]*(?:(?:public|internal|protected|private|static|extern)\s+){0,8}"
+CS_CTOR_TPL = (r"(?:^|[{};])[ \t]*" + CS_ATTRS.replace("%", "%%")
+               + r"(?:(?:public|internal|protected|private|static|extern)\s+){0,8}"
                r"%s\s*\(([^()]*)\)")
 CS_INSTANCE = re.compile(
-    r"(?:^|[{};])[ \t]*(?!(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
+    r"(?:^|[{};])[ \t]*" + CS_ATTRS + r"(?!(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
     r"(int|long|double|bool|string)\s+(\w+)\s*\(([^()]*)\)", re.M)
 
 
@@ -7064,8 +7563,13 @@ def cs_object_api(source, klass):
     # AUCUN constructeur declare : C# fournit le constructeur par defaut, comme Java.
     # Seulement pour une classe DECLAREE dans le code soumis.
     declares = re.findall(CS_CTOR_TPL % re.escape(klass), source or "", re.M)
-    if not declares and re.search(r"\bclass\s+%s\b" % re.escape(klass), source or ""):
+    if not declares and re.search(r"\b(?:class|struct)\s+%s\b" % re.escape(klass), source or ""):
         ctors = [[]]
+    # Une STRUCTURE garde son constructeur sans paramètre même si elle en déclare d'autres :
+    # `new Point()` compile chez l'étudiant, il doit compiler dans le noteur. Le serveur le
+    # construit par Activator (GetConstructors ne le rend pas).
+    if klass in _cs_struct_names(source or "") and [] not in ctors:
+        ctors.append([])
     method_list = [(ret, ident, list(types))
                    for ret, ident, types in _cs_members_with_inherited(source or "").get(klass, [])]
     return ctors, dedupe_signatures(method_list)
@@ -7091,7 +7595,7 @@ def cs_relayed_params(source):
 
 
 # `class Carre : Forme, IComparable` : la PREMIERE base est la classe mère quand c'en est une.
-CS_BASE = re.compile(r"\bclass\s+(\w+)\s*(?:<[^<>{};]*>)?\s*:\s*([\w.]+)")
+CS_BASE = re.compile(r"\b(?:class|struct)\s+(?!where\b)(\w+)\s*(?:<[^<>{};]*>)?\s*:\s*([\w.]+)")
 
 
 @functools.lru_cache(maxsize=8)
@@ -7116,12 +7620,41 @@ def _cs_members_with_inherited(src_text):
     return {name: methods for name, methods in merged.items() if methods}
 
 
-CS_CLASS = re.compile(r"\bclass\s+(\w+)")
+# `struct` comme `class` : une question POO écrite en structure (`public struct Rectangle`)
+# n'était pas proxifiée — pas de bouchon, CS0246 « le harnais ne compile pas » sur une
+# réponse juste, alors que la même chose en `class` réussissait (revue #246). Le mot-clé
+# `where` est écarté : `where T : class where U : …` (contrainte générique) faisait sinon
+# une classe nommée `where`.
+CS_CLASS = re.compile(r"\b(?:class|struct)\s+(?!where\b)(\w+)")
+CS_STRUCT = re.compile(r"\bstruct\s+(?!where\b)(\w+)")
 
 
 @functools.lru_cache(maxsize=8)
+def _cs_struct_names(src_text):
+    """Noms des structures (`struct`) du texte, mémoïsé. Une structure a TOUJOURS un
+    constructeur sans paramètre (mise à zéro), même quand elle en déclare d'autres."""
+    return frozenset(CS_STRUCT.findall(src_text))
+
+
 def _cs_instance_members(src_text):
-    """Methodes d'instance de CHAQUE classe du texte → {classe: [(retour, nom, [types])]}.
+    """Methodes d'instance de CHAQUE classe du texte (cf. _cs_direct_members). Memoise."""
+    return _cs_direct_members(src_text, False)
+
+
+def cs_class_signatures(source, klass):
+    """Méthodes STATIQUES déclarées DIRECTEMENT dans `klass` → [(retour, nom, [types])]. PURE
+    (testée).
+
+    La mise à plat des statiques (cs_signatures) garde la première signature vue dans l'ordre
+    du texte : une classe d'aide écrite AVANT la principale avec `static string F(int)` donnait
+    son type de retour au bouchon de `Solution.F(int)` — CS0019, 0 sur une réponse juste (revue
+    #246). Le serveur cherche la principale d'abord : le bouchon la lit d'abord aussi."""
+    return list(_cs_direct_members(source or "", True).get(klass, []))
+
+
+@functools.lru_cache(maxsize=16)
+def _cs_direct_members(src_text, static):
+    """Methodes d'instance (ou STATIQUES si `static`) de CHAQUE classe du texte → {classe: [(retour, nom, [types])]}.
     Memoise (le meme texte est relu a chaque cas) ; ne pas modifier le resultat.
 
     Membre DIRECT de sa classe seulement : une autre classe du fichier (Carre a cote de
@@ -7157,7 +7690,7 @@ def _cs_instance_members(src_text):
     for i, c in enumerate(src_text):
         if c == "{":
             openings.setdefault(depths[i], []).append(i)
-    for m in CS_INSTANCE.finditer(src_text):
+    for m in (CS_METHOD if static else CS_INSTANCE).finditer(src_text):
         at_level = openings.get(depths[m.start(2)] - 1, [])
         k = bisect.bisect_left(at_level, m.start(2))
         klass = owner.get(at_level[k - 1]) if k else None
@@ -7371,7 +7904,7 @@ def cs_strip_comments(src_text):
     return "".join(res)
 
 
-CS_TOKENS = re.compile(r"[{};]|\bclass\s+(\w+)(\s*<)?")
+CS_TOKENS = re.compile(r"[{};]|\b(?:class|struct)\s+(?!where\b)(\w+)(\s*<)?")
 CS_NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)")
 
 
@@ -7478,8 +8011,9 @@ def cs_object_classes(source):
             if _cs_param_types(params) is not None:
                 usable.add(ident)
     members = _cs_members_with_inherited(src_text)
+    structs = _cs_struct_names(src_text)
     return [n for n in top_level
-            if (n in usable or n not in declared) and members.get(n)]
+            if (n in usable or n not in declared or n in structs) and members.get(n)]
 
 
 def cs_student_classes(source, harness=""):
@@ -7746,6 +8280,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     own_ctors, own_instance = (), ()
     blocks = {}
     apis, parents = {}, {}
+    superclasses = {}      # classe -> sa classe mère (None sans `extends`)
     statics_only = {}      # classe ou interface sans objet transportable -> ses statiques
     for block in re.split(r"(?=^Compiled from )", javap, flags=re.M):
         interface, defaults = java_interface_defaults(block)
@@ -7762,6 +8297,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         blocks[source_name] = block
         apis[source_name] = (ctors, instance)
         superclass = java_superclass(block)
+        superclasses[source_name] = superclass
         parents[source_name] = ([superclass] if superclass else []) + java_interfaces(block)
     # Statiques de la classe PRINCIPALE d'abord : la mise à plat garde la première signature vue,
     # et une `Aide.f(int)` triée avant (javap suit l'ordre des noms) donnait son type de retour au
@@ -7772,11 +8308,17 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # Méthodes héritées d'une autre classe du code soumis : le serveur les trouve en remontant
     # les classes mères (methode()), le bouchon doit donc les déclarer aussi.
     inherited = inherit_instance_methods(apis, parents)
+    # Statiques HÉRITÉES des classes mères du code soumis : `D.util(2)` avec un `util` déclaré
+    # dans `Base` compile en Java, mais la coquille de `D` ne portait que ses propres statiques
+    # (« cannot find symbol », 0 sur une réponse juste, revue #246). Le serveur les trouve en
+    # remontant les classes mères de `D` (JAVA_SERVER_TEMPLATE).
+    own_statics = {name: java_signatures(block) for name, block in blocks.items()}
+    all_statics = java_inherited_statics(own_statics, superclasses)
     for source_name, block in blocks.items():
         ctors, instance = apis[source_name][0], inherited[source_name]
         if not (ctors or instance):
             if source_name != klass:
-                statics_only[source_name] = java_signatures(block)
+                statics_only[source_name] = all_statics[source_name]
             continue
         if source_name == klass:
             # La classe publique peut ÊTRE l'objet à instancier (question POO dont la classe
@@ -7784,7 +8326,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
             own_ctors, own_instance = ctors, instance
         else:
             obj_list.append((source_name, ctors, instance))
-            class_statics[source_name] = java_signatures(block)
+            class_statics[source_name] = all_statics[source_name]
     # Statiques d'une classe SANS objet transportable (constructeur a tableau, interface) :
     # aplaties dans la principale, elles etaient introuvables par leur propre nom
     # (`Graphe.compte(2)` : « cannot find symbol », 0 sur une reponse juste, revue #246).
@@ -7921,6 +8463,10 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     harness = harness_rpc_body(case_dir) or ""
     klass = cs_student_class(extraction, harness)
     ctors, instance = cs_object_api(extraction, klass)
+    # Statiques de la classe PRINCIPALE d'abord (cf. cs_class_signatures) : même ordre que la
+    # recherche du serveur (MooditCibles.TOUTES). Même ensemble de signatures, donc rien ne
+    # change au contrôle de l'API relayée fait plus haut.
+    method_list = dedupe_signatures(cs_class_signatures(extraction, klass) + method_list)
     # Une question POO n'a AUCUNE méthode statique : son API, c'est le constructeur et les
     # méthodes d'instance. Exiger une statique refusait ces questions (dont celles de la démo).
     # Le contrôle porte sur le CODE SOUMIS SEUL, jamais sur la classe que le harnais désigne :
@@ -8003,6 +8549,7 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
         return None, ("Aucune fonction exploitable dans le code soumis (types acceptés : i32, "
                       "i64, f64, bool, String).")
     harness = harness_rpc_body(case_dir) or ""
+    check_rust_ambiguous_calls(extraction, harness)
 
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
@@ -8244,11 +8791,24 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     extraction = blank_code(directives_done if directives_done is not None else student_source)
     obj_list = cpp_object_api(extraction) if ext == "cpp" else []
     method_list = c_signatures(extraction, cpp=(ext == "cpp"))
+    scopes = {}
+    if ext == "cpp":
+        # Fonctions et classes d'un espace de noms amenées au premier niveau par `using` (cf.
+        # cpp_namespace_imports) : relayées sous le nom que le harnais écrit.
+        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list)
+        method_list = method_list + ns_methods
+        obj_list = obj_list + ns_objects
     check_relayed_params(method_list, obj_list)
+    harness = harness_rpc_body(case_dir) or ""
+    # Retour DÉDUIT (`auto f(int n) {`) d'une fonction que le harnais appelle : refus qui nomme
+    # la forme, avant « aucune fonction exploitable » qui ne dirait pas quoi corriger.
+    deduced = (cpp_deduced_return_refusal(extraction, harness, method_list, obj_list)
+               if ext == "cpp" else None)
+    if deduced:
+        return None, deduced
     if not (method_list or obj_list):
         return None, ("Aucune fonction exploitable dans le code soumis "
                       "(types acceptés : int, long, double).")
-    harness = harness_rpc_body(case_dir) or ""
     # Le noteur ne recoit que les bouchons que le HARNAIS EMPLOIE : un bouchon que le harnais
     # ne nomme pas ne sert a rien, et son #define y detournerait un outil de la bibliotheque.
     # En C, une fonction d'aide `abs` que le harnais n'appelle pas n'est donc plus refusee
@@ -8289,7 +8849,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
     grader_src = os.path.join(private, "noteur." + ext)
     with open(student_src, "w", encoding="utf-8") as f:
-        f.write(c_server_source(method_list, student_source, cpp=(ext == "cpp"), obj_list=obj_list))
+        f.write(c_server_source(method_list, student_source, cpp=(ext == "cpp"), obj_list=obj_list,
+                                scopes=scopes))
     set_owner_mode(student_src, STUDENT_UID, STUDENT_GID, 0o600)
     write_private(grader_src, c_grader_source(grader_methods, harness, TOKENS.get(case_index) or "",
                                           cpp=(ext == "cpp"), obj_list=grader_objects))

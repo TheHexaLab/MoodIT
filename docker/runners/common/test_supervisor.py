@@ -2149,6 +2149,125 @@ class SecondaryClassesTest(unittest.TestCase):
         self.assertNotIn("__CLASSES__", server)
 
 
+class CoverageCsharpTest(unittest.TestCase):
+    """Formes C# légitimes non couvertes (revue #246) : structure, attribut sur la ligne d'une
+    statique, statique homonyme d'une classe d'aide écrite avant la principale."""
+
+    NL = chr(10)
+
+    STRUCT = NL.join(["public struct Rectangle {",
+                      "    private int l, h;",
+                      "    public Rectangle(int l, int h) { this.l = l; this.h = h; }",
+                      "    public int Aire() { return l * h; }",
+                      "}", ""])
+
+    def test_struct_is_proxied_like_a_class(self):
+        self.assertEqual(supervisor.cs_top_level_classes(self.STRUCT), ["Rectangle"])
+        self.assertEqual(supervisor.cs_object_classes(self.STRUCT), ["Rectangle"])
+        self.assertTrue(supervisor.cs_has_object_api(self.STRUCT))
+        self.assertEqual(supervisor.cs_student_class(self.STRUCT, "new Rectangle(3, 4)"),
+                         "Rectangle")
+        ctors, instance = supervisor.cs_object_api(self.STRUCT, "Rectangle")
+        # Le constructeur implicite d'une structure reste disponible à côté du déclaré.
+        self.assertEqual(ctors, [["int", "int"], []])
+        self.assertEqual(instance, [("int", "Aire", [])])
+        grader = supervisor.cs_grader_source([], "return new Rectangle(3, 4).Aire() == 12;",
+                                             "n", "Rectangle", ctors, instance)
+        self.assertIn("public Rectangle(int a0, int a1)", grader)
+        self.assertIn("public Rectangle()", grader)
+
+    def test_struct_without_declared_constructor(self):
+        src = "public struct Compteur { int n; public int Inc() { n++; return n; } }"
+        self.assertEqual(supervisor.cs_object_api(src, "Compteur"),
+                         ([[]], [("int", "Inc", [])]))
+        self.assertEqual(supervisor.cs_object_classes(src), ["Compteur"])
+
+    def test_struct_with_only_untransportable_constructor_keeps_default(self):
+        src = "public struct P { public P(int[] t) { } public int X() { return 1; } }"
+        self.assertEqual(supervisor.cs_object_classes(src), ["P"])
+        self.assertEqual(supervisor.cs_object_api(src, "P")[0], [[]])
+
+    def test_server_builds_struct_by_activator(self):
+        server = supervisor.cs_server_source(["Rectangle"])
+        self.assertIn("cible2.IsValueType && parts.Length == 3", server)
+        self.assertIn("Activator.CreateInstance(cible2)", server)
+        self.assertIn("if (construit) { break; }", server)
+
+    def test_struct_inheritance_and_interfaces(self):
+        src = "interface IForme { int Aire(); }" + self.NL + self.STRUCT.replace(
+            "public struct Rectangle {", "public struct Rectangle : IForme {")
+        self.assertEqual(supervisor.cs_object_classes(src), ["Rectangle"])
+
+    def test_generic_constraint_is_not_a_type(self):
+        src = "class Pile<T> where T : class where U : struct { }" + self.NL + self.STRUCT
+        self.assertEqual(supervisor.cs_top_level_classes(src), ["Rectangle"])
+        self.assertNotIn("where", supervisor._cs_struct_names(src))
+
+    def test_generic_struct_is_skipped(self):
+        src = "public struct Paire<T> { public int X() { return 1; } }" + self.NL + self.STRUCT
+        self.assertEqual(supervisor.cs_top_level_classes(src), ["Rectangle"])
+
+    def test_attribute_on_static_line(self):
+        src = self.NL.join(["using System;",
+                            "public class Solution {",
+                            "    [Obsolete] public static int F(int x) { return x + 1; }",
+                            "    [A, B(1)][C] static long G(long x) { return x; }",
+                            "}", ""])
+        self.assertEqual(supervisor.cs_signatures(src),
+                         [("int", "F", ["int"]), ("long", "G", ["long"])])
+
+    def test_attribute_on_instance_and_constructor_line(self):
+        src = self.NL.join(["public class R {",
+                            "    [Obsolete] public R(int l) { }",
+                            "    [Obsolete] public int Aire() { return 1; }",
+                            "}", ""])
+        self.assertEqual(supervisor.cs_object_api(src, "R"), ([["int"]], [("int", "Aire", [])]))
+        # Une statique attribuée n'est pas prise pour une méthode d'instance.
+        self.assertEqual(supervisor.cs_object_api(
+            "public class R { [X] public static int F() { return 1; } }", "R")[1], [])
+
+    def test_attributes_are_bounded_and_linear(self):
+        n = 100000
+        for src_text in (";[a" * (n // 3), ";[a]" * (n // 4), "[a]" * (n // 3),
+                         "\n[a] " * (n // 5), "[" * n):
+            for pattern in (supervisor.CS_METHOD, supervisor.CS_INSTANCE,
+                            supervisor.CS_CTOR_ANY):
+                begin = time.perf_counter()
+                for _ in pattern.finditer(src_text):
+                    pass
+                self.assertLess(time.perf_counter() - begin, 1.0)
+        # Au-delà de huit attributs sur la ligne, la déclaration n'est plus lue.
+        self.assertEqual(supervisor.cs_signatures(
+            "class S { " + "[A]" * 9 + " static int F() { return 1; } }"), [])
+
+    def test_main_class_statics_win_over_earlier_helper(self):
+        src = self.NL.join(["class Aide { public static string F(int x) { return \"a\"; } }",
+                            "public class Solution { public static int F(int x) { return x * 2; } }",
+                            ""])
+        self.assertEqual(supervisor.cs_signatures(src), [("string", "F", ["int"])])
+        self.assertEqual(supervisor.cs_class_signatures(src, "Solution"), [("int", "F", ["int"])])
+        self.assertEqual(supervisor.cs_class_signatures(src, "Aide"), [("string", "F", ["int"])])
+        self.assertEqual(supervisor.cs_class_signatures(src, "Absente"), [])
+        merged = supervisor.dedupe_signatures(supervisor.cs_class_signatures(src, "Solution")
+                                              + supervisor.cs_signatures(src))
+        self.assertEqual(merged, [("int", "F", ["int"])])
+        # Le chemin de notation applique bien cette priorité.
+        self.assertIn("cs_class_signatures(extraction, klass) + method_list",
+                      inspect.getsource(supervisor.run_csharp_rpc))
+
+    def test_main_class_statics_exclude_nested_and_main(self):
+        src = self.NL.join(["public class Solution {",
+                            "    static void Main() { }",
+                            "    public static int Main(int x) { return x; }",
+                            "    class Interne { public static long F(long x) { return x; } }",
+                            "    public static bool G(int x) { return x > 0; }",
+                            "}", ""])
+        self.assertEqual(supervisor.cs_class_signatures(src, "Solution"),
+                         [("bool", "G", ["int"])])
+        self.assertEqual(supervisor.cs_class_signatures(src, "Interne"),
+                         [("long", "F", ["long"])])
+
+
 class WithoutCommentsTest(unittest.TestCase):
     """Un `class X` en commentaire ou dans une chaine ne doit leurrer NI le choix de la
     classe principale, NI la liste des typeof du serveur, NI les bouchons. Un etudiant
@@ -2191,6 +2310,127 @@ class WithoutCommentsTest(unittest.TestCase):
         self.assertEqual(idents, ["F"])
 
 
+class CoverageGoTest(unittest.TestCase):
+    """Formes Go LÉGITIMES non reconnues (revue #246) : `Rect{L: 3, H: 4}.Aire() == 12` était
+    « undefined: Rect » dans le harnais, donc 0 sur une réponse juste."""
+
+    NL, TAB = chr(10), chr(9)
+
+    def src(self, *lines):
+        return supervisor.blank_code(self.NL.join(lines) + self.NL, backticks=True)
+
+    def extra_field(self, *methods):
+        return self.src("package main", "", "type Rect struct {",
+                        self.TAB + "L, H  int", self.TAB + "histo []int", "}", "", *methods)
+
+    # ── Forme 1 : champ non transportable ──────────────────────────────────────────────
+    def test_non_transportable_field_is_omitted_from_the_mirror(self):
+        source = self.extra_field("func (r Rect) Aire() int { return r.L * r.H }")
+        self.assertEqual(supervisor.go_struct_layout(source),
+                         {"Rect": ([("L", "int"), ("H", "int")], ["histo"])})
+        # go_struct_fields garde son sens (structures TOUT transportables) ; la capture admet
+        # la structure, sans le champ omis.
+        self.assertEqual(supervisor.go_struct_fields(source), {})
+        fields = supervisor.go_capture_fields(source)
+        self.assertEqual(fields, {"Rect": [("L", "int"), ("H", "int")]})
+        obj_list = supervisor.go_object_api(source)
+        self.assertEqual(obj_list, [("Rect", [], [("int", "Aire", [])])])
+        stub = supervisor.go_object_stub(obj_list, fields, supervisor.go_pointer_methods(source))
+        self.assertIn("type Rect struct {\n    L int\n    H int\n}", stub)
+        # Le harnais qui nommerait `histo` ne compile pas (« unknown field ») : jamais forgé.
+        self.assertNotIn("histo", stub)
+        new_branch, _ = supervisor.go_object_dispatch(obj_list, fields)
+        self.assertIn("&Rect{L: int(mooditEntier(mooditDemande.Args[0])), "
+                      "H: int(mooditEntier(mooditDemande.Args[1]))}", new_branch)
+        self.assertNotIn("histo", new_branch)
+
+    def test_non_transportable_field_with_pointer_method_is_not_captured(self):
+        # Objet reconstruit à chaque appel : ce qu'une méthode à récepteur pointeur écrirait
+        # dans `histo` serait perdu en silence. Pas de capture (comportement d'avant).
+        source = self.extra_field(
+            "func (r *Rect) Noter(v int) int { r.histo = append(r.histo, v); return len(r.histo) }",
+            "func (r Rect) Aire() int { return r.L * r.H }")
+        self.assertEqual(supervisor.go_capture_fields(source), {})
+        self.assertEqual(supervisor.go_object_api(source), [])
+
+    def test_non_transportable_field_with_constructor_keeps_its_handle(self):
+        # Le constructeur peut initialiser le champ omis : l'objet reste à POIGNÉE, chez
+        # l'étudiant, comme avant.
+        source = self.extra_field(
+            "func NewRect(l, h int) *Rect { return &Rect{L: l, H: h, histo: []int{1}} }",
+            "func (r Rect) Aire() int { return r.L * r.H }")
+        self.assertEqual(supervisor.go_capture_fields(source), {})
+        obj_list = supervisor.go_object_api(source)
+        self.assertEqual(obj_list, [("Rect", [("NewRect", ["int", "int"], True)],
+                                     [("int", "Aire", [])])])
+        self.assertIn("__h int", supervisor.go_object_stub(obj_list, {}))
+
+    def test_field_type_with_spaces_is_one_field(self):
+        # `ch chan int` était découpé en deux champs `ch int` et `chan int` (mot-clé).
+        source = self.src("type T struct {", self.TAB + "ch chan int", self.TAB + "n int", "}")
+        self.assertEqual(supervisor.go_struct_layout(source),
+                         {"T": ([("n", "int")], ["ch"])})
+        # Un champ EMBARQUÉ écarte toujours la structure (méthodes promues).
+        self.assertEqual(supervisor.go_struct_layout(
+            self.src("type C struct {", self.TAB + "*Rect", "}")), {})
+
+    def test_field_line_is_linear(self):
+        # Ligne de champ démesurée : le motif ne revient jamais en arrière sur ses blancs.
+        long_line = self.src("type T struct {", "a b" + " " * 200_000 + "c", "}")
+        self.assertEqual(supervisor.go_struct_layout(long_line), {"T": ([], ["a"])})
+
+    # ── Forme 2 : groupe `type ( … )` ─────────────────────────────────────────────────
+    GROUPED = ("package main", "", "type (",
+               "\tRect struct {", "\t\tL, H int", "\t\tpos  struct{ x int }", "\t}",
+               "\tCarre struct {", "\t\tC int", "\t}",
+               "\tNombre = int", ")", "",
+               "func (r Rect) Aire() int { return r.L * r.H }",
+               "func (c *Carre) Aire() int { return c.C * c.C }")
+
+    def test_grouped_type_specs_are_seen(self):
+        source = self.src(*self.GROUPED)
+        view = supervisor.go_type_view(source)
+        self.assertIn("type Rect struct {", view)
+        self.assertIn("type Carre struct {", view)
+        # Un champ `pos struct{…}` d'une structure du groupe n'est pas un type.
+        self.assertNotIn("type pos", view)
+        # Rect a un champ anonyme `struct{…}` : écarté de la capture (corps à accolades), mais
+        # Carre est lu, champs et méthode à récepteur pointeur compris.
+        self.assertEqual(supervisor.go_capture_fields(source), {"Carre": [("C", "int")]})
+        self.assertEqual(supervisor.go_object_api(source),
+                         [("Carre", [], [("int", "Aire", [])])])
+        simple = self.src("type (", "\tRect struct {", "\t\tL, H int", "\t}", ")", "",
+                          "func (r Rect) Aire() int { return r.L * r.H }")
+        self.assertEqual(supervisor.go_object_api(simple), [("Rect", [], [("int", "Aire", [])])])
+        self.assertEqual(supervisor.go_capture_fields(simple),
+                         {"Rect": [("L", "int"), ("H", "int")]})
+        # Le même type n'apparaît pas deux fois, et sans groupe la source est inchangée.
+        self.assertEqual(supervisor.go_type_view("type T struct{}\n"), "type T struct{}\n")
+        self.assertEqual(supervisor.go_type_view(None), "")
+
+    def test_grouped_embedding_is_seen(self):
+        source = self.src("type (", "\tRect struct {", "\t\tL, H int", "\t}",
+                          "\tCarre struct {", "\t\tRect", "\t}", ")", "",
+                          "func (r Rect) Aire() int { return r.L * r.H }",
+                          "func NewCarre(c int) Carre { return Carre{Rect{c, c}} }")
+        self.assertEqual(supervisor.go_embedded_types(source), {"Carre": ["Rect"]})
+        api = {t: m for t, _c, m in supervisor.go_object_api(source)}
+        self.assertEqual(api["Carre"], [("int", "Aire", [])])
+
+    def test_unclosed_type_groups_are_linear(self):
+        # 100 Ko de `type (` jamais fermés : la première ouverture sans fermeture arrête tout.
+        source = "type (\n\tA struct {\n" * 8_000
+        self.assertEqual(supervisor.go_object_api(source), [])
+        # Et un groupe FERMÉ de milliers de structures : coût linéaire (un rapport de ~1 ; 16
+        # en quadratique).
+        ratio = growth_ratio(
+            supervisor.go_object_api,
+            lambda n: ("type (\n" + "".join("\tA%d struct {\n\t\tx int\n\t}\n" % i
+                                            for i in range(n)) + ")\n",),
+            500, 8_000)
+        self.assertLess(ratio, 4, "groupe de types quadratique (rapport %.1f)" % ratio)
+
+
 class PackageJavaTest(unittest.TestCase):
     """Un `package ...;` colle depuis un IDE est reconnu sur la source BLANCHIE : la notation
     le rejette avec un diagnostic clair plutot que de donner 0 sur « aucune methode
@@ -2206,6 +2446,114 @@ class PackageJavaTest(unittest.TestCase):
                     'class S { String p = ' + chr(34) + 'package x;' + chr(34) + '; }',
                     'class Solution { static int f(){ return 1; } }'):
             self.assertFalse(supervisor.PACKAGE_JAVA.search(supervisor.blank_code(src)), src)
+
+
+class CoverageRustTest(unittest.TestCase):
+    """Formes Rust LÉGITIMES qui valaient 0 (revue #246, 58e tour) : trait d'un module importé ou
+    désigné par chemin, attribut sur la ligne de l'`impl`, `impl` sur la ligne de la structure,
+    et méthode déclarée par deux traits (E0034)."""
+
+    POINT = ("pub struct Point { x: i32, y: i32 }\n"
+             "impl Point {\n    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }\n}\n")
+
+    def api(self, src):
+        return {t: (c, m) for t, c, m in supervisor.rust_object_api(src)}
+
+    def test_trait_declared_in_a_module_and_imported_by_use(self):
+        src = ("mod formes {\n    pub trait Norme { fn norme(&self) -> i32; }\n}\n"
+               "use formes::Norme;\n" + self.POINT +
+               "impl Norme for Point {\n    fn norme(&self) -> i32 { self.x + self.y }\n}\n")
+        self.assertEqual({"norme"}, {m[1] for m in self.api(src)["Point"][1]})
+        self.assertEqual(["Norme"], supervisor.rust_implemented_traits(src))
+        server = supervisor.rust_server_source([], src, supervisor.rust_object_api(src))
+        self.assertIn("use crate::Norme as _;", server)
+
+    def test_trait_named_by_a_path(self):
+        src = ("mod formes {\n    pub trait Norme { fn norme(&self) -> i32;\n"
+               "        fn double(&self) -> i32 { 2 * self.norme() } }\n}\n" + self.POINT +
+               "impl formes::Norme for Point {\n    fn norme(&self) -> i32 { self.x + self.y }\n}\n")
+        # Les méthodes par défaut du trait suivent aussi par le dernier segment du chemin.
+        self.assertEqual({"norme", "double"}, {m[1] for m in self.api(src)["Point"][1]})
+        self.assertEqual(["formes::Norme"], supervisor.rust_implemented_traits(src))
+        server = supervisor.rust_server_source([], src, supervisor.rust_object_api(src))
+        self.assertIn("use crate::formes::Norme as _;", server)
+        # `crate::` et `self::` (au premier niveau) désignent la même racine.
+        for prefix in ("crate::", "self::"):
+            other = src.replace("impl formes::Norme", "impl %sformes::Norme" % prefix)
+            self.assertEqual(["formes::Norme"], supervisor.rust_implemented_traits(other), prefix)
+        # Un module amené par `use` (`use std::fmt;` puis `fmt::Display`) est joignable aussi ;
+        # un chemin externe absolu ou un module inconnu ne sont pas importés.
+        self.assertEqual(["fmt::Display"], supervisor.rust_implemented_traits(
+            "use std::fmt;\nstruct P;\nimpl fmt::Display for P {\n}\n"))
+        self.assertEqual([], supervisor.rust_implemented_traits(
+            "struct P;\nimpl ::std::fmt::Display for P {\n}\nimpl ailleurs::T for P {\n}\n"))
+
+    def test_trait_impl_inside_a_module_keeps_the_former_import(self):
+        # `impl` d'un module pour un type réexporté : seul un trait de premier niveau nommé seul.
+        src = ("pub trait Forme { fn aire(&self) -> i32; }\n"
+               "mod geo {\n    use super::Forme;\n    pub struct C { pub c: i32 }\n"
+               "    impl Forme for C { fn aire(&self) -> i32 { self.c } }\n"
+               "    impl super::Forme2 for C { }\n}\npub use geo::C;\n")
+        self.assertEqual(["Forme"], supervisor.rust_implemented_traits(src))
+
+    def test_attribute_on_the_impl_line(self):
+        for attrs in ("#[allow(dead_code)] ", "#[allow(dead_code)] #[allow(unused)] "):
+            src = ("pub struct Point { x: i32, y: i32 }\n"
+                   + attrs + "impl Point {\n    pub fn new(x: i32, y: i32) -> Self { Point { x, y } }\n"
+                   "    pub fn somme(&self) -> i32 { self.x + self.y }\n}\n")
+            self.assertEqual(([("new", ["i32", "i32"])], [("i32", "somme", [])]),
+                             self.api(src)["Point"], attrs)
+        # Le mot `impl` DANS l'attribut ne sert pas de repère de profondeur.
+        nested = "mod m {\n    pub struct Q;\n    #[doc(impl)] impl Q { pub fn f(&self) -> i32 { 1 } }\n}\n"
+        self.assertEqual([], supervisor.rust_impl_blocks(nested))
+
+    def test_impl_on_the_line_of_the_struct(self):
+        src = ("struct P { x: i32 } impl P { pub fn new(x: i32) -> Self { P { x } } "
+               "pub fn double(&self) -> i32 { self.x * 2 } }\n")
+        self.assertEqual(([("new", ["i32"])], [("i32", "double", [])]), self.api(src)["P"])
+        # Après `;` aussi ; mais un `impl` imbriqué dans une fonction reste écarté.
+        unit = "struct U; impl U { pub fn un(&self) -> i32 { 1 } }\n"
+        self.assertEqual([("i32", "un", [])], self.api(unit)["U"][1])
+        inner = "struct V;\nfn f() { struct W; impl W { fn g(&self) -> i32 { 1 } } }\n"
+        self.assertEqual([], supervisor.rust_impl_blocks(inner))
+
+    def test_method_declared_by_two_traits(self):
+        src = ("pub trait A { fn m(&self) -> i32; }\npub trait B { fn m(&self) -> i32; }\n"
+               + self.POINT.replace("\n}\n", "\n    pub fn somme(&self) -> i32 { self.x + self.y }\n}\n")
+               + "impl A for Point { fn m(&self) -> i32 { self.x } }\n"
+               "impl B for Point { fn m(&self) -> i32 { self.y } }\n")
+        self.assertEqual([("Point", "m", ["A", "B"])], supervisor.rust_ambiguous_methods(src))
+        # `m` n'est pas relayée (le serveur ne compilerait pas) ; le reste du type l'est.
+        self.assertEqual([("i32", "somme", [])], self.api(src)["Point"][1])
+        self.assertNotIn(".m(", supervisor.rust_server_source([], src, supervisor.rust_object_api(src)))
+        # Harnais qui l'appelle : refus qui nomme la méthode et les traits.
+        for harness in ("Point::new(1, 2).m() == 1", "<Point as A>::m(&Point::new(1, 2)) == 1"):
+            with self.assertRaises(supervisor.SubmissionRefused) as refused:
+                supervisor.check_rust_ambiguous_calls(src, harness)
+            message = str(refused.exception)
+            for word in ("`m`", "`Point`", "`A`", "`B`", "E0034"):
+                self.assertIn(word, message)
+        # Harnais qui ne l'appelle pas : noté normalement.
+        supervisor.check_rust_ambiguous_calls(src, "Point::new(1, 2).somme() == 3")
+        # Méthode par défaut des deux traits : ambiguë aussi.
+        defaults = src.replace("fn m(&self) -> i32; }", "fn m(&self) -> i32 { 0 } }")
+        defaults = defaults.replace(" fn m(&self) -> i32 { self.x } ", " ").replace(
+            " fn m(&self) -> i32 { self.y } ", " ")
+        self.assertEqual([("Point", "m", ["A", "B"])], supervisor.rust_ambiguous_methods(defaults))
+        # Une méthode INHÉRENTE du même nom a la priorité en Rust : rien d'ambigu.
+        inherent = src.replace("pub fn somme", "pub fn m(&self) -> i32 { 7 }\n    pub fn somme")
+        self.assertEqual([], supervisor.rust_ambiguous_methods(inherent))
+        self.assertIn("m", {m[1] for m in self.api(inherent)["Point"][1]})
+        # Un seul trait : rien d'ambigu.
+        self.assertEqual([], supervisor.rust_ambiguous_methods(self.POINT))
+
+    def test_impl_pattern_stays_linear(self):
+        # Ancre après `{};`, attributs et chemin bornés : pas de relecture quadratique.
+        for chunk in (";#[a] impl a::b::c ", ";impl " + "a" * 50, "};impl<T> x::y<T> for "):
+            begin = time.perf_counter()
+            supervisor.rust_object_api(chunk * 10000)
+            supervisor.rust_implemented_traits(chunk * 10000)
+            self.assertLess(time.perf_counter() - begin, 10.0, chunk)
 
 
 class IncompleteGradingTest(unittest.TestCase):
@@ -2246,6 +2594,174 @@ class IncompleteGradingTest(unittest.TestCase):
         # Et une notation ordinaire n'est evidemment pas incomplete.
         self.assertFalse(supervisor.grading_incomplete([
             supervisor.CaseOutcome(True, ran=True), self._o(ran=True)]))
+
+
+class CoverageCppJavaTest(unittest.TestCase):
+    """Formes légitimes C++ et Java non couvertes (revue #246, 58e tour) : retour déduit (refus
+    nommé), `using` d'un espace de noms, deuxième base, retour en fin de signature dans une
+    classe, statique héritée appelée par la sous-classe Java."""
+
+    NL = chr(10)
+
+    def _api(self, src):
+        return {name: methods for name, _ctors, methods in supervisor.cpp_object_api(src)}
+
+    # 1. Retour déduit : refusé avec un message qui dit quoi écrire.
+    def test_deduced_return_called_by_harness_is_refused_with_a_fix(self):
+        src = "auto doubler(int n) { return n * 2; }" + self.NL
+        methods = supervisor.c_signatures(src, cpp=True)
+        self.assertEqual(methods, [])
+        message = supervisor.cpp_deduced_return_refusal(src, "return doubler(4) == 8;", methods,
+                                                        supervisor.cpp_object_api(src))
+        self.assertIn("« doubler »", message)
+        self.assertIn("int doubler(int n)", message)
+        self.assertIn("auto doubler(int n) -> int", message)
+
+    def test_deduced_return_not_called_or_relayed_is_not_refused(self):
+        src = self.NL.join(["auto aide(int n) { return n + 1; }",
+                            "auto max(int a, int b) { return a > b ? a : b; }",
+                            "int f(int n) { return aide(n); }", ""])
+        methods = supervisor.c_signatures(src, cpp=True)
+        # Fonction d'aide que le harnais n'appelle pas, et `std::max` qui n'appelle pas la
+        # `max` soumise : rien à refuser.
+        self.assertIsNone(supervisor.cpp_deduced_return_refusal(
+            src, "return f(1) == 2 && std::max(1, 2) == 2;", methods, []))
+        # Retour écrit en fin de signature : admis, donc relayé, donc jamais refusé.
+        trailing = "auto doubler(int n) -> int { return n * 2; }" + self.NL
+        relayed = supervisor.c_signatures(trailing, cpp=True)
+        self.assertEqual(relayed, [("int", "doubler", ["int"])])
+        self.assertIsNone(supervisor.cpp_deduced_return_refusal(
+            trailing, "return doubler(4) == 8;", relayed, []))
+
+    def test_deduced_return_method_called_by_harness_is_refused(self):
+        src = self.NL.join(["struct R {", "    auto aire() const { return 6; }", "};", ""])
+        message = supervisor.cpp_deduced_return_refusal(
+            src, "return R().aire() == 6;", [], supervisor.cpp_object_api(src))
+        self.assertIn("« aire »", message)
+
+    # 2. `using` d'un espace de noms au premier niveau.
+    def test_using_declaration_imports_a_namespaced_function(self):
+        src = self.NL.join(["namespace util {", "    int doubler(int n) { return n * 2; }",
+                            "    int autre(int n) { return n; }", "}",
+                            "using util::doubler;", ""])
+        self.assertEqual(supervisor.c_signatures(src, cpp=True), [])
+        methods, objects, scopes = supervisor.cpp_namespace_imports(src)
+        self.assertEqual(methods, [("int", "doubler", ["int"])])     # `autre` non importée
+        self.assertEqual(objects, [])
+        self.assertEqual(scopes, {("doubler", ("int",)): "util"})
+        server = supervisor.c_server_source(methods, src, cpp=True, scopes=scopes)
+        self.assertIn("::util::doubler(moodit_a0)", server)
+        # Le noteur garde le nom que le harnais écrit.
+        grader = supervisor.c_grader_source(methods, "return doubler(4) == 8;", "N", cpp=True)
+        self.assertIn("#define doubler moodit_f_doubler", grader)
+
+    def test_using_directive_imports_classes_and_functions(self):
+        src = self.NL.join(["namespace geo {", "    struct Rect {", "        int l, h;",
+                            "        Rect(int a, int b) { l = a; h = b; }",
+                            "        int aire() { return l * h; }", "    };",
+                            "    int carre(int n) { return n * n; }", "}",
+                            "using namespace geo;", "using namespace std;", ""])
+        methods, objects, scopes = supervisor.cpp_namespace_imports(src)
+        self.assertEqual(methods, [("int", "carre", ["int"])])
+        self.assertEqual([o[0] for o in objects], ["Rect"])
+        self.assertEqual(scopes["Rect"], "geo")
+        server = supervisor.c_server_source(methods, src, cpp=True, obj_list=objects,
+                                            scopes=scopes)
+        self.assertIn("::geo::Rect *moodit_o = moodit_cree< ::geo::Rect >", server)
+        self.assertIn("static ::geo::Rect **moodit_objets_Rect", server)
+        self.assertIn("::geo::carre(moodit_a0)", server)
+
+    def test_namespace_import_rules(self):
+        # Le premier niveau l'emporte ; un `using` dans une fonction n'importe rien ; `a::b`
+        # suit l'imbrication.
+        src = self.NL.join(["namespace a { namespace b { int f(int n) { return n; } } }",
+                            "namespace a::b { int g(int n) { return n; } }",
+                            "namespace c { int h(int n) { return n; } }",
+                            "int h(int n) { return 2 * n; }",
+                            "using namespace a::b;", "using namespace c;",
+                            "int k() {", "    using namespace d;", "    return 0;", "}", ""])
+        self.assertEqual([b[0] for b in supervisor.cpp_namespace_blocks(src)],
+                         ["a", "a::b", "a::b", "c"])
+        methods, _objects, scopes = supervisor.cpp_namespace_imports(
+            src, supervisor.c_signatures(src, cpp=True))
+        self.assertEqual([m[1] for m in methods], ["f", "g"])
+        self.assertEqual(scopes, {("f", ("int",)): "a::b", ("g", ("int",)): "a::b"})
+        self.assertEqual(supervisor.cpp_namespace_imports("int f(int n) { return n; }"),
+                         ([], [], {}))
+
+    # 3. Héritage multiple : toutes les bases sont suivies.
+    def test_method_of_second_base_is_inherited(self):
+        src = self.NL.join(["struct A { int un() { return 1; } };",
+                            "struct B { int deux() { return 2; } };",
+                            "struct C : A, B { };",
+                            "class P : public A, B { public: int trois() { return 3; } };", ""])
+        api = self._api(src)
+        self.assertEqual([m[1] for m in api["C"]], ["un", "deux"])
+        # Base sans accès écrit dans une `class` : privée, ses méthodes ne s'appellent pas.
+        self.assertEqual([m[1] for m in api["P"]], ["trois", "un"])
+
+    def test_base_list_parsing(self):
+        self.assertEqual(supervisor.cpp_base_list(" final : public A, private B, virtual C ", False),
+                         [("A", True), ("B", False), ("C", False)])
+        self.assertEqual(supervisor.cpp_base_list(" : Paire<int, int>, protected virtual D", True),
+                         [("Paire", True), ("D", False)])
+        self.assertEqual(supervisor.cpp_base_list(" ", True), [])
+
+    def test_name_inherited_from_two_bases_is_dropped(self):
+        # `C().id()` est ambigu : proxifié, l'appel du serveur faisait refuser tout le programme.
+        src = self.NL.join(["struct A { int id() { return 1; } int un() { return 1; } };",
+                            "struct B { int id() { return 2; } };",
+                            "struct C : A, B { };",
+                            "struct D : A, B { int id() { return 3; } };",
+                            "struct E : C { };", ""])
+        api = self._api(src)
+        self.assertEqual([m[1] for m in api["C"]], ["un"])
+        self.assertEqual([m[1] for m in api["D"]], ["id", "un"])
+        self.assertEqual([m[1] for m in api["E"]], ["un"])
+        # Losange : la même classe atteinte par deux chemins n'est pas une ambiguïté.
+        self.assertEqual(supervisor.cpp_name_origins(
+            "D", "f", {"D": ["L", "R"], "L": ["T"], "R": ["T"]}, {"T": {"f"}}), {"T"})
+
+    # 4. Retour en fin de signature dans une classe.
+    def test_trailing_return_method_is_extracted(self):
+        src = self.NL.join(["class Rect {", "    int l, h;", "public:",
+                            "    Rect(int a, int b) : l(a), h(b) {}",
+                            "    auto aire() const -> int { return l * h; }",
+                            "    virtual auto moitie(double x) const noexcept -> double override;",
+                            "    auto adresse() -> int* { return &l; }",
+                            "    auto ref() -> int& { return l; }", "};", ""])
+        self.assertEqual(self._api(src)["Rect"],
+                         [("int", "aire", []), ("double", "moitie", ["double"])])
+        # Virtuelle pure en fin de signature : classe abstraite, non proxifiée.
+        abstract = self.NL.join(["struct F {", "    virtual auto aire() const -> int = 0;", "};", ""])
+        self.assertEqual(supervisor.cpp_object_api(abstract), [])
+
+    # 5. Java : statique héritée appelée par la sous-classe.
+    def test_java_statics_inherited_from_superclasses(self):
+        own = {"Base": [("int", "util", ["int"])], "Mid": [("int", "deux", [])],
+               "D": [("int", "deux", [])], "I": [("int", "interf", [])]}
+        result = supervisor.java_inherited_statics(
+            own, {"Base": None, "Mid": "Base", "D": "Mid", "I": None})
+        self.assertEqual(result["D"], [("int", "deux", []), ("int", "util", ["int"])])
+        self.assertEqual(result["Base"], [("int", "util", ["int"])])
+        # Cycle (impossible en Java compilé) : arrêt au premier nom déjà vu.
+        self.assertEqual(supervisor.java_inherited_statics(
+            {"X": [], "Y": [("int", "y", [])]}, {"X": "Y", "Y": "X"})["X"], [("int", "y", [])])
+
+    def test_java_inherited_statics_are_bounded(self):
+        chain = {"C%d" % i: [("int", "f%d" % i, [])] for i in range(supervisor.MAX_ANCESTORS + 2)}
+        supers = {"C%d" % i: "C%d" % (i + 1) for i in range(supervisor.MAX_ANCESTORS + 1)}
+        with self.assertRaises(supervisor.SubmissionRefused):
+            supervisor.java_inherited_statics(chain, supers)
+
+    def test_java_server_walks_superclasses_of_a_named_class(self):
+        server = supervisor.java_server_source(["Solution", "Base", "D"])
+        self.assertIn("__k = diese >= 0 ? __k.getSuperclass() : null", server)
+        # Le bouchon de `D` porte la statique héritée, adressée à `D`.
+        stub = supervisor.java_stub_source("Solution", [], [("D", [[]], [])], (), (),
+                                           {"D": [("int", "util", ["int"])]})
+        self.assertIn("public static int util(int a0)", stub)
+        self.assertIn('"D#util(int)"', stub)
 
 
 class Review24Test(unittest.TestCase):
@@ -4988,9 +5504,13 @@ class Review246eTest(unittest.TestCase):
         new_branch, method_branch = supervisor.go_object_dispatch(obj_list, fields)
         self.assertIn("_ = moodit_cree", new_branch)
         self.assertNotIn("#champs", method_branch)
-        # Un champ non transportable écarte toujours la structure.
+        # Un champ non transportable n'écarte plus la structure, il est seulement omis du miroir
+        # (CoverageGoTest) ; sauf si une méthode à récepteur pointeur pourrait l'écrire.
         self.assertEqual(supervisor.go_capture_fields(
-            "type T struct {\n\tm map[string]int\n}\n"), {})
+            "type T struct {\n\tm map[string]int\n}\n"), {"T": []})
+        self.assertEqual(supervisor.go_capture_fields(
+            "type T struct {\n\tm map[string]int\n}\n"
+            "func (t *T) f() int { return len(t.m) }\n"), {})
 
     def test_go_reserved_name_refused_only_when_the_harness_uses_it(self):
         # `func max` d'aide, que le harnais n'appelle pas : omise du noteur, pas refusée.
