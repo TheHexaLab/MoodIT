@@ -486,7 +486,7 @@ public class QuizService {
     private record CodeVerificationTask(
             Integer questionId, String language, String code,
             List<Integer> testCaseIds, List<ExecutionClient.Harness> harnesses, Integer timeoutMs,
-            String startCode) {
+            String startCode, String label) {
 
         /**
          * Vrai si l'étudiant a écrit du code. Sinon (réponse absente, nulle ou blanche), rien
@@ -498,7 +498,8 @@ public class QuizService {
     }
 
     /** Contexte détaché d'une correction async : à qui pousser + quoi exécuter. */
-    private record GradingContext(Integer userId, Integer quizId, List<CodeVerificationTask> tasks) {}
+    private record GradingContext(Integer userId, Integer quizId, List<CodeVerificationTask> tasks,
+            boolean manualReview) {}
 
     /**
      * (tx écriture) Crée la tentative {@code "pending"} + une {@link Submission} brute par question
@@ -667,7 +668,7 @@ public class QuizService {
             if (ctx == null) return; // tentative disparue entre-temps
 
             // (2) sandbox HORS transaction : aucune connexion BD tenue pendant cette I/O lente.
-            verdicts = runCodeVerification(ctx.tasks());
+            verdicts = runCodeVerification(ctx.tasks(), ctx.manualReview());
 
             // (3) persiste les verdicts + passe en "done" (transactionnel : un échec ici annule tout
             // et laisse la tentative en "pending" → traité comme une défaillance ci-dessous).
@@ -733,6 +734,9 @@ public class QuizService {
         // resoumettrait le même code, pour le même résultat), ni notée 0.
         String reviewReason = cause instanceof CodeVerificationNeedsReviewException review
                 ? review.getReason() : null;
+        Map<Integer, Map<Integer, Boolean>> gradedVerdicts =
+                cause instanceof CodeVerificationNeedsReviewException review
+                        ? review.getGradedVerdicts() : Map.of();
         if (!(cause instanceof CodeVerificationUnavailableException)) {
             log.error("Correction de la tentative {} en échec inattendu", attemptId, cause);
         }
@@ -771,6 +775,8 @@ public class QuizService {
                     if (capped) {
                         a.setStatus(REVIEW);
                         a.setReviewReason(reviewReason);
+                        // Questions Code corrigées normalement : leurs verdicts restent acquis.
+                        persistVerdicts(a, gradedVerdicts);
                         attemptRepository.save(a);
                         // Raison du journal : une relance revient à revoir quel que soit le compte.
                         if (reviewReason != null) return REVIEW + ":harnais";
@@ -852,12 +858,24 @@ public class QuizService {
                 .toList();
     }
 
+    /** Questions dont la soumission porte déjà des verdicts de code (corrigées automatiquement). */
+    private static java.util.Set<Integer> gradedQuestionIds(Attempt attempt) {
+        java.util.Set<Integer> ids = new java.util.HashSet<>();
+        if (attempt.getSubmissions() == null) return ids;
+        for (Submission s : attempt.getSubmissions()) {
+            if (hasVerdicts(s)) ids.add(s.getQuestion().getId());
+        }
+        return ids;
+    }
+
     /** Questions Code d'une tentative, avec le code soumis et les cas à noter (notation manuelle). */
     private List<ReviewCodeQuestionDTO> reviewCodeQuestions(Attempt attempt) {
         Map<Integer, SubmittedAnswerDTO> answers = submittedAnswers(attempt);
+        java.util.Set<Integer> alreadyGraded = gradedQuestionIds(attempt);
         List<ReviewCodeQuestionDTO> questions = new ArrayList<>();
         for (Question question : sortedQuestions(attempt.getQuiz())) {
-            if (!"coding".equals(slugFor(question))) continue;
+            // Question déjà corrigée automatiquement (gardée lors de la mise à revoir) : rien à noter.
+            if (!"coding".equals(slugFor(question)) || alreadyGraded.contains(question.getId())) continue;
             List<TestCase> harnesses = orderedTestCases(question);
             if (harnesses.isEmpty()) continue;
             SubmittedAnswerDTO answer = answers.get(question.getId());
@@ -894,8 +912,9 @@ public class QuizService {
             }
             Map<Integer, Map<Integer, Boolean>> byQuestion = new HashMap<>();
             java.util.Set<Integer> known = new java.util.HashSet<>();
+            java.util.Set<Integer> alreadyGraded = gradedQuestionIds(attempt);
             for (Question question : sortedQuestions(attempt.getQuiz())) {
-                if (!"coding".equals(slugFor(question))) continue;
+                if (!"coding".equals(slugFor(question)) || alreadyGraded.contains(question.getId())) continue;
                 Map<Integer, Boolean> byTestCase = new HashMap<>();
                 for (TestCase testCase : orderedTestCases(question)) {
                     known.add(testCase.getId());
@@ -907,9 +926,7 @@ public class QuizService {
                 throw new InvalidQuizException("Cas de test inconnu pour cette tentative");
             }
             attempt.setStatus("pending");   // finalizeAttempt ne finalise qu'une tentative pending
-            if (!finalizeAttempt(attemptId, byQuestion)) {
-                throw new AttemptNotReviewableException();
-            }
+            finalizeAttempt(attemptId, byQuestion);
             Quiz quiz = attempt.getQuiz();
             auditLogService.record("QUIZ_MANUAL_GRADE", "QUIZ", quizId,
                     "Tentative " + attempt.getAttemptNo() + " de "
@@ -951,6 +968,13 @@ public class QuizService {
             attempt.setRegrade(true);
             // Le diagnostic décrit l'échec PRÉCÉDENT : la relance en produira un nouveau, ou aucun.
             attempt.setReviewReason(null);
+            // Verdicts gardés lors de la mise à revoir (#116) : la relance recorrige TOUT (le
+            // harnais a pu être corrigé entre-temps) ; orphanRemoval les supprime au flush.
+            if (attempt.getSubmissions() != null) {
+                for (Submission s : attempt.getSubmissions()) {
+                    if (s.getTestCaseResults() != null) s.getTestCaseResults().clear();
+                }
+            }
             try {
                 attemptRepository.saveAndFlush(attempt);
             } catch (DataIntegrityViolationException e) {
@@ -976,7 +1000,8 @@ public class QuizService {
         if (attempt == null || !"pending".equals(attempt.getStatus())) return null;
         Quiz quiz = attempt.getQuiz();
         return new GradingContext(attempt.getUser().getId(), quiz.getId(),
-                buildCodeTasks(quiz, submittedAnswers(attempt)));
+                buildCodeTasks(quiz, submittedAnswers(attempt)),
+                !Boolean.FALSE.equals(quiz.getManualReview()));
     }
 
     /**
@@ -985,7 +1010,9 @@ public class QuizService {
      */
     private List<CodeVerificationTask> buildCodeTasks(Quiz quiz, Map<Integer, SubmittedAnswerDTO> byQuestion) {
         List<CodeVerificationTask> tasks = new ArrayList<>();
+        int position = 0;
         for (Question question : sortedQuestions(quiz)) {
+            position++;
             if (!"coding".equals(slugFor(question))) continue;
             List<TestCase> harnesses = orderedTestCases(question);
             if (harnesses.isEmpty()) continue;
@@ -1002,7 +1029,7 @@ public class QuizService {
                     .map(tc -> new ExecutionClient.Harness(tc.getName(), tc.getHarnessCode(), weightOf(tc)))
                     .toList();
             tasks.add(new CodeVerificationTask(question.getId(), language, code, testCaseIds, inputs,
-                    question.getExecTimeoutMs(), question.getStartCode()));
+                    question.getExecTimeoutMs(), question.getStartCode(), "Question " + position));
         }
         return tasks;
     }
@@ -1016,8 +1043,12 @@ public class QuizService {
      * la tentative pending est alors supprimée, ou gardée « à revoir » (cf. la gestion des échecs
      * de correction et son plafond).
      */
-    private Map<Integer, Map<Integer, Boolean>> runCodeVerification(List<CodeVerificationTask> tasks) {
+    private Map<Integer, Map<Integer, Boolean>> runCodeVerification(List<CodeVerificationTask> tasks,
+            boolean manualReview) {
         Map<Integer, Map<Integer, Boolean>> verdictsByQuestion = new HashMap<>();
+        // Questions dont un harnais n'a pas pu tourner (#116) : les AUTRES questions Code sont
+        // quand même corrigées, et leurs verdicts gardés avec la tentative à revoir.
+        List<String> reviewReasons = new ArrayList<>();
         for (CodeVerificationTask task : tasks) {
             if (!task.hasCode()) {
                 // Aucun code soumis (question laissée vide, ou passée en type Code après l'envoi) :
@@ -1030,9 +1061,24 @@ public class QuizService {
                 verdictsByQuestion.put(task.questionId(), allFailed);
                 continue;
             }
-            List<Boolean> verdicts =
-                    executionClient.evaluate(task.language(), task.code(), task.harnesses(), task.timeoutMs(),
-                            task.startCode());
+            List<Boolean> verdicts;
+            try {
+                verdicts = executionClient.evaluate(task.language(), task.code(), task.harnesses(),
+                        task.timeoutMs(), task.startCode());
+            } catch (CodeVerificationNeedsReviewException review) {
+                if (!manualReview) {
+                    // Quiz formatif, sans relecture : la question vaut 0 (aucun cas réussi) et la
+                    // tentative est notée. Le diagnostic reste dans les journaux pour le prof.
+                    log.info("Question {} non corrigeable, notée 0 (quiz sans relecture) : {}",
+                            task.questionId(), review.getReason());
+                    Map<Integer, Boolean> failed = new HashMap<>();
+                    for (Integer testCaseId : task.testCaseIds()) failed.put(testCaseId, false);
+                    verdictsByQuestion.put(task.questionId(), failed);
+                    continue;
+                }
+                reviewReasons.add(task.label() + " — " + review.getReason());
+                continue;
+            }
             if (verdicts == null || verdicts.size() != task.testCaseIds().size()) {
                 throw new CodeVerificationUnavailableException();
             }
@@ -1042,8 +1088,16 @@ public class QuizService {
             }
             verdictsByQuestion.put(task.questionId(), byTestCase);
         }
+        if (!reviewReasons.isEmpty()) {
+            String reason = String.join("\n\n", reviewReasons);
+            if (reason.length() > MAX_REVIEW_REASON) reason = reason.substring(0, MAX_REVIEW_REASON);
+            throw new CodeVerificationNeedsReviewException(reason, verdictsByQuestion);
+        }
         return verdictsByQuestion;
     }
+
+    /** Plafond de Attempt.review_reason (colonne VARCHAR(2000), V8). */
+    private static final int MAX_REVIEW_REASON = 2000;
 
     /**
      * (tx écriture) Finalise une tentative corrigée : persiste les verdicts de code
@@ -1060,19 +1114,7 @@ public class QuizService {
         if (!"pending".equals(attempt.getStatus())) {
             return false;
         }
-        for (Submission s : attempt.getSubmissions()) {
-            Map<Integer, Boolean> verdicts = codeVerdicts.get(s.getQuestion().getId());
-            if (verdicts == null) continue;
-            for (TestCase testCase : orderedTestCases(s.getQuestion())) {
-                Boolean passed = verdicts.get(testCase.getId());
-                if (passed == null) continue;
-                SubmissionTestCase verdict = new SubmissionTestCase();
-                verdict.setSubmission(s);
-                verdict.setTestCase(testCase);
-                verdict.setPassed(passed);
-                submissionTestCaseRepository.save(verdict);
-            }
-        }
+        persistVerdicts(attempt, codeVerdicts);
         attempt.setStatus("done");
         attempt.setRegrade(false);
         attempt.setReviewReason(null);
@@ -1082,6 +1124,33 @@ public class QuizService {
         gradingFailureRepository.deleteById(
                 new GradingFailure.Key(attempt.getQuiz().getId(), attempt.getUser().getId()));
         return true;
+    }
+
+    /**
+     * Écrit les verdicts de code ({@code Submission_Test_Case}) des soumissions de la tentative
+     * (questionId → testCaseId → réussi). Une soumission qui en porte déjà n'est pas réécrite :
+     * c'est une question corrigée avant une mise à revoir (#116), dont le verdict reste acquis.
+     */
+    private void persistVerdicts(Attempt attempt, Map<Integer, Map<Integer, Boolean>> codeVerdicts) {
+        if (attempt.getSubmissions() == null) return;
+        for (Submission s : attempt.getSubmissions()) {
+            Map<Integer, Boolean> verdicts = codeVerdicts.get(s.getQuestion().getId());
+            if (verdicts == null || hasVerdicts(s)) continue;
+            for (TestCase testCase : orderedTestCases(s.getQuestion())) {
+                Boolean passed = verdicts.get(testCase.getId());
+                if (passed == null) continue;
+                SubmissionTestCase verdict = new SubmissionTestCase();
+                verdict.setSubmission(s);
+                verdict.setTestCase(testCase);
+                verdict.setPassed(passed);
+                submissionTestCaseRepository.save(verdict);
+                if (s.getTestCaseResults() != null) s.getTestCaseResults().add(verdict);
+            }
+        }
+    }
+
+    private static boolean hasVerdicts(Submission submission) {
+        return submission.getTestCaseResults() != null && !submission.getTestCaseResults().isEmpty();
     }
 
     private static int weightOf(TestCase testCase) {
@@ -1541,6 +1610,8 @@ public class QuizService {
         quiz.setIsDaily(Boolean.TRUE.equals(dto.getIsDaily()));
         quiz.setIsPublished(Boolean.TRUE.equals(dto.getIsPublished()));
         quiz.setAllowRetry(Boolean.TRUE.equals(dto.getAllowRetry()));
+        // Absent (client antérieur) : relecture, le comportement sûr.
+        quiz.setManualReview(!Boolean.FALSE.equals(dto.getManualReview()));
         int fallback = course != null && course.getQuizzes() != null ? course.getQuizzes().size() : 0;
         quiz.setPosition(dto.getPosition() != null ? dto.getPosition() : fallback);
     }
@@ -1842,6 +1913,7 @@ public class QuizService {
                 .isPublished(quiz.getIsPublished())
                 .isDaily(quiz.getIsDaily())
                 .allowRetry(quiz.getAllowRetry())
+                .manualReview(quiz.getManualReview())
                 .questionCount(quiz.getQuestions() == null ? 0 : quiz.getQuestions().size())
                 .createdAt(quiz.getCreatedAt())
                 .build();
@@ -1859,6 +1931,7 @@ public class QuizService {
                 .isPublished(quiz.getIsPublished())
                 .isDaily(quiz.getIsDaily())
                 .allowRetry(quiz.getAllowRetry())
+                .manualReview(quiz.getManualReview())
                 .questions(quiz.getQuestions() == null ? List.of()
                         : quiz.getQuestions().stream()
                         .sorted(Comparator.comparing(Question::getOrderIndex,

@@ -510,10 +510,11 @@ class DockerEvaluatorTest {
         supervisorReturns("{\"v\":1,\"results\":[],\"events\":[],\"canaries\":\"ok\"}");
         evaluator.evaluate("C++", "code",
                 List.of(new TestCaseInput("t", "return doubler(5) == 10;", 1)), 5000);
-        // 30 s de base + (1 cas + 2 canaris) × (5 s + 10 s de marge + DEUX compilations de 90 s
-        // — le noteur et le code soumis sont deux programmes — + 5 s d'inventaire + 30 s d'outils
-        // C/C++ : sondes des noms réservés et nm) + 10 s de préprocesseur par job = 730 s.
-        verify(sandbox).run(eq("moodit-runner-c:latest"), anyMap(), eq(730_000L));
+        // 30 s de base + 10 s de préprocesseur et 90 s de compilation seule par job + (1 cas +
+        // 2 canaris) × (10 s de marge + DEUX tentatives × (5 s + DEUX compilations de 90 s — le
+        // noteur et le code soumis sont deux programmes — + 5 s d'inventaire + 30 s d'outils
+        // C/C++ : sondes des noms réservés et nm)) = 1 480 s, PLAFONNÉ au mur de 15 min.
+        verify(sandbox).run(eq("moodit-runner-c:latest"), anyMap(), eq(15 * 60_000L));
         // Ce que le SUPERVISEUR reçoit : le temps limite par cas tel quel, et le budget du job
         // dérivé du même mur (sans lui, le superviseur ne s'arrête pas avant le mur et le démon
         // tue le conteneur : tout le travail est perdu).
@@ -581,14 +582,14 @@ class DockerEvaluatorTest {
                 .isEqualTo(DockerEvaluator.walls("java", 1, 10_000, Long.MAX_VALUE).budgetMs());
 
         // Le plancher VM de Java masque celui de 1 ms : un langage SANS plancher VM (Go) le
-        // mesure seul. Négatif ou nul : ramené à 1 ms dans le job, et le mur en découle —
-        // 30 s + 3 × (1 ms + 10 s + 2 × 90 s + 5 s) = 615,003 s. Sans le plancher, le job
-        // portait la valeur aberrante telle quelle et le mur raccourcissait d'autant.
+        // mesure seul. Négatif ou nul : ramené à 1 ms dans le job (le mur, lui, est plafonné :
+        // deux tentatives par cas hors Java). Sans le plancher, le job portait la valeur
+        // aberrante telle quelle.
         for (int absurd : new int[] {-100_000, 0}) {
             org.mockito.Mockito.clearInvocations(sandbox);
             evaluator.evaluate("Go", "code",
                     List.of(new TestCaseInput("t", "return doubler(5) == 10", 1)), absurd);
-            verify(sandbox).run(eq("moodit-runner-go:latest"), anyMap(), eq(615_003L));
+            verify(sandbox).run(eq("moodit-runner-go:latest"), anyMap(), eq(15 * 60_000L));
             JsonNode flooredJob = lastJob();
             assertThat(flooredJob.path("timeout_ms").asLong()).as("temps limite %d", absurd)
                     .isEqualTo(1);
@@ -600,8 +601,8 @@ class DockerEvaluatorTest {
         // Au-delà du plafond de l'éditeur (60 s) : ramené à 60 s par cas.
         evaluator.evaluate("Go", "code",
                 List.of(new TestCaseInput("t", "return doubler(5) == 10", 1)), 999_999);
-        // 60 s plafonnés + 10 s + 2 × 90 s + 5 s = 255 s par cas, × 3, + 30 s = 795 s.
-        verify(sandbox).run(eq("moodit-runner-go:latest"), anyMap(), eq(795_000L));
+        // 10 s + 2 × (60 s plafonnés + 2 × 90 s + 5 s) = 500 s par cas : mur plafonné à 15 min.
+        verify(sandbox).run(eq("moodit-runner-go:latest"), anyMap(), eq(15 * 60_000L));
         JsonNode goJob = lastJob();
         assertThat(goJob.path("timeout_ms").asLong()).isEqualTo(60_000);
         assertThat(goJob.path("budget_ms").asLong())
@@ -617,6 +618,13 @@ class DockerEvaluatorTest {
         assertThat(DockerEvaluator.compilesPerCase("cpp")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("go")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("java")).isEqualTo(3);
+        // Hors Java, le repli sur l'API du code soumis (#116) rejoue le cas entier, et le code
+        // soumis est compilé seul une fois par job : le mur compte les deux.
+        assertThat(DockerEvaluator.attemptsPerCase("go")).isEqualTo(2);
+        assertThat(DockerEvaluator.attemptsPerCase("csharp")).isEqualTo(2);
+        assertThat(DockerEvaluator.attemptsPerCase("java")).isEqualTo(1);
+        assertThat(DockerEvaluator.toolsPerJobMs("go")).isEqualTo(90_000);
+        assertThat(DockerEvaluator.toolsPerJobMs("java")).isZero();
     }
 
     @Test
@@ -629,13 +637,15 @@ class DockerEvaluatorTest {
         assertThat(DockerEvaluator.toolsPerCaseMs("cpp")).isEqualTo(5_000 + 30_000);
         assertThat(DockerEvaluator.toolsPerCaseMs("go")).isEqualTo(5_000);
         assertThat(DockerEvaluator.toolsPerCaseMs("java")).isEqualTo(5_000);
-        assertThat(DockerEvaluator.toolsPerJobMs("cpp")).isEqualTo(10_000);
-        assertThat(DockerEvaluator.toolsPerJobMs("rust")).isZero();
-        // Un cas, mur non plafonné : 30 s + 10 s (préprocesseur) + 3 × pireCas, et l'invariant
-        // « budget + pireCas + marge de clôture ≤ mur » exact.
-        long worstCaseCpp = 10_000 + 10_000 + 2 * 90_000 + 5_000 + 30_000;
+        // Par job : préprocesseur (10 s) + compilation seule du code soumis (90 s).
+        assertThat(DockerEvaluator.toolsPerJobMs("cpp")).isEqualTo(10_000 + 90_000);
+        assertThat(DockerEvaluator.toolsPerJobMs("rust")).isEqualTo(90_000);
+        // Un cas : le pire cas compte DEUX tentatives (outils compris, leur budget repart à
+        // zéro au repli), le mur est plafonné, et l'invariant « budget + pireCas + marge de
+        // clôture ≤ mur » exact.
+        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000);
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
-        assertThat(cpp.wallMs()).isEqualTo(30_000 + 10_000 + 3 * worstCaseCpp);
+        assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
         assertThat(cpp.budgetMs()).isEqualTo(cpp.wallMs() - worstCaseCpp - 20_000);
     }
 
@@ -1018,10 +1028,10 @@ class DockerEvaluatorTest {
         long worstCaseJavaLong = 60_000 + 10_000 + 3 * 90_000 + 5_000;
         assertThat(javaLong.budgetMs() + worstCaseJavaLong + 20_000)
                 .isLessThanOrEqualTo(javaLong.wallMs());
-        // Le plus petit job possible (un cas, mur NON plafonné) : budget = mur − pireCas − marge
-        // de clôture, exactement — sans plancher proportionnel.
+        // Le plus petit job possible (un cas) : budget = mur − pireCas − marge de clôture,
+        // exactement — sans plancher proportionnel. Pire cas hors Java : DEUX tentatives.
         DockerEvaluator.Walls go = DockerEvaluator.walls("go", 1, 10_000, Long.MAX_VALUE);
-        long worstCaseGo = 10_000 + 10_000 + 2 * 90_000 + 5_000;
+        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000);
         assertThat(go.budgetMs() + worstCaseGo).isLessThanOrEqualTo(go.wallMs());
         assertThat(go.budgetMs()).isEqualTo(go.wallMs() - worstCaseGo - 20_000);
     }

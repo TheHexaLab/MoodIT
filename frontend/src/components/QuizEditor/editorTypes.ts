@@ -32,6 +32,8 @@ export interface QuizMetaDraft {
   isDaily: boolean;
   /** L'étudiant peut-il refaire le quiz (tentatives multiples) ? */
   allowRetry: boolean;
+  /** Relecture d'une question Code non corrigeable ; faux : formatif, elle vaut 0. */
+  manualReview: boolean;
 }
 
 /** Brouillon d'une option de réponse (Answer sans id pour les nouvelles). */

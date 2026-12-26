@@ -75,7 +75,7 @@ export const defaultReviewAttemptsLabels: ReviewAttemptsLabels = {
   manualGradeAria: (studentName, attemptNo) =>
     `Noter manuellement la tentative ${attemptNo} de ${studentName}`,
   manualIntro:
-    "Cochez les cas de test que le code soumis réussit. Un cas non coché vaut 0 ; les autres questions gardent leur correction automatique.",
+    "Cochez les cas de test que le code soumis réussit. Un cas non coché vaut 0. Seules les questions Code qui n'ont pas pu être corrigées sont listées : les autres questions, Code comprises, gardent leur correction automatique.",
   noCode: "Aucun code soumis pour cette question.",
   testCaseLabel: (name, weight) => `${name} (pondération ${weight})`,
   manualSave: 'Enregistrer la note',

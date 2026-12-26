@@ -505,6 +505,8 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
             assertThat(saved.getIsPublished()).isTrue();
             assertThat(saved.getIsDaily()).isFalse();
             assertThat(saved.getAllowRetry()).isFalse();
+            // Absente du DTO (client antérieur) : relecture, le comportement sûr.
+            assertThat(saved.getManualReview()).isTrue();
             assertThat(saved.getPosition()).isEqualTo(1);
             assertThat(saved.getCreatedAt()).isNotNull();
 
@@ -553,11 +555,12 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
             when(quizRepository.save(any(Quiz.class))).thenAnswer(inv -> inv.getArgument(0));
 
             QuizDetailDTO created = service.createQuiz(1, QuizDetailDTO.builder()
-                    .title("Vide").position(4).isDaily(true).allowRetry(true).build());
+                    .title("Vide").position(4).isDaily(true).allowRetry(true).manualReview(false).build());
 
             assertThat(created.getPosition()).isEqualTo(4);
             assertThat(created.getIsDaily()).isTrue();
             assertThat(created.getAllowRetry()).isTrue();
+            assertThat(created.getManualReview()).isFalse();
             assertThat(created.getQuestions()).isEmpty();
             // Pas d'id persisté → aucune diffusion (broadcastQuiz ignore un id null).
             verifyNoInteractions(realtimePublisher);

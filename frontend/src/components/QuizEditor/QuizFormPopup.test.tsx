@@ -64,14 +64,28 @@ describe('QuizFormBody — méta du quiz', () => {
     expect(toggle(t.daily).getAttribute('aria-checked')).toBe('true');
     fireEvent.click(toggle(t.allowRetry));
     expect(toggle(t.allowRetry).getAttribute('aria-checked')).toBe('false');
-    expect(onDirty).toHaveBeenCalledTimes(2);
+    // Relecture manuelle : activée par défaut (quiz sans la valeur), décochée = quiz formatif.
+    expect(toggle(t.manualReview).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(toggle(t.manualReview));
+    expect(toggle(t.manualReview).getAttribute('aria-checked')).toBe('false');
+    expect(onDirty).toHaveBeenCalledTimes(3);
     fireEvent.click(saveButton());
     expect(onSaveMeta).toHaveBeenCalledWith({
       title: 'Quiz A',
       isPublished: false,
       isDaily: true,
       allowRetry: false,
+      manualReview: false,
     });
+  });
+
+  it('relecture manuelle : reprend la valeur du quiz et explique ce qu’elle change', () => {
+    const { onSaveMeta } = renderForm({ manualReview: false });
+    const sw = toggle(t.manualReview);
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    expect(sw.getAttribute('title')).toBe(t.manualReviewHint);
+    fireEvent.click(saveButton());
+    expect(onSaveMeta).toHaveBeenCalledWith(expect.objectContaining({ manualReview: false }));
   });
 
   it('titre vide ou blanc : Enregistrer désactivé ; le titre est rogné à l’enregistrement', () => {

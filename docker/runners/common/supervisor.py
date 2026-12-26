@@ -9699,7 +9699,10 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         f.write(student_source)
     set_owner_mode(alone_src, STUDENT_UID, STUDENT_GID, 0o600)
     alone_obj = os.path.join(build_area, "seul.o")
-    code, expired = compile_student([compiler, std, "-fno-builtin", "-c", alone_src, "-o", alone_obj],
+    # `main` renommé comme dans le serveur (c_server_source) : en C++, `void main()` est une
+    # erreur dure — sans le renommage, une réponse juste valait 0 ici et pas au serveur.
+    code, expired = compile_student([compiler, std, "-fno-builtin",
+                                     "-Dmain=__moodit_student_main", "-c", alone_src, "-o", alone_obj],
                                     build_area, student_build_env(build_area), case_dir,
                                     [alone_src], os.path.join(case_dir, "seul.out"),
                                     os.path.join(case_dir, "seul.err"), alone_obj)
@@ -9928,11 +9931,14 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     check_relayed_params(method_list, obj_list)
     # Source NETTOYEE : commentaires et etiquettes `json:"x"` effaces, comme pour les
     # signatures — lue brute, une etiquette faisait perdre toute la structure.
-    field_list = go_capture_fields(extraction)
+    # Disposition des structures lue dans le CODE SOUMIS, pas dans l'API : un littéral Go accepte
+    # un sous-ensemble des champs, donc le serveur compile même si l'étudiant en ajoute — mais
+    # l'objet, reconstruit à chaque appel depuis les champs capturés, perdait les siens (0 faux).
+    field_list = go_capture_fields(student_extraction)
     harness = harness_rpc_body(case_dir) or ""
     # Avant « Aucune fonction exploitable » : une pile sans constructeur est souvent le seul type
     # du code soumis, et ce message-là ne disait pas quoi écrire.
-    check_go_uncapturable_types(extraction, harness)
+    check_go_uncapturable_types(student_extraction, harness)
     if not (method_list or obj_list):
         return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
                       "code soumis ; types acceptés : int, int64, float64, bool, string).")
@@ -9969,7 +9975,7 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     write_private(os.path.join(grader_src_dir, "go.mod"), "module moodit_noteur\n\ngo 1.23\n")
     write_private(os.path.join(grader_src_dir, "noteur.go"),
                  go_grader_source(grader_methods, harness, TOKENS.get(case_index) or "",
-                                  grader_objects, field_list, go_pointer_methods(extraction)))
+                                  grader_objects, field_list, go_pointer_methods(student_extraction)))
     os.chmod(grader_src_dir, 0o700)
 
     # Le module ETUDIANT lui appartient, et son build tourne sous SON UID avec CGO coupe : en

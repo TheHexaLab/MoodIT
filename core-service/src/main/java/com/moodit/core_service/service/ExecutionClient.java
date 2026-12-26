@@ -160,7 +160,8 @@ public class ExecutionClient {
         if (compiled(language)) {
             // UN conteneur pour tout le job (une seule attente de file, une seule place) :
             // miroir du mur de DockerEvaluator — 30 s de base + (N cas + 2 canaris) ×
-            // (run planché VM + 10 s de marge + compilations × 90 s + 5 s d'inventaire).
+            // (10 s de marge + tentatives × (run planché VM + compilations × 90 s + 5 s
+            // d'inventaire)), plus la compilation seule du code soumis hors Java (#116).
             // CHAQUE terme du perCase serveur doit avoir son miroir ici : il est multiplié par
             // le nombre de cas, donc en oublier un creuse un écart proportionnel.
             long cases = (Math.max(workUnits, 2) + 2L) / 2;   // unités 2N+2 → N+2
@@ -178,14 +179,20 @@ public class ExecutionClient {
             // Normalisé comme compiled()/vmLanguage()/sqlLanguage() : un nom stocké avec une
             // espace ou une casse inhabituelle restait reconnu comme compilé mais retombait à 2
             // compilations, donc à un miroir plus court que le mur — la régression #216.
-            long compiles = "java".equals(language == null ? ""
-                    : language.trim().toLowerCase(java.util.Locale.ROOT)) ? 3 : 2;
+            boolean javaRunner = "java".equals(language == null ? ""
+                    : language.trim().toLowerCase(java.util.Locale.ROOT));
+            long compiles = javaRunner ? 3 : 2;
+            // Hors Java (#116) : DEUX tentatives par cas (API du code de départ, puis repli sur
+            // celle du code soumis, que l'étudiant peut forcer) et une compilation SEULE du code
+            // soumis par job — miroir de attemptsPerCase/toolsPerJobMs de DockerEvaluator.
+            long attempts = javaRunner ? 1 : 2;
             // C/C++ : les OUTILS autour des compilations (sondes des noms réservés et `nm` par
             // cas, préprocesseur seul une fois par job), miroir de toolsPerCaseMs/toolsPerJobMs.
             boolean cTools = cFamily(language);
             long serverWall = Math.min(EVAL_BASE_MS + (cTools ? C_PREPROCESS_SLACK_MS : 0)
-                    + cases * (perRun + EVAL_CASE_MARGIN_MS + compiles * COMPILE_SLACK_MS
-                    + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0)), EVAL_MAX_WALL_MS);
+                    + (javaRunner ? 0 : COMPILE_SLACK_MS)
+                    + cases * (EVAL_CASE_MARGIN_MS + attempts * (perRun + compiles * COMPILE_SLACK_MS
+                    + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))), EVAL_MAX_WALL_MS);
             return httpReadTimeout(add(add(baseReadTimeoutMs, internalQueueWaitMs),
                     serverWall + RUN_MARGIN_MS + CONTAINER_LIFECYCLE_MS));
         }

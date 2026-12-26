@@ -566,6 +566,30 @@ describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => 
     fireEvent.click(screen.getByText(reviewT.manualCancel));
     expect(screen.queryByText(reviewT.manualSave)).toBeNull();
     expect(onManualGrade).not.toHaveBeenCalled();
+    // Le focus revient au bouton qui a ouvert le panneau (pas sur <body>, hors de la modale).
+    expect(document.activeElement).toBe(screen.getByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+  });
+
+  it('pendant l’enregistrement, les boutons restent focalisables et un second clic est ignoré', async () => {
+    let resolve: () => void = () => {};
+    const onManualGrade = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          resolve = r;
+        }),
+    );
+    renderGradable(onManualGrade);
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    const save = screen.getByText(reviewT.manualSave);
+    fireEvent.click(save);
+    const busy = screen.getByRole('button', { busy: true });
+    expect(busy.getAttribute('aria-disabled')).toBe('true');
+    expect(busy.hasAttribute('disabled')).toBe(false);
+    fireEvent.click(busy);
+    fireEvent.click(screen.getByText(reviewT.manualCancel));
+    expect(onManualGrade).toHaveBeenCalledTimes(1);
+    resolve();
+    await waitFor(() => expect(screen.queryByText('Éva Test')).toBeNull());
   });
 
   it('notation refusée → erreur « grade », la liste se recale', async () => {

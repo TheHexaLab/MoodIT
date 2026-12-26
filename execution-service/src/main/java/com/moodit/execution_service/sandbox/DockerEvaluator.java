@@ -266,6 +266,18 @@ public class DockerEvaluator {
     }
 
     /**
+     * Nombre de TENTATIVES complètes d'un cas : deux hors Java (#116). L'API est lue d'abord
+     * dans le code de départ ; si elle ne permet pas de faire tourner le harnais
+     * ({@code run_with_api_sources}), le cas est rejoué avec celle du code soumis — compilations,
+     * outils C/C++ (le budget des sondes repart à zéro) et, en C#, exécution de la paire
+     * comprises. Le code soumis décide de ce repli (il n'a qu'à ne pas fournir l'API de
+     * l'énoncé) : ne compter qu'une tentative rendait le mur plus court que le pire cas (#216).
+     */
+    static long attemptsPerCase(String runnerLanguage) {
+        return "java".equals(runnerLanguage) ? 1 : 2;
+    }
+
+    /**
      * Délais des OUTILS que le superviseur lance pour UN cas, hors compilations : l'inventaire
      * {@code javap} ({@link #LIST_BUDGET_MS}, compté pour tous les langages — surestimer est sans
      * danger), plus en C/C++ les sondes des noms réservés et {@code nm} ({@link #C_TOOLS_BUDGET_MS}).
@@ -276,9 +288,14 @@ public class DockerEvaluator {
         return LIST_BUDGET_MS + (cFamily(runnerLanguage) ? C_TOOLS_BUDGET_MS : 0);
     }
 
-    /** Délais des outils lancés UNE fois par job : le préprocesseur seul en C/C++. */
+    /**
+     * Délais des outils lancés UNE fois par job : le préprocesseur seul en C/C++, et hors Java
+     * la compilation SEULE du code soumis (#116, {@code seul.*}, mémorisée pour le job). En Java,
+     * cette compilation est déjà l'une des trois de {@link #compilesPerCase}.
+     */
     static long toolsPerJobMs(String runnerLanguage) {
-        return cFamily(runnerLanguage) ? C_PREPROCESS_BUDGET_MS : 0;
+        return (cFamily(runnerLanguage) ? C_PREPROCESS_BUDGET_MS : 0)
+                + ("java".equals(runnerLanguage) ? 0 : COMPILE_BUDGET_MS);
     }
 
     private static boolean cFamily(String runnerLanguage) {
@@ -394,9 +411,9 @@ public class DockerEvaluator {
      * interne, lui, garde la formule stricte.
      */
     static Walls walls(String runnerLanguage, int caseCount, long perRunMs, long maxWallMs) {
-        long perCase = perRunMs + PER_CASE_OVERHEAD_MS
-                + compilesPerCase(runnerLanguage) * COMPILE_BUDGET_MS
-                + toolsPerCaseMs(runnerLanguage);
+        long perCase = PER_CASE_OVERHEAD_MS + attemptsPerCase(runnerLanguage)
+                * (perRunMs + compilesPerCase(runnerLanguage) * COMPILE_BUDGET_MS
+                + toolsPerCaseMs(runnerLanguage));
         // Le préprocesseur du job tourne au PREMIER cas, pas à l'échéance : il entre dans le mur
         // (travail total), pas dans le pire cas d'un cas lancé juste avant l'échéance.
         long wallCandidate = BASE_OVERHEAD_MS + toolsPerJobMs(runnerLanguage)

@@ -38,10 +38,13 @@ interface QuizFormBodyProps {
 /** Interrupteur on/off (Publié, Quiz du jour). */
 function Toggle({
   label,
+  hint,
   on,
   onToggle,
 }: {
   label: string;
+  /** Explication, en infobulle et en description accessible. */
+  hint?: string;
   on: boolean;
   onToggle: () => void;
 }): React.ReactElement {
@@ -51,6 +54,8 @@ function Toggle({
       className={styles.toggle}
       role="switch"
       aria-checked={on}
+      title={hint}
+      aria-description={hint}
       onClick={onToggle}
     >
       <span className={[styles.toggleTrack, on ? styles.toggleOn : ''].filter(Boolean).join(' ')}>
@@ -86,6 +91,8 @@ export function QuizFormBody({
   const [isPublished, setIsPublished] = useState(!!quiz.isPublished);
   const [isDaily, setIsDaily] = useState(!!quiz.isDaily);
   const [allowRetry, setAllowRetry] = useState(!!quiz.allowRetry);
+  // Absent (nouveau quiz, ancien backend) : relecture, le défaut de la BD.
+  const [manualReview, setManualReview] = useState(quiz.manualReview !== false);
 
   const questions = quiz.questions ?? [];
   // Réordonnancement souris + tactile, cf. usePointerReorder. La rangée entière se
@@ -102,7 +109,7 @@ export function QuizFormBody({
 
   /** Quitte vers l'éditeur de question en conservant d'abord les méta saisies (cf. onStashMeta). */
   const leaveToQuestion = (open: () => void) => {
-    onStashMeta?.({ title, isPublished, isDaily, allowRetry });
+    onStashMeta?.({ title, isPublished, isDaily, allowRetry, manualReview });
     open();
   };
 
@@ -148,6 +155,15 @@ export function QuizFormBody({
           onToggle={() => {
             onDirty?.();
             setAllowRetry((v) => !v);
+          }}
+        />
+        <Toggle
+          label={t.manualReview}
+          hint={t.manualReviewHint}
+          on={manualReview}
+          onToggle={() => {
+            onDirty?.();
+            setManualReview((v) => !v);
           }}
         />
       </div>
@@ -242,7 +258,9 @@ export function QuizFormBody({
             type="button"
             className={styles.primaryButton}
             disabled={!canSave || saving}
-            onClick={() => onSaveMeta({ title: title.trim(), isPublished, isDaily, allowRetry })}
+            onClick={() =>
+              onSaveMeta({ title: title.trim(), isPublished, isDaily, allowRetry, manualReview })
+            }
           >
             {saving ? <Spinner tone="current" size={16} /> : isNew ? t.create : t.save}
           </button>

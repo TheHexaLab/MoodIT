@@ -252,18 +252,16 @@ class ExecutionClientTest {
         // 30 s + 3 × (10 + 10 + 180 + 5) = 645 s, un miroir plus court que le mur réel (#216).
         assertThat(client.readTimeoutMs(" java ", 4, 1_000))
                 .isEqualTo(10_000 + 15_000 + 15 * 60_000 + 5_000 + LIFECYCLE);
-        // Go : DEUX compilations par cas, et non trois — 795 s, sous le plafond.
-        assertThat(client.readTimeoutMs("Go", 4, 60_000))
-                .isEqualTo(10_000 + 15_000 + 30_000
-                        + 3 * (60_000 + 10_000 + 2 * 90_000 + 5_000) + 5_000 + LIFECYCLE);
-        // C et C++ : + 30 s d'OUTILS par cas (sondes des noms réservés, `nm`) et + 10 s de
-        // préprocesseur par job, miroir de toolsPerCaseMs/toolsPerJobMs de DockerEvaluator —
-        // 30 + 10 + 3 × (10 + 10 + 180 + 5 + 30) = 745 s, sous le plafond.
-        long cWall = 30_000 + 10_000 + 3 * (10_000 + 10_000 + 2 * 90_000 + 5_000 + 30_000);
-        assertThat(client.readTimeoutMs("C++", 4, 10_000))
-                .isEqualTo(10_000 + 15_000 + cWall + 5_000 + LIFECYCLE);
-        assertThat(client.readTimeoutMs(" c ", 4, 10_000))
-                .isEqualTo(10_000 + 15_000 + cWall + 5_000 + LIFECYCLE);
+        // Hors Java (#116) : DEUX tentatives par cas (API du code de départ, puis repli sur celle
+        // du code soumis, que l'étudiant peut forcer) et une compilation seule par job, miroir de
+        // attemptsPerCase/toolsPerJobMs de DockerEvaluator. Même le plus petit job compilé
+        // atteint alors le plafond : Go à 1 ms et un cas, 30 + 90 + 3 × (10 + 2 × (0 + 180 + 5)) = 1 260 s.
+        long capped = 10_000 + 15_000 + 15 * 60_000 + 5_000 + LIFECYCLE;
+        assertThat(client.readTimeoutMs("Go", 4, 1)).isEqualTo(capped);   // 4 unités = 1 cas
+        assertThat(client.readTimeoutMs("Go", 4, 60_000)).isEqualTo(capped);
+        // C et C++ : + 30 s d'OUTILS par tentative et + 10 s de préprocesseur par job.
+        assertThat(client.readTimeoutMs("C++", 4, 10_000)).isEqualTo(capped);
+        assertThat(client.readTimeoutMs(" c ", 4, 10_000)).isEqualTo(capped);
         // Plafonné par le mur du serveur (15 min) : 100 harnais ne donnent plus plusieurs heures.
         assertThat(client.readTimeoutMs("Java", 202, 60_000))
                 .isEqualTo(10_000 + 15_000 + 15 * 60_000 + 5_000 + LIFECYCLE);

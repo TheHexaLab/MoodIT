@@ -127,6 +127,11 @@ export interface Quiz {
   isPublished?: boolean;
   /** L'étudiant peut-il refaire le quiz (tentatives multiples, table Quiz.allow_retry) ? */
   allowRetry?: boolean;
+  /**
+   * Relecture par l'enseignant d'une question Code qui n'a pas pu être corrigée (table
+   * Quiz.manual_review, vrai par défaut) ; faux : quiz formatif, la question vaut 0.
+   */
+  manualReview?: boolean;
   createdAt?: string;
   /**
    * Questions du quiz, embarquées au chargement du détail (table Question).
@@ -447,6 +452,7 @@ export interface QuizResponse {
   isPublished?: boolean;
   isDaily?: boolean;
   allowRetry?: boolean;
+  manualReview?: boolean;
   questionCount?: number;
   createdAt?: string;
   /**
@@ -509,6 +515,7 @@ export interface QuizDetailResponse {
   isPublished?: boolean;
   isDaily?: boolean;
   allowRetry?: boolean;
+  manualReview?: boolean;
   questions?: QuestionResponse[];
 }
 

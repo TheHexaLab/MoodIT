@@ -1122,12 +1122,92 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             service.gradeAttempt(ATTEMPT_ID);
 
             assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
-            assertThat(attempt.getReviewReason()).isEqualTo("cas 1 : API absente");
+            // Préfixée de la question en cause (sa position dans le quiz).
+            assertThat(attempt.getReviewReason()).isEqualTo("Question 1 — cas 1 : API absente");
             verify(attemptRepository, never()).delete(any(Attempt.class));
             // Pas un échec sans verdict : le compte de l'étudiant ne bouge pas.
             verify(gradingFailureRepository, never()).save(any());
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
             verifyNoInteractions(submissionTestCaseRepository);
+        }
+
+        @Test
+        @DisplayName("Une question bloquée n'efface pas les autres : leurs verdicts sont gardés, la raison nomme la question")
+        void needsReview_keepsOtherCodeQuestionsGraded() {
+            Question otherQ = question(24, CODE, 4.0, 3);
+            otherQ.setLanguage(language(4, "go"));
+            TestCase tcC = testCase(otherQ, 51, "cas C", 1);
+            quiz.getQuestions().add(otherQ);
+            Submission otherSub = submission(otherQ,
+                    SubmittedAnswerDTO.builder().questionId(24).code("package main").build());
+            attempt.getSubmissions().add(otherSub);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(eq("python"), any(), any(), any(), any()))
+                    .thenReturn(List.of(true, false));
+            when(executionClient.evaluate(eq("go"), any(), any(), any(), any()))
+                    .thenThrow(new CodeVerificationNeedsReviewException("cas C : API absente"));
+            when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
+            // Position dans le quiz (4e question) : l'enseignant sait laquelle a bloqué.
+            assertThat(attempt.getReviewReason()).isEqualTo("Question 4 — cas C : API absente");
+            // La question Python, corrigée, garde ses verdicts ; la question Go n'en a aucun.
+            assertThat(codeSub.getTestCaseResults())
+                    .extracting(v -> v.getTestCase().getId(), SubmissionTestCase::getPassed)
+                    .containsExactlyInAnyOrder(org.assertj.core.groups.Tuple.tuple(31, true),
+                            org.assertj.core.groups.Tuple.tuple(32, false));
+            assertThat(otherSub.getTestCaseResults()).isEmpty();
+            verify(submissionTestCaseRepository, times(2)).save(any());
+
+            // L'enseignant ne note que la question bloquée ; la question Python reste acquise.
+            when(attemptRepository.findByQuiz_IdAndStatusOrderBySubmittedAtAscIdAsc(4, QuizService.REVIEW))
+                    .thenReturn(List.of(attempt));
+            assertThat(service.getAttemptsToReview(4)).singleElement()
+                    .satisfies(r -> assertThat(r.codeQuestions())
+                            .extracting(ReviewCodeQuestionDTO::questionId).containsExactly(24));
+            assertThatThrownBy(() -> service.gradeAttemptManually(4, ATTEMPT_ID, Map.of(31, false)))
+                    .isInstanceOf(InvalidQuizException.class);
+            service.gradeAttemptManually(4, ATTEMPT_ID, Map.of(tcC.getId(), true));
+            assertThat(attempt.getStatus()).isEqualTo("done");
+            assertThat(otherSub.getTestCaseResults()).extracting(SubmissionTestCase::getPassed)
+                    .containsExactly(true);
+            assertThat(codeSub.getTestCaseResults()).hasSize(2);
+        }
+
+        @Test
+        @DisplayName("Quiz formatif (sans relecture) : la question non corrigeable vaut 0, la tentative est notée")
+        void needsReview_withoutManualReview_scoresZero() {
+            quiz.setManualReview(false);
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+                    .thenThrow(new CodeVerificationNeedsReviewException("cas A : API absente"));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            assertThat(attempt.getStatus()).isEqualTo("done");
+            assertThat(attempt.getReviewReason()).isNull();
+            // Chaque cas de la question enregistré « non réussi » : un 0, pas une question oubliée.
+            assertThat(codeSub.getTestCaseResults())
+                    .extracting(v -> v.getTestCase().getId(), SubmissionTestCase::getPassed)
+                    .containsExactlyInAnyOrder(org.assertj.core.groups.Tuple.tuple(31, false),
+                            org.assertj.core.groups.Tuple.tuple(32, false));
+            verify(realtimePublisher).quizAttemptGraded(anyLong(), anyLong(), anyLong());
+            verify(gradingFailureRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("Raison très longue → bornée à la colonne review_reason")
+        void needsReview_reasonIsBounded() {
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+                    .thenThrow(new CodeVerificationNeedsReviewException("x".repeat(3000)));
+            when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            assertThat(attempt.getReviewReason()).hasSize(2000).startsWith("Question 1 — x");
         }
 
         @Test
@@ -1329,6 +1409,9 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
             when(attemptRepository.findById(81)).thenReturn(Optional.of(review));
 
+            org.mockito.Mockito.doThrow(new RuntimeException("ws")).when(realtimePublisher)
+                    .quizAttemptGraded(anyLong(), anyLong(), anyLong());
+            // Push en échec : best-effort, la note est déjà enregistrée.
             service.gradeAttemptManually(4, 81, Map.of(90, true));
 
             assertThat(review.getStatus()).isEqualTo("done");
@@ -1381,7 +1464,11 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
 
             review.setReviewReason("ancien diagnostic");
+            // Verdict gardé lors de la mise à revoir : la relance recorrige tout.
+            Submission codeSub = review.getSubmissions().get(1);
+            verdict(codeSub, quiz.getQuestions().get(1).getTestCases().get(0), true);
             service.regradeAttempt(4, 81);
+            assertThat(codeSub.getTestCaseResults()).isEmpty();
 
             assertThat(review.getStatus()).isEqualTo("pending");
             // Le diagnostic décrivait l'échec précédent.

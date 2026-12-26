@@ -209,7 +209,8 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 > de l'étudiant, elles pouvaient échanger n'importe quel type. Le chemin booléen ne transporte
 > que les entiers, flottants, booléens et chaînes (et seulement int/long/double en C et C++) :
 > un harnais existant qui passe un tableau, une structure ou une collection ne compilera plus —
-> `passed=false` pour chaque étudiant, sans panne visible. **Étape bloquante du déploiement :
+> chaque tentative gardée « à revoir » pour l'enseignant (#116), une file de relectures au lieu
+> d'une note. **Étape bloquante du déploiement :
 > rejouer chaque harnais compilé contre le NOUVEAU noteur**, avec
 > `deploy/check-compiled-harnesses.py`. Pas avec « Tester » sur la prod encore en place : elle
 > passe toujours par Piston, qui compile le harnais avec le code de l'étudiant et accepte tous
@@ -289,7 +290,7 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 >
 > Le contrôle se fait en **deux temps**, parce que le script interroge le nouveau noteur : lancé
 > seulement après la bascule, il laisse une fenêtre (plusieurs minutes par question compilée)
-> pendant laquelle un quiz au harnais cassé est déjà ouvert et note 0 sur une tentative unique.
+> pendant laquelle un quiz au harnais cassé est déjà ouvert et garde chaque tentative à revoir.
 >
 > **1. AVANT la mise en prod (obligatoire).** Sur une machine de dev, avec cette version
 > extraite, les dix images runner construites (`docker/runners/build.sh`) et execution-service

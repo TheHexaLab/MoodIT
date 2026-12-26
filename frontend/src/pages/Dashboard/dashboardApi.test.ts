@@ -174,6 +174,7 @@ const quizDetailResponse = {
   isPublished: true,
   isDaily: false,
   allowRetry: true,
+  manualReview: false,
   questions: [
     {
       id: 50,
@@ -205,6 +206,7 @@ describe('fetchQuiz', () => {
       isPublished: true,
       isDaily: false,
       allowRetry: true,
+      manualReview: false,
       questions: [
         {
           id: 50,
@@ -276,6 +278,7 @@ describe('fetchPublishedQuizzes', () => {
           isPublished: true,
           isDaily: false,
           allowRetry: false,
+          manualReview: true,
           questionCount: 3,
         },
       ])
@@ -290,6 +293,7 @@ describe('fetchPublishedQuizzes', () => {
         isPublished: true,
         isDaily: false,
         allowRetry: false,
+        manualReview: true,
         questionCount: 3,
       },
     ]);

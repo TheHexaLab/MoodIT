@@ -50,6 +50,8 @@ export function ReviewAttemptsBody({
   // Tentative dont le panneau de notation manuelle est ouvert (une à la fois).
   const [grading, setGrading] = useState<number | null>(null);
   const [savingGrade, setSavingGrade] = useState(false);
+  // Boutons « Noter manuellement », pour leur rendre le focus quand le panneau se referme.
+  const gradeButtonRefs = useRef(new Map<number, HTMLButtonElement>());
   // Focus à poser après le retrait d'une ligne relancée : le bouton de la ligne voisine, sinon
   // l'introduction. Sans lui, le focus tombait sur <body>, hors de la fenêtre modale.
   // Lu par ref (pas un état) : posé avec le retrait de la ligne, consommé au rendu qui suit.
@@ -204,6 +206,11 @@ export function ReviewAttemptsBody({
                 className={styles.addLinkButton}
                 aria-label={t.manualGradeAria(attempt.studentName, attempt.attemptNo)}
                 aria-expanded={grading === attempt.attemptId}
+                aria-controls={`manual-grade-${attempt.attemptId}`}
+                ref={(el) => {
+                  if (el) gradeButtonRefs.current.set(attempt.attemptId, el);
+                  else gradeButtonRefs.current.delete(attempt.attemptId);
+                }}
                 aria-disabled={regrading != null || savingGrade}
                 onClick={() => {
                   if (regrading != null || savingGrade) return;
@@ -232,10 +239,16 @@ export function ReviewAttemptsBody({
           </div>
           {grading === attempt.attemptId && attempt.codeQuestions && (
             <ManualGradePanel
+              id={`manual-grade-${attempt.attemptId}`}
               questions={attempt.codeQuestions}
               saving={savingGrade}
               labels={t}
-              onCancel={() => setGrading(null)}
+              onCancel={() => {
+                // Le bouton cliqué disparaît avec le panneau : le focus revient à celui qui l'a
+                // ouvert, sinon il tombait sur <body>, hors de la fenêtre modale.
+                gradeButtonRefs.current.get(attempt.attemptId)?.focus();
+                setGrading(null);
+              }}
               onSave={(verdicts) => void saveGrade(attempt, verdicts)}
             />
           )}

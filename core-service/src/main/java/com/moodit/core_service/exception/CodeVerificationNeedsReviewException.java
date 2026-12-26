@@ -9,13 +9,30 @@ package com.moodit.core_service.exception;
  */
 public class CodeVerificationNeedsReviewException extends CodeVerificationUnavailableException {
     private final String reason;
+    private final java.util.Map<Integer, java.util.Map<Integer, Boolean>> gradedVerdicts;
 
     public CodeVerificationNeedsReviewException(String reason) {
+        this(reason, java.util.Map.of());
+    }
+
+    /**
+     * {@code gradedVerdicts} : verdicts des AUTRES questions Code de la tentative, corrigées
+     * normalement (questionId → testCaseId → réussi). Ils sont gardés avec la tentative à revoir :
+     * l'enseignant ne note à la main que les questions bloquées.
+     */
+    public CodeVerificationNeedsReviewException(String reason,
+            java.util.Map<Integer, java.util.Map<Integer, Boolean>> gradedVerdicts) {
         this.reason = reason;
+        this.gradedVerdicts = java.util.Map.copyOf(gradedVerdicts);
     }
 
     /** Diagnostic d'execution-service (cas, message du compilateur), affiché à l'enseignant. */
     public String getReason() {
         return reason;
+    }
+
+    /** Verdicts des questions Code corrigées normalement, à garder (vide si aucune). */
+    public java.util.Map<Integer, java.util.Map<Integer, Boolean>> getGradedVerdicts() {
+        return gradedVerdicts;
     }
 }

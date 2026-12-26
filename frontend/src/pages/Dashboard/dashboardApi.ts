@@ -156,6 +156,7 @@ function toQuiz(data: QuizDetailResponse): Quiz {
     isPublished: data.isPublished,
     isDaily: data.isDaily,
     allowRetry: data.allowRetry,
+    manualReview: data.manualReview,
     questions: (data.questions ?? []).map((q: QuestionResponse) => ({
       id: q.id,
       prompt: q.prompt,
@@ -195,6 +196,7 @@ function toQuizMeta(q: QuizResponse): Quiz {
     isPublished: q.isPublished,
     isDaily: q.isDaily,
     allowRetry: q.allowRetry,
+    manualReview: q.manualReview,
     questionCount: q.questionCount,
     reviewAttemptCount: q.reviewAttemptCount,
   };

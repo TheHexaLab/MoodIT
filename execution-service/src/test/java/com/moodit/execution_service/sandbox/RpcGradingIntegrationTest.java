@@ -56,10 +56,16 @@ class RpcGradingIntegrationTest {
      * rend en verdict non réussi préfixé {@link #REVIEW}, pour que les tests lisent son motif.
      */
     private TestResult grade(String language, String harness, String code) {
+        return grade(language, harness, code, null);
+    }
+
+    /** Comme {@link #grade(String, String, String)}, avec le code de départ de la question (#116). */
+    private TestResult grade(String language, String harness, String code, String startCode) {
         require(language);
         try {
             return evaluator.evaluate(language, code,
-                    List.of(new TestCaseInput("cas", harness, 1)), null).get(0);
+                    List.of(new TestCaseInput("cas", harness, 1)), null, DockerEvaluator.MAX_WALL_MS,
+                    startCode).get(0);
         } catch (NeedsReviewException e) {
             String reason = e.getMessage().startsWith("cas : ")
                     ? e.getMessage().substring("cas : ".length()) : e.getMessage();
@@ -3919,5 +3925,120 @@ class RpcGradingIntegrationTest {
                     .isTrue();
             assertThat(r.detail() == null ? "" : r.detail()).doesNotContain("⚠");
         }
+    }
+
+    // ─────────────── API lue dans le code de départ (#116) : un 0 seulement si le harnais a tourné ───────────────
+
+    /** Une question par langage compilé hors Java : code de départ, harnais, réponses juste et fausse. */
+    private record StartSpec(String lang, String start, String harness, String right, String wrong,
+            String broken) {}
+
+    private static final List<StartSpec> START_SPECS = List.of(
+            new StartSpec("C", "int doubler(int n) {\n    return 0;\n}\n", "return doubler(5) == 10;",
+                    "int doubler(int n) { return n * 2; }\n", "int doubler(int n) { return 0; }\n",
+                    "int doubler(int n) { return n * 2 }\n"),
+            new StartSpec("C++", "int doubler(int n);\n", "return doubler(5) == 10;",
+                    "int doubler(int n) { return n * 2; }\n", "int doubler(int n) { return 0; }\n",
+                    "int doubler(int n) { return n * 2 }\n"),
+            new StartSpec("C#", "public class Solution {\n    public static int doubler(int n) { return 0; }\n}\n",
+                    "return Solution.doubler(5) == 10;",
+                    "public class Solution { public static int doubler(int n) { return n * 2; } }\n",
+                    "public class Solution { public static int doubler(int n) { return 0; } }\n",
+                    "public class Solution { public static int doubler(int n) { return n * 2 } }\n"),
+            new StartSpec("Go", "package main\n\nfunc doubler(n int) int {\n\treturn 0\n}\n",
+                    "return doubler(5) == 10",
+                    "package main\n\nfunc doubler(n int) int { return n * 2 }\n",
+                    "package main\n\nfunc doubler(n int) int { return 0 }\n",
+                    "package main\n\nfunc doubler(n int) int { return n * }\n"),
+            new StartSpec("Rust", "fn doubler(n: i32) -> i32 {\n    0\n}\n", "doubler(5) == 10",
+                    "fn doubler(n: i32) -> i32 { n * 2 }\n", "fn doubler(n: i32) -> i32 { 0 }\n",
+                    "fn doubler(n: i32) -> i32 { n * }\n"));
+
+    @Test
+    void start_code_api_grades_right_wrong_and_broken_answers() {
+        // Le vrai chemin de la correction : API lue dans le code de départ. Juste → réussi ;
+        // fausse → le harnais a tourné et rendu faux ; erreur de syntaxe → 0 « Échec de
+        // compilation » (le vrai compilateur, sur le code seul) — jamais une relecture.
+        for (StartSpec c : START_SPECS) {
+            TestResult right = grade(c.lang(), c.harness(), c.right(), c.start());
+            assertThat(right.passed()).as(c.lang() + " juste : " + right.detail()).isTrue();
+            TestResult wrong = grade(c.lang(), c.harness(), c.wrong(), c.start());
+            assertThat(wrong.passed()).as(c.lang() + " fausse").isFalse();
+            assertThat(wrong.detail()).as(c.lang() + " fausse").contains(HARNESS_FALSE);
+            TestResult broken = grade(c.lang(), c.harness(), c.broken(), c.start());
+            assertThat(broken.passed()).as(c.lang() + " cassée").isFalse();
+            assertThat(broken.detail()).as(c.lang() + " cassée").startsWith("Échec de compilation")
+                    .doesNotStartWith(REVIEW);
+        }
+    }
+
+    @Test
+    void start_code_without_api_falls_back_on_the_submission() {
+        // Code de départ sans l'API (un commentaire) : repli sur celle du code soumis, noté comme
+        // avant #116 — ni 0 ni relecture pour une question à l'ancienne.
+        for (StartSpec c : START_SPECS) {
+            String start = "Rust".equals(c.lang()) || "Go".equals(c.lang()) ? "// à compléter\n"
+                    : "/* à compléter */\n";
+            if ("Go".equals(c.lang())) start = "package main\n\n" + start;
+            TestResult right = grade(c.lang(), c.harness(), c.right(), start);
+            assertThat(right.passed()).as(c.lang() + " sans API : " + right.detail()).isTrue();
+        }
+    }
+
+    @Test
+    void cpp_void_main_compiles_alone_like_the_server() {
+        // `void main()` est une erreur dure en C++ : la compilation seule renomme `main` comme le
+        // serveur, sans quoi une réponse juste valait 0.
+        String code = "int doubler(int n) { return n * 2; }\nvoid main() { }\n";
+        TestResult r = grade("C++", "return doubler(5) == 10;", code, "int doubler(int n);\n");
+        assertThat(r.passed()).as(String.valueOf(r.detail())).isTrue();
+    }
+
+    @Test
+    void go_fields_added_by_the_student_survive_between_calls() {
+        // Champs capturés lus dans le CODE SOUMIS : l'étudiant ajoute un champ `somme` que le code
+        // de départ n'a pas ; lu dans l'API, il était perdu entre deux appels (0 faux).
+        String start = """
+                package main
+
+                type Compteur struct {
+                	N int
+                }
+
+                func (c *Compteur) Ajouter(x int) int { return 0 }
+
+                func (c *Compteur) Total() int { return 0 }
+                """;
+        String code = """
+                package main
+
+                type Compteur struct {
+                	N     int
+                	somme int
+                }
+
+                func (c *Compteur) Ajouter(x int) int { c.somme += x; return c.somme }
+
+                func (c *Compteur) Total() int { return c.somme }
+                """;
+        TestResult r = grade("Go", "c := Compteur{}\nc.Ajouter(5)\nreturn c.Total() == 5", code, start);
+        assertThat(r.passed()).as(String.valueOf(r.detail())).isTrue();
+    }
+
+    @Test
+    void csharp_member_missing_from_the_submission_goes_to_review() {
+        // Le harnais appelle `triple`, que l'énoncé déclare et que le code soumis n'a pas : le
+        // serveur C# répond `absent`, puis le repli sur l'API soumise ne compile pas le noteur —
+        // le harnais n'a jamais tourné, donc relecture, pas 0.
+        String start = """
+                public class Solution {
+                    public static int doubler(int n) { return 0; }
+                    public static int triple(int n) { return 0; }
+                }
+                """;
+        TestResult r = grade("C#", "return Solution.triple(2) == 6;",
+                "public class Solution { public static int doubler(int n) { return n * 2; } }\n", start);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).startsWith(REVIEW);
     }
 }

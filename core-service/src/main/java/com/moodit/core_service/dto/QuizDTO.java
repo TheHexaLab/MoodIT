@@ -14,7 +14,7 @@ import java.time.LocalDateTime;
 @SuperBuilder
 @NoArgsConstructor
 @AllArgsConstructor
-@JsonPropertyOrder({"id", "title", "position", "isPublished", "isDaily", "allowRetry", "questionCount", "createdAt", "reviewAttemptCount"})
+@JsonPropertyOrder({"id", "title", "position", "isPublished", "isDaily", "allowRetry", "manualReview", "questionCount", "createdAt", "reviewAttemptCount"})
 public class QuizDTO {
     private Integer id;
     private String title;
@@ -23,6 +23,8 @@ public class QuizDTO {
     private Boolean isDaily;
     /** L'étudiant peut-il refaire le quiz ? */
     private Boolean allowRetry;
+    /** Relecture manuelle d'une question Code non corrigeable (faux : formatif, elle vaut 0). */
+    private Boolean manualReview;
     /** Nombre de questions (vues de liste : sans charger les questions). */
     private Integer questionCount;
     private LocalDateTime createdAt;

@@ -4,17 +4,19 @@
 Le noteur des langages compilés (Java, C, C++, C#, Go, Rust) ne transporte que les entiers,
 flottants, booléens et chaînes entre le code de l'étudiant et le harnais. Une question écrite
 du temps de Piston, où le harnais était compilé AVEC le code de l'étudiant, peut échanger un
-tableau, une structure ou une collection : son harnais ne compile plus, et chaque étudiant
-reçoit 0 sur une tentative unique, sans panne visible. Ce script le détecte avant les étudiants.
+tableau, une structure ou une collection : son harnais ne compile plus, et chaque tentative est
+gardée « à revoir » pour l'enseignant (#116) — une file de relectures au lieu d'une note. Ce
+script le détecte avant les étudiants.
 
 Pour chaque question compilée qui a des cas, il envoie son CODE DE DÉPART et ses harnais à
 l'endpoint interne d'execution-service (le chemin de la correction), puis classe le verdict.
 Depuis #116, un harnais qui n'a pas pu tourner y répond 502 « a_revoir » (la correction garde la
 tentative pour l'enseignant au lieu de noter 0) : le détail du cas concerné est classé comme un
-verdict, les autres cas restent À VÉRIFIER :
+verdict ; les autres cas de la question ne sont pas rejoués séparément (la ligne le dit) : un
+`--ack` demande de les avoir tous rejoués à la main :
 
   BLOQUANT    le harnais ne compile pas contre la signature, et le compilateur le dit : la
-              question notera 0 à tout le monde ;
+              correction gardera chaque tentative à revoir ;
   À VÉRIFIER  rien ne prouve que le harnais a tourné : le code de départ ne compile pas seul,
               n'existe pas ou ne déclare aucune fonction aux types transportables (aucune
               fonction du tout, ou seulement des types non transportables : le superviseur ne
@@ -744,8 +746,9 @@ def check_question(base_url, token, question, timeout_s=None, grader=None):
         where = ("cas %s « %s »" % (question["cases"][index]["id"], question["cases"][index]["name"])
                  if index is not None else "un cas")
         first_line = detail.strip().splitlines()[:1]
-        lines.append("%s : %s (correction gardée à revoir)" % (
-            where, first_line[0] if first_line else TO_CHECK))
+        lines.append("%s : %s (correction gardée à revoir ; les autres cas n'ont pas été "
+                     "rejoués : les rejouer tous avant un --ack)" % (
+                         where, first_line[0] if first_line else TO_CHECK))
         return worst(statuses), lines
     except (OSError, http.client.HTTPException, ValueError) as e:
         # Réponse du noteur qui refuse la demande (400, 500…) ou illisible : sans ce filet le

@@ -5,6 +5,8 @@ import { type ReviewCodeQuestion } from './editorTypes';
 import { type ReviewAttemptsLabels } from './reviewAttemptsLabels';
 
 interface ManualGradePanelProps {
+  /** id du panneau, référencé par l'aria-controls du bouton qui l'ouvre. */
+  id: string;
   questions: ReviewCodeQuestion[];
   saving: boolean;
   labels: ReviewAttemptsLabels;
@@ -19,6 +21,7 @@ interface ManualGradePanelProps {
  * de test à cocher. Tout est décoché au départ : la note ne monte que par un choix explicite.
  */
 export function ManualGradePanel({
+  id,
   questions,
   saving,
   labels: t,
@@ -28,7 +31,7 @@ export function ManualGradePanel({
   const [verdicts, setVerdicts] = useState<Record<number, boolean>>({});
 
   return (
-    <div className={styles.manualGrade}>
+    <div className={styles.manualGrade} id={id}>
       <p className={styles.fieldHint}>{t.manualIntro}</p>
       {questions.map((question, index) => (
         <fieldset key={question.questionId} className={styles.manualQuestion}>
@@ -57,15 +60,26 @@ export function ManualGradePanel({
         </fieldset>
       ))}
       <div className={styles.manualActions}>
-        <button type="button" className={styles.ghostButton} onClick={onCancel} disabled={saving}>
+        {/* aria-disabled et non disabled : un bouton désactivé perd le focus, qui sortait
+            alors de la fenêtre modale (même parade que « Relancer »). */}
+        <button
+          type="button"
+          className={styles.ghostButton}
+          aria-disabled={saving}
+          onClick={() => {
+            if (!saving) onCancel();
+          }}
+        >
           {t.manualCancel}
         </button>
         <button
           type="button"
           className={styles.primaryButton}
           aria-busy={saving}
-          disabled={saving}
-          onClick={() => onSave(verdicts)}
+          aria-disabled={saving}
+          onClick={() => {
+            if (!saving) onSave(verdicts);
+          }}
         >
           {saving ? <Spinner size={15} tone="current" /> : t.manualSave}
         </button>
