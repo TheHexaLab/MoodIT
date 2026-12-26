@@ -932,6 +932,63 @@ class ExecutionIntegrationTest {
         assertThat(res.run().stdout()).contains("bonjour go");
     }
 
+    // « Exécuter » des autres compilés : compilation dans l'image, sous l'UID étudiant et les
+    // tmpfs bornés, puis exécution. Seules les CHAÎNES de commande étaient vérifiées (et pour
+    // Rust seulement) : une image ou une option cassée (`-lm`, `-std=c++20`, `--edition`,
+    // `mono` sans $HOME inscriptible) laissait la CI verte, la notation passant par un autre
+    // chemin. Chaque source emploie ce que son option apporte.
+
+    @Test
+    void run_c_compiles_with_libm() {
+        requireRuntime("c");
+        RunnerExec.Result res = RUNNER.execute("c", List.of(new RunnerExec.File("main.c",
+                "#include <math.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+                        + "int main(void) { printf(\"racine %.1f\\n\", sqrt(atof(\"16\"))); return 0; }\n")));
+        assertThat(res.compile()).isNotNull();
+        assertThat(res.compile().code()).isZero();
+        assertThat(res.run().code()).isZero();
+        assertThat(res.run().stdout()).contains("racine 4.0");
+    }
+
+    @Test
+    void run_cpp_compiles_as_cpp20() {
+        requireRuntime("c++");
+        RunnerExec.Result res = RUNNER.execute("c++", List.of(new RunnerExec.File("main.cpp",
+                "#include <concepts>\n#include <iostream>\n"
+                        + "template <std::integral T> T twice(T x) { return 2 * x; }\n"
+                        + "int main() { std::cout << \"double \" << twice(21) << std::endl; }\n")));
+        assertThat(res.compile()).isNotNull();
+        assertThat(res.compile().code()).isZero();
+        assertThat(res.run().code()).isZero();
+        assertThat(res.run().stdout()).contains("double 42");
+    }
+
+    @Test
+    void run_rust_compiles_as_edition_2021() {
+        requireRuntime("rust");
+        // En 2015/2018, `[..].into_iter()` rend des références : la collecte en Vec<i32> ne
+        // compile pas. En 2021, il rend des valeurs.
+        RunnerExec.Result res = RUNNER.execute("rust", List.of(new RunnerExec.File("main.rs",
+                "fn main() { let v: Vec<i32> = [1, 2, 3].into_iter().collect();"
+                        + " println!(\"somme {}\", v.iter().sum::<i32>()); }\n")));
+        assertThat(res.compile()).isNotNull();
+        assertThat(res.compile().code()).isZero();
+        assertThat(res.run().code()).isZero();
+        assertThat(res.run().stdout()).contains("somme 6");
+    }
+
+    @Test
+    void run_csharp_compiles_and_runs_under_mono() {
+        requireRuntime("csharp");
+        RunnerExec.Result res = RUNNER.execute("csharp", List.of(new RunnerExec.File("Main.cs",
+                "using System;\nclass Programme { static void Main() {"
+                        + " Console.WriteLine(\"bonjour \" + Math.Max(3, 7)); } }\n")));
+        assertThat(res.compile()).isNotNull();
+        assertThat(res.compile().code()).isZero();
+        assertThat(res.run().code()).isZero();
+        assertThat(res.run().stdout()).contains("bonjour 7");
+    }
+
     /** Le bundle react-runtime.js est-il présent (nécessaire pour assembler JSX/TSX) ? */
     private static boolean vendorAvailable() {
         String dir = System.getenv().getOrDefault("APP_VENDOR_DIR", "/nonexistent-vendor");

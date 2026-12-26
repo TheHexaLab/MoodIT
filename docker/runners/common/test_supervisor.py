@@ -2377,6 +2377,24 @@ class CoverageGoTest(unittest.TestCase):
         self.assertEqual(supervisor.go_struct_layout(
             self.src("type C struct {", self.TAB + "*Rect", "}")), {})
 
+    def test_semicolon_separated_fields_are_all_read(self):
+        # `X int; Y int` : X prenait le type « int; Y int » (omis) et Y disparaissait ;
+        # `n int;` (habitude du C) devenait un champ de type « int; ». Réponse juste notée 0.
+        self.assertEqual(supervisor.go_struct_layout("type Point struct { X int; Y int }\n"),
+                         {"Point": ([("X", "int"), ("Y", "int")], [])})
+        self.assertEqual(supervisor.go_struct_layout(
+            self.src("type Compteur struct {", self.TAB + "n int;", self.TAB + "h []int; k string", "}")),
+            {"Compteur": ([("n", "int"), ("k", "string")], ["h"])})
+        # Le refus cite le champ non transportable seul, pas la ligne entière.
+        pile = ("type Pile struct {\n    elems []int; n int\n}\n"
+                "func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }\n")
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.check_go_uncapturable_types(
+                supervisor.blank_code(pile, backticks=True), "p := Pile{}\nreturn p.Taille() == 0")
+        self.assertIn("(`elems []int`)", str(refused.exception))
+        self.assertEqual(list(supervisor.go_field_lines(" a int; ;b int // c; d\n\n")),
+                         ["a int", "b int"])
+
     def test_field_line_is_linear(self):
         # Ligne de champ démesurée : le motif ne revient jamais en arrière sur ses blancs.
         long_line = self.src("type T struct {", "a b" + " " * 200_000 + "c", "}")
@@ -3661,6 +3679,58 @@ class CoverageCppRound62Test(unittest.TestCase):
         self.assertEqual(2000, len(methods))
         self.assertEqual("a::b::c", scopes[("f0", ("int",))])
 
+class CoverageCppRound67Test(unittest.TestCase):
+    """Revue #246, 67e tour (C++) : surcharge `= delete` non relayée, budget des méthodes
+    héritées et des constructeurs repris partagé par toute la soumission."""
+
+    @staticmethod
+    def _block(k):
+        return ("namespace n%d {\nstruct B {\n" % k
+                + "".join("    int f%d(int x) { return x; }\n" % i for i in range(5))
+                + "};\nstruct D0 : B { };\nstruct D1 : B { };\n}\nusing namespace n%d;\n" % k)
+
+    @staticmethod
+    def _ctor_block(k):
+        return ("namespace m%d {\nstruct B {\n    B(int x) {}\n    B(int x, int y) {}\n"
+                "    int g() { return 1; }\n};\nstruct D : B {\n    using B::B;\n};\n}\n"
+                "using namespace m%d;\n" % (k, k))
+
+    def test_deleted_overload_is_not_relayed(self):
+        # Relayée, `->ajoute(moodit_a0)` avec un double : « use of deleted function » dans le
+        # serveur, tous les cas d'une réponse juste à 0. Son nom masque toujours la base.
+        src = ("struct Entier {\n    int v;\n    Entier(int v) : v(v) {}\n"
+               "    int ajoute(int x) const { return v + x; }\n"
+               "    int ajoute(double) const = delete;\n};\n"
+               "struct Base {\n    int f(int x) { return x; }\n};\n"
+               "struct D : Base {\n    int f(double) = delete;\n    int g(int x) { return x; }\n};\n")
+        _methods, objects, _scopes = supervisor.c_extract_api(supervisor.blank_code(src), True)
+        api = {name: [(m[1], m[2]) for m in methods] for name, _ctors, methods in objects}
+        self.assertEqual([("ajoute", ["int"])], api["Entier"])
+        self.assertEqual([("g", ["int"])], api["D"])
+
+    def test_inherited_methods_budget_is_shared_by_namespace_blocks(self):
+        # Remis à zéro par bloc importé : six blocs relayaient 52 800 méthodes (26 Mo de
+        # serveur) sous un plafond de 10 000. Un bloc (10 héritées) passe ; deux (20) non.
+        with unittest.mock.patch.object(supervisor, "MAX_INHERITED_METHODS", 15):
+            _m, objects, _s = supervisor.c_extract_api(supervisor.blank_code(self._block(0)), True)
+            self.assertEqual({"B": 5, "D0": 5, "D1": 5}, {o[0]: len(o[2]) for o in objects})
+            with self.assertRaises(supervisor.SubmissionRefused) as refused:
+                supervisor.c_extract_api(
+                    supervisor.blank_code(self._block(0) + self._block(1)), True)
+            self.assertIn("15 méthodes héritées", str(refused.exception))
+
+    def test_inherited_constructors_budget_is_shared_by_namespace_blocks(self):
+        with unittest.mock.patch.object(supervisor, "MAX_INHERITED_METHODS", 3):
+            _m, objects, _s = supervisor.c_extract_api(
+                supervisor.blank_code(self._ctor_block(0)), True)
+            self.assertEqual([[], ["int"], ["int", "int"]],
+                             sorted(dict((o[0], o[1]) for o in objects)["D"]))
+            with self.assertRaises(supervisor.SubmissionRefused) as refused:
+                supervisor.c_extract_api(
+                    supervisor.blank_code(self._ctor_block(0) + self._ctor_block(1)), True)
+            self.assertIn("constructeurs repris", str(refused.exception))
+
+
 class Review24Test(unittest.TestCase):
     """Champs lus sur la source nettoyee, `pub` Rust, import serveur aliase, classe Java de
     premier niveau, zombies. Chaque test garde aussi la forme qui marchait deja."""
@@ -4139,6 +4209,14 @@ class Review28Test(unittest.TestCase):
                             "}", ""])
         self.assertEqual(supervisor.cs_top_level_classes(src), ["Aide", "Solution"])
         self.assertEqual(supervisor.cs_namespaces(src), ["Quiz"])
+        # Imbriqués : qualifiés, sinon `using Quiz;` ne compile pas (CS0246) et le serveur
+        # entier tombe. Les accolades d'une classe ne changent pas le préfixe.
+        nested = ("namespace Cours { class A { void f() { } }\n namespace Quiz.Td {\n"
+                  "  namespace Un { class Solution { } } }\n}\nnamespace Autre { }\n")
+        self.assertEqual(supervisor.cs_namespaces(nested),
+                         ["Cours", "Cours.Quiz.Td", "Cours.Quiz.Td.Un", "Autre"])
+        self.assertEqual(supervisor.cs_namespaces("namespace Ecole.Cours;\nnamespace Quiz { }\n"),
+                         ["Ecole.Cours", "Ecole.Cours.Quiz"])
         # Le harnais nomme Solution : c'est elle, pas la premiere classe.
         self.assertEqual(supervisor.cs_student_class(src, "return Solution.F(2) == 2;"),
                          "Solution")
@@ -5600,6 +5678,33 @@ class DrainPipeTruncationTest(unittest.TestCase):
     def test_single_block_without_newline_leaves_an_empty_head(self):
         out = self.drain([b"abcdefghij"], cap=8, tail_bytes=6)
         self.assertEqual("\n… (sortie tronquée au milieu : 10 octets)\nefghij".encode(), out)
+
+    def test_cap_reached_exactly_at_a_block_end_still_cuts_at_last_newline(self):
+        # Le cas réel : un tube rend des blocs PLEINS et le plafond en est un multiple ; il est
+        # atteint pile en fin de bloc (« b »), et le bloc qui le franchit n'apporte rien à la
+        # tête. La ligne entamée (« bbbbb ») est retirée de la tête et passe dans la queue,
+        # entière : le verdict qui la suit n'est pas scindé par le marqueur.
+        out = self.drain([b"aa\nbbbb", b"b", b"NONCE\n"], cap=8, tail_bytes=16)
+        self.assertEqual("aa\n\n… (sortie tronquée au milieu : 14 octets)\nbbbbbNONCE\n".encode(),
+                         out)
+
+    def test_real_pipe_blocks_keep_a_straddling_verdict_whole(self):
+        # Mêmes proportions que la production (plafond = 4 blocs de lecture) : le verdict
+        # commence avant le plafond et finit après ; il ressort ENTIER après le marqueur.
+        verdict = b"<<VERDICT-OK>>\n"
+        body = b"d" * 9 + b"\n"
+        data = body * 25 + b"x" * 2 + verdict + b"fin\n"   # le plafond (256) tombe dans le verdict
+        chunks = [data[i:i + 64] for i in range(0, len(data), 64)]
+        out = self.drain(chunks, cap=256, tail_bytes=64)
+        head, _, rest = out.partition("\n… ".encode())
+        self.assertTrue(head.endswith(b"\n"), head[-20:])
+        self.assertIn(b"xx" + verdict, rest)
+
+    def test_line_longer_than_the_tail_is_not_retracted(self):
+        # Une ligne plus longue que la queue n'y tiendrait pas : la retirer de la tête ne
+        # sauverait rien ; la tête reste coupée en fin de bloc, comme avant.
+        out = self.drain([b"a\nbbbbbb", b"c\n"], cap=8, tail_bytes=3)
+        self.assertEqual("a\nbbbbbb\n… (sortie tronquée au milieu : 10 octets)\nc\n".encode(), out)
 
     def test_under_the_cap_is_copied_verbatim(self):
         self.assertEqual(b"ab\ncd\n", self.drain([b"ab\n", b"cd\n"], cap=8, tail_bytes=6))
@@ -7353,6 +7458,17 @@ class OomAndLockIsolationTest(unittest.TestCase):
         # L'accolade DANS la chaîne brute ne compte pas ; celle d'après, si.
         self.assertEqual(supervisor.code_depths('r#"{"# {x}'), [0] * 8 + [1, 0])
         self.assertEqual(supervisor.code_depths('R"({)" {x}'), [0] * 8 + [1, 0])
+
+    def test_closings_is_linear(self):
+        # _closings est MÉMOÏSÉ : growth_ratio répète des textes identiques, et les tests
+        # d'extraction (qui le préchauffent parfois exprès) ne mesuraient que le cache. Le corps
+        # est mesuré ici sans lui (__wrapped__) ; un `if i not in liste` dans la boucle par
+        # profondeur portait l'extraction C++/Rust à 13 s pour 90 Ko sans qu'aucun test rougisse.
+        ratio = growth_ratio(supervisor._closings.__wrapped__,
+                             lambda size: ("{}" * size,), 2_000, 64_000)
+        self.assertLess(ratio, 4, "_closings n'est plus linéaire (rapport %.1f)" % ratio)
+        depths, by_level = supervisor._closings.__wrapped__("{{}}{}")
+        self.assertEqual(({0: [3, 5], 1: [2]}, [0, 1, 1, 0, 0, 0]), (by_level, depths))
 
     def test_student_uid_range_keeps_both_uids_under_2_31(self):
         low, high = supervisor.STUDENT_UID_RANGE

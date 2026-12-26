@@ -1513,6 +1513,12 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
     dropped = 0
     writable = True
     head_open = True
+    # Octets de la tête écrits depuis sa dernière fin de ligne (None : plus que la queue n'en
+    # garde, inutile de les retenir). Les lectures d'un tube rendent des blocs PLEINS, et le
+    # plafond (32 Mio) en est un multiple : il tombe le plus souvent pile en fin de bloc, et
+    # le bloc qui le franchit est alors le suivant, vide côté tête. Couper seulement ce bloc
+    # laissait la tête finir au milieu d'une ligne ; on retire donc aussi ce reste déjà écrit.
+    since_nl = b""
     try:
         while True:
             chunk = src.read(65536)
@@ -1535,13 +1541,29 @@ def drain_pipe(src, dst, cap=OUTPUT_FILE_CAP, tail_bytes=PUMP_TAIL_BYTES,
                     cut_at = part.rfind(b"\n")
                     part = part[: cut_at + 1] if cut_at >= 0 else b""
                 try:
+                    retracted = b""
+                    if not head_open and not part and since_nl:
+                        # Aucune fin de ligne dans ce bloc : la coupe recule à la dernière fin
+                        # de ligne DÉJÀ écrite, et la ligne entamée passe dans la queue.
+                        dst.seek(written - len(since_nl))
+                        dst.truncate()
+                        written -= len(since_nl)
+                        retracted = since_nl
                     dst.write(part)
                     written += len(part)
+                    last_nl = part.rfind(b"\n")
+                    if last_nl >= 0:
+                        since_nl = part[last_nl + 1:]
+                    elif since_nl is not None:
+                        since_nl += part
+                    if since_nl is not None and len(since_nl) > tail_bytes:
+                        since_nl = None
                 except (OSError, ValueError) as e:
                     writable = False      # tmpfs saturé / fichier refermé : on continue à LIRE
                     part = b""
+                    retracted = b""
                     write_lost(state, e, grader_fs)
-                chunk = chunk[len(part):]
+                chunk = retracted + chunk[len(part):]
             if chunk:
                 dropped += len(chunk)
                 tail.extend(chunk)
@@ -4013,6 +4035,21 @@ GO_STRUCT_BODY = re.compile(r"^type\s+(\w+)\s+struct\s*\{([^{}]*)\}", re.M | re.
 GO_FIELD_LINE = re.compile(r"([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(\S.*)")
 
 
+def go_field_lines(body):
+    """Déclarations de champ d'un corps de structure, une par élément. FONCTION PURE (testée).
+
+    Une ligne peut en porter plusieurs, séparées par `;` (`X int; Y int`, ou `n int;` par
+    habitude du C ou de Java : du Go légal que gofmt n'a pas forcément réécrit). Lues ligne
+    à ligne, `X` prenait le type `int; Y int` — non transportable — et `Y` disparaissait :
+    réponse juste notée 0 ou refusée (revue #246). Le corps vient de la source BLANCHIE : un
+    `;` restant ne peut être qu'un séparateur."""
+    for src_line in body.splitlines():
+        for part in src_line.split("//")[0].split(";"):
+            part = part.strip()
+            if part:
+                yield part
+
+
 def go_struct_layout(source):
     """Champs des structures du code étudiant → {type: ([(champ, type)], [champs omis])}.
 
@@ -4023,10 +4060,7 @@ def go_struct_layout(source):
     layout = {}
     for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
         entries, omitted = [], []
-        for src_line in body.splitlines():
-            bare_line = src_line.split("//")[0].strip()
-            if not bare_line:
-                continue
+        for bare_line in go_field_lines(body):
             # Seul chemin ou du texte etudiant LIBRE entrait dans la source du NOTEUR :
             # contraint a des identifiants stricts, tout le reste ecarte la structure.
             field = GO_FIELD_LINE.fullmatch(bare_line)
@@ -4131,8 +4165,8 @@ def check_go_uncapturable_types(source, harness):
                 or not re.search(r"\b%s\b" % re.escape(typ), code)):
             continue
         described = []
-        for src_line in bodies.get(typ, "").splitlines():
-            field = GO_FIELD_LINE.fullmatch(src_line.split("//")[0].strip())
+        for bare_line in go_field_lines(bodies.get(typ, "")):
+            field = GO_FIELD_LINE.fullmatch(bare_line)
             if field and field.group(2) not in GO_TYPES:
                 described.append("`%s %s`" % (field.group(1), field.group(2)))
         raise SubmissionRefused(
@@ -4985,6 +5019,11 @@ CPP_LEADING_CTOR = re.compile(r"(\w+)\s*\(([^()]*)\)")
 # Retour en fin de signature admis (`virtual auto aire() const -> int = 0;`, cf. CPP_TRAILING_METHOD).
 CPP_PURE_VIRTUAL = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*\w+\s*)?(?:override\s*)?"
                               r"=\s*0\s*;")
+# Fonction SUPPRIMÉE : `int ajoute(double) const = delete;` (idiome qui interdit une conversion
+# implicite). Ce n'est pas une méthode appelable : relayée, `->ajoute(moodit_a0)` avec un double
+# ne compilait pas dans le serveur (« use of deleted function »), tous les cas d'une réponse
+# juste à 0 (revue #246). Son nom reste DÉCLARÉ : il masque toujours celui d'une base.
+CPP_DELETED = re.compile(r"\)[^(){};=]*=\s*delete\s*;")
 # Méthode à retour en FIN de signature : `auto aire() const -> int`, puis `override`, `final`,
 # le corps, `;` ou `= 0`. Un `-> int*` (pointeur) ou `-> int&` n'est pas un scalaire transporté :
 # le motif exige que le type soit suivi de l'une de ces fins.
@@ -5189,6 +5228,8 @@ def cpp_object_api(source, budget=None):
             # nomme la classe.
             if parts and parts[1] == "operator":
                 parts = None
+            if parts and CPP_DELETED.search(bare_line):
+                parts = None
             if parts:
                 types = _c_param_types(parts[2])
                 # Retour hors des types transportables malgré le motif (`signed long signed
@@ -5237,9 +5278,14 @@ def cpp_object_api(source, budget=None):
             if cpp_class_qualifier_chain(parts, apis, all_bases, nested, ancestry):
                 usings[klass].append((parts[-1], ident))
     lookups = {CPP_BUDGET: budget}
-    # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS.
-    brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
+    # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS,
+    # pour la SOUMISSION entière (`budget`, comme les bornes de la hiérarchie) : remis à zéro
+    # à chaque bloc d'espace de noms importé, six blocs relayaient 52 800 méthodes sans refus,
+    # un serveur de 26 Mo que g++ ne compilait pas en 300 s (revue #246).
+    brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups,
+                                 already=budget.get("inherited", 0))
     merged = inherit_instance_methods(apis, parents, hiding, inherited=brought)
+    budget["inherited"] = brought + sum(len(merged[name]) - len(apis[name][1]) for name in merged)
     # Héritage MULTIPLE : un nom hérité de deux bases (`A::id` et `B::id`) est ambigu pour le
     # compilateur — l'appel `->id()` du serveur faisait refuser tout le programme, même si le
     # harnais ne s'en sert pas. Il n'est pas proxifié.
@@ -5247,14 +5293,16 @@ def cpp_object_api(source, budget=None):
     # Constructeurs qu'une DÉRIVÉE reprend de sa base du code soumis par `using Base::Base;`
     # (ceux, publics, que la base déclare), le long des chaînes de dérivation.
     # 0 sur une réponse juste sinon : « 'Carre' was not declared ».
-    cpp_inherit_constructors(apis, bases, inheriting_ctors)
+    budget["ctors"] = cpp_inherit_constructors(apis, bases, inheriting_ctors,
+                                               already=budget.get("ctors", 0))
     return [(name, ctors, merged[name]) for name, ctors, concrete in found
             if concrete and ctors and merged[name]]
 
 
-def cpp_inherit_constructors(apis, bases, inheriting_ctors):
+def cpp_inherit_constructors(apis, bases, inheriting_ctors, already=0):
     """Ajoute (EN PLACE) aux constructeurs de chaque dérivée qui déclare `using Base::Base;` les
-    constructeurs non vides de sa base, transitivement. FONCTION PURE quant au reste (testée).
+    constructeurs non vides de sa base, transitivement, et rend leur nombre (`already`, déjà
+    imputé au budget de la soumission, compris). FONCTION PURE quant au reste (testée).
 
     `apis` : classe → (constructeurs, méthodes) ; `bases` : classe → sa première base (tout
     accès). Chaque base est résolue AVANT ses dérivées, en remontant la chaîne une seule fois :
@@ -5267,7 +5315,7 @@ def cpp_inherit_constructors(apis, bases, inheriting_ctors):
     mille constructeurs reprise par mille dérivées en donnait un million, et autant de branches
     dans le serveur généré, avant toute compilation."""
     done = set()
-    inherited = 0
+    inherited = already
     for name in apis:
         path, on_path = [], set()
         current = name
@@ -5293,6 +5341,7 @@ def cpp_inherit_constructors(apis, bases, inheriting_ctors):
                             "par `using Base::Base;` dépassent %d, toutes classes confondues. "
                             "Réduisez le nombre de constructeurs ou de classes dérivées."
                             % MAX_INHERITED_METHODS)
+    return inherited
 
 
 def cpp_base_list(clause, is_struct, with_virtual=False):
@@ -5587,9 +5636,10 @@ def cpp_base_subobjects(klass, base, all_bases, hiding, lookups=None):
     return 2 if sources is None else min(2, sum(sources.values()))
 
 
-def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
+def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None, already=0):
     """Ajoute (EN PLACE) aux méthodes de chaque classe celles qu'un `using Base::nom;` PUBLIC y
-    amène, et rend leur nombre. PURE quant au reste (testée).
+    amène, et rend leur nombre (`already`, déjà imputé au budget, compris). PURE quant au reste
+    (testée).
 
     `using A::id;` déclare `id` dans la classe : `c.id()` appelle les `id` publics de A (les siens
     ou ceux que la recherche trouve depuis A), même si A est une base privée, et une autre base
@@ -5606,7 +5656,7 @@ def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
     résolue ITÉRATIVEMENT : récursive, une chaîne de 1 200 classes écrite de la dérivée vers la
     base levait RecursionError — 502 sans verdict."""
     if not any(usings.values()):
-        return 0
+        return already
     memo = {} if lookups is None else lookups
     # Base désignée AMBIGUË dans la classe (deux sous-objets, cpp_base_subobjects) : le `using`
     # ne compile pas, rien n'est relayé (le nom reste masqué).
@@ -5615,7 +5665,7 @@ def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
               for klass, pending in usings.items()}
     done, in_progress = set(), set()
     by_name = {}          # classe résolue -> nom -> ses méthodes : un `using` ne lit que les siennes
-    brought = 0
+    brought = already
 
     def methods_named(owner, ident):
         if owner not in by_name:
@@ -8569,9 +8619,6 @@ def cs_strip_comments(src_text):
 
 
 CS_TOKENS = re.compile(r"[{};]|\b(?:class|struct)\s+(?!where\b)(\w+)(\s*<)?")
-CS_NAMESPACE = re.compile(r"\bnamespace\s+([\w.]+)")
-
-
 def cs_top_level_classes(source):
     """Classes de PREMIER NIVEAU du code soumis, dans l'ordre, sans doublon. PURE (testee).
 
@@ -8611,10 +8658,34 @@ def _cs_top_level_classes(source):
     return tuple(idents)
 
 
+CS_NAMESPACE_SCAN = re.compile(r"\bnamespace\s+([\w.]+)\s*([{;])|[{}]")
+
+
 def cs_namespaces(source):
-    """Espaces de noms declares (bloc ou fichier) : le serveur les importe. PURE (testee)."""
-    # Dans l'ordre, sans doublon, par dictionnaire (et non `not in` sur une liste : quadratique).
-    return list(dict.fromkeys(CS_NAMESPACE.findall(source or "")))
+    """Espaces de noms declares (bloc ou fichier), QUALIFIÉS : le serveur les importe. PURE
+    (testee).
+
+    Qualifiés par leur imbrication : `namespace Cours { namespace Quiz { … } }` déclare
+    `Cours` et `Cours.Quiz`. Le nom seul donnait `using Quiz;`, introuvable (CS0246) : le
+    serveur ne compilait plus, et une réponse juste était notée 0 sur une erreur dans un
+    fichier que l'étudiant n'a pas écrit (revue #246). Un seul balayage des accolades, une
+    pile des préfixes : coût linéaire."""
+    names, stack, file_scope = {}, [], ""
+    for m in CS_NAMESPACE_SCAN.finditer(source or ""):
+        current = stack[-1] if stack else file_scope
+        if m.group(1):
+            qualified = current + "." + m.group(1) if current else m.group(1)
+            # Dans l'ordre, sans doublon, par dictionnaire (et non `not in` sur une liste).
+            names[qualified] = None
+            if m.group(2) == "{":
+                stack.append(qualified)
+            else:
+                file_scope = qualified      # `namespace X;` : vaut pour tout le fichier
+        elif m.group(0) == "{":
+            stack.append(current)
+        elif stack:
+            stack.pop()
+    return list(names)
 
 
 def cs_student_class(source, harness=""):
