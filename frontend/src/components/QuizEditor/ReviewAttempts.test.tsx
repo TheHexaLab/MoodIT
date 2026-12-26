@@ -498,3 +498,84 @@ describe('reviewAttemptsLabels', () => {
     expect(listT.reviewAria('Quiz A', 1).startsWith(listT.reviewBadge(1))).toBe(true);
   });
 });
+
+describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => {
+  const GRADABLE: ReviewAttempt = {
+    ...EVA,
+    reviewReason: "cas 1 : Le code soumis compile, mais pas contre l'API de l'énoncé",
+    codeQuestions: [
+      {
+        questionId: 11,
+        prompt: 'Écrire Double',
+        language: 'C#',
+        code: 'class S {}',
+        testCases: [
+          { testCaseId: 90, name: 'cas 1', weight: 2 },
+          { testCaseId: 91, name: 'cas 2', weight: 1 },
+        ],
+      },
+      { questionId: 12, prompt: '', language: null, code: '  ', testCases: [] },
+    ],
+  };
+
+  type ManualGrade = (quizId: number, attemptId: number, verdicts: Record<number, boolean>) => unknown;
+
+  function renderGradable(onManualGrade?: ManualGrade, onError = vi.fn()) {
+    const onRegraded = vi.fn();
+    render(
+      <ReviewAttemptsBody
+        quizId={7}
+        onFetch={async () => [GRADABLE, BOB]}
+        onRegrade={vi.fn()}
+        onManualGrade={onManualGrade}
+        onRegraded={onRegraded}
+        onError={onError}
+      />,
+    );
+    return { onRegraded, onError };
+  }
+
+  it('diagnostic affiché ; sans handler, pas de bouton de notation', async () => {
+    renderGradable();
+    expect(await screen.findByText(reviewT.reasonTitle)).toBeTruthy();
+    expect(screen.getByText(GRADABLE.reviewReason as string)).toBeTruthy();
+    expect(screen.queryByLabelText(reviewT.manualGradeAria('Éva Test', 2))).toBeNull();
+  });
+
+  it('cases cochées envoyées, ligne retirée ; un cas non coché vaut 0', async () => {
+    const onManualGrade = vi.fn(async () => undefined);
+    const { onRegraded } = renderGradable(onManualGrade);
+    // Bob n'a aucune question Code : pas de bouton pour lui.
+    expect(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2))).toBeTruthy();
+    expect(screen.queryByLabelText(reviewT.manualGradeAria('Bob Test', 1))).toBeNull();
+    fireEvent.click(screen.getByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    expect(screen.getByText('class S {}')).toBeTruthy();
+    expect(screen.getByText(reviewT.noCode)).toBeTruthy();
+    expect(screen.getByText(reviewT.questionFallback(2))).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(reviewT.testCaseLabel('cas 1', 2)));
+    fireEvent.click(screen.getByText(reviewT.manualSave));
+    await waitFor(() => expect(onRegraded).toHaveBeenCalledWith(81));
+    expect(onManualGrade).toHaveBeenCalledWith(7, 81, { 90: true });
+    expect(screen.queryByText('Éva Test')).toBeNull();
+  });
+
+  it('Annuler referme le panneau sans noter', async () => {
+    const onManualGrade = vi.fn();
+    renderGradable(onManualGrade);
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    fireEvent.click(screen.getByText(reviewT.manualCancel));
+    expect(screen.queryByText(reviewT.manualSave)).toBeNull();
+    expect(onManualGrade).not.toHaveBeenCalled();
+  });
+
+  it('notation refusée → erreur « grade », la liste se recale', async () => {
+    const onManualGrade = vi.fn(async () => {
+      throw new Error('409');
+    });
+    const { onError } = renderGradable(onManualGrade);
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    fireEvent.click(screen.getByText(reviewT.manualSave));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith('grade'));
+    expect(await screen.findByText('Éva Test')).toBeTruthy();
+  });
+});

@@ -1,6 +1,7 @@
 package com.moodit.execution_service.controller;
 
 import com.moodit.execution_service.assembly.UnsupportedLanguageException;
+import com.moodit.execution_service.sandbox.NeedsReviewException;
 import com.moodit.execution_service.sandbox.NoVerdictException;
 import com.moodit.execution_service.sandbox.SandboxException;
 import com.moodit.execution_service.service.ExecutionBusyException;
@@ -59,6 +60,23 @@ public class GlobalExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
                 "Notation sans verdict");
         problem.setProperty(CAUSE, NO_VERDICT);
+        return problem;
+    }
+
+    /** Un harnais n'a pas pu tourner sans faute avérée du code soumis : à l'enseignant (#116). */
+    public static final String NEEDS_REVIEW = "a_revoir";
+
+    /**
+     * Notation qui ne peut pas conclure sans l'enseignant ({@link NeedsReviewException}) → 502 de
+     * cause {@code a_revoir}, avec le diagnostic : core garde la tentative « à revoir » et
+     * l'affiche à l'enseignant. Seul le chemin interne la lève (route hors gateway).
+     */
+    @ExceptionHandler(NeedsReviewException.class)
+    public ProblemDetail handleNeedsReview(NeedsReviewException e) {
+        LOG.warn("Notation à revoir par l'enseignant (502) : {}", e.getMessage());
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
+                e.getMessage());
+        problem.setProperty(CAUSE, NEEDS_REVIEW);
         return problem;
     }
 

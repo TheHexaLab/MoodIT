@@ -695,14 +695,14 @@ class ExecutionServiceTest {
         DockerEvaluator docker = mock(DockerEvaluator.class);
         ExecutionService routed = new ExecutionService(assembler, runner, docker);
         List<TestResult> expected = List.of(new TestResult("t", 1, true, null));
-        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong())).thenReturn(expected);
+        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong(), any())).thenReturn(expected);
 
         for (String language : List.of("Java", "C#", "Go", "Rust", "C", "C++")) {
             assertThat(routed.evaluate(oneTest(language, "code", booleanHarness(language))))
                     .as("harnais booléen en " + language)
                     .isEqualTo(expected);
         }
-        verify(docker, times(6)).evaluate(anyString(), anyString(), any(), any(), anyLong());
+        verify(docker, times(6)).evaluate(anyString(), anyString(), any(), any(), anyLong(), any());
     }
 
     /**
@@ -726,13 +726,13 @@ class ExecutionServiceTest {
         DockerEvaluator docker = mock(DockerEvaluator.class);
         ExecutionService routed = new ExecutionService(assembler, runner, docker);
         List<TestResult> expected = List.of(new TestResult("t", 1, true, null));
-        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong())).thenReturn(expected);
+        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong(), any())).thenReturn(expected);
 
         for (String language : List.of("Java", "C#", "Go", "Rust", "C", "C++")) {
             assertThat(routed.evaluate(oneTest(language, "code", booleanHarness(language))))
                     .isEqualTo(expected);
         }
-        verify(docker, times(6)).evaluate(anyString(), anyString(), any(), any(), anyLong());
+        verify(docker, times(6)).evaluate(anyString(), anyString(), any(), any(), anyLong(), any());
         verify(runner, never()).execute(anyString(), any(), any(), any());
     }
 
@@ -756,7 +756,7 @@ class ExecutionServiceTest {
                     .isInstanceOf(ExecutionBusyException.class);
             return null;
         });
-        verify(docker, never()).evaluate(anyString(), anyString(), any(), any(), anyLong());
+        verify(docker, never()).evaluate(anyString(), anyString(), any(), any(), anyLong(), any());
     }
 
     @Test
@@ -798,10 +798,21 @@ class ExecutionServiceTest {
     void timeout_is_forwarded_to_docker_evaluator() {
         DockerEvaluator docker = mock(DockerEvaluator.class);
         ExecutionService routed = new ExecutionService(assembler, runner, docker);
-        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong())).thenReturn(List.of());
+        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong(), any())).thenReturn(List.of());
         routed.evaluate(new EvaluateRequest("Rust", null, "code",
                 List.of(new TestCaseInput("t", booleanHarness("Rust"), 1)), 42_000));
-        verify(docker).evaluate(eq("Rust"), eq("code"), any(), eq(42_000), anyLong());
+        verify(docker).evaluate(eq("Rust"), eq("code"), any(), eq(42_000), anyLong(), any());
+    }
+
+    @Test
+    void start_code_is_forwarded_to_docker_evaluator() {
+        // #116 : le superviseur y lit l'API que le harnais appelle.
+        DockerEvaluator docker = mock(DockerEvaluator.class);
+        ExecutionService routed = new ExecutionService(assembler, runner, docker);
+        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong(), any())).thenReturn(List.of());
+        routed.evaluate(new EvaluateRequest("Rust", null, "code",
+                List.of(new TestCaseInput("t", booleanHarness("Rust"), 1)), null, "pub fn f() {}"));
+        verify(docker).evaluate(eq("Rust"), eq("code"), any(), any(), anyLong(), eq("pub fn f() {}"));
     }
 
     @Test
@@ -849,13 +860,13 @@ class ExecutionServiceTest {
         DockerEvaluator docker = mock(DockerEvaluator.class);
         ExecutionLimiter limiter = new ExecutionLimiter(2, 0, 5);
         ExecutionService routed = new ExecutionService(assembler, runner, limiter, docker);
-        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong()))
+        when(docker.evaluate(anyString(), anyString(), any(), any(), anyLong(), any()))
                 .thenReturn(List.of());
         routed.evaluate(oneTest("Go", "code", booleanHarness("Go")));
         verify(docker).evaluate(anyString(), anyString(), any(), any(),
-                eq(DockerEvaluator.PUBLIC_WALL_MS));
+                eq(DockerEvaluator.PUBLIC_WALL_MS), any());
 
         limiter.asInternal(() -> routed.evaluate(oneTest("Go", "code", booleanHarness("Go"))));
-        verify(docker).evaluate(anyString(), anyString(), any(), any(), eq(Long.MAX_VALUE));
+        verify(docker).evaluate(anyString(), anyString(), any(), any(), eq(Long.MAX_VALUE), any());
     }
 }

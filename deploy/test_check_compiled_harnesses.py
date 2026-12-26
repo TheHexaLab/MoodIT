@@ -809,6 +809,31 @@ class GraderRetryTest(unittest.TestCase):
         self.assertIn("sans_verdict", lines[0])
         self.assertEqual([], self.waits)
 
+    def test_needs_review_502_classifies_the_reported_case(self):
+        # #116 : un harnais qui ne compile pas arrive en 502 « a_revoir » sur le chemin interne.
+        # Diagnostic du compilateur sur un nom DÉCLARÉ par le code de départ : BLOQUANT.
+        detail = ("c : Le harnais ne compile pas contre le code soumis :\n"
+                  "noteur.java:3: error: incompatible types: String cannot be converted to int")
+        status, lines, calls = self.check(http_error(502, {"cause": "a_revoir", "detail": detail}))
+        self.assertEqual((chk.BLOCKING, 1), (status, calls))
+        self.assertIn("cas 1 « c »", lines[0])
+        self.assertIn("gardée à revoir", lines[0])
+        self.assertEqual([], self.waits)
+
+    def test_needs_review_502_without_proof_is_to_check(self):
+        for detail in ("", "inconnu : Le harnais ne compile pas :\nerror",
+                       "c : Le code soumis compile, mais pas contre l'API de l'énoncé"):
+            with self.subTest(detail=detail):
+                status, lines, _ = self.check(
+                    http_error(502, {"cause": "a_revoir", "detail": detail}))
+                self.assertEqual(chk.TO_CHECK, status)
+
+    def test_review_case_reads_the_case_prefix(self):
+        self.assertEqual((1, "x"), chk.review_case("b : x", ["a", "b"]))
+        self.assertEqual((None, "z : x"), chk.review_case("z : x", ["a", "b"]))
+        # Préfixe ambigu (« a » et « a : b ») : rien n'est attribué.
+        self.assertEqual((None, "a : b : x"), chk.review_case("a : b : x", ["a", "a : b"]))
+
     def test_refused_token_is_unavailable_without_retry(self):
         status, lines, calls = self.check(http_error(401))
         self.assertEqual((chk.UNAVAILABLE, 1), (status, calls))

@@ -469,6 +469,11 @@ public class PermissionService {
                 "POST",
                 "/quizzes/{quizId}/attempts/{attemptId}/regrade",
                 (user, vars, body) -> canManageQuizContent(user, vars, "quizId")),
+            // Notation MANUELLE d'une tentative a revoir (#116) : meme perimetre que la relance.
+            rule(
+                "POST",
+                "/quizzes/{quizId}/attempts/{attemptId}/manual-grade",
+                (user, vars, body) -> canManageQuizContent(user, vars, "quizId")),
 
         // Lire un quiz / soumettre / consulter ses tentatives (quizId dans le PATH) :
         // etre abonne a un programme du cours du quiz. La lecture et la soumission exigent en

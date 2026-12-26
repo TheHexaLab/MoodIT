@@ -207,7 +207,7 @@ public class ExecutionService {
                     ? Long.MAX_VALUE : DockerEvaluator.PUBLIC_WALL_MS;
             return limiter.withSandboxSlot(() -> dockerEvaluator.evaluate(
                     request.language(), request.code(), request.testCases(), request.timeoutMs(),
-                    maxWall));
+                    maxWall, request.startCode()));
         }
         long budgetMs = interpretedBudgetMs();
         // Un budget absurde (Long.MAX_VALUE) fait SATURER toNanos et déborder l'addition : la

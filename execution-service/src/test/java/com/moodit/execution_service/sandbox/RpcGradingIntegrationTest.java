@@ -50,11 +50,25 @@ class RpcGradingIntegrationTest {
         }
     }
 
+    /**
+     * Note un cas sur le chemin INTERNE (celui de la correction). Un cas dont le harnais n'a pas
+     * pu tourner y est « à revoir » (#116) : 502 {@link NeedsReviewException}, que ce helper
+     * rend en verdict non réussi préfixé {@link #REVIEW}, pour que les tests lisent son motif.
+     */
     private TestResult grade(String language, String harness, String code) {
         require(language);
-        return evaluator.evaluate(language, code,
-                List.of(new TestCaseInput("cas", harness, 1)), null).get(0);
+        try {
+            return evaluator.evaluate(language, code,
+                    List.of(new TestCaseInput("cas", harness, 1)), null).get(0);
+        } catch (NeedsReviewException e) {
+            String reason = e.getMessage().startsWith("cas : ")
+                    ? e.getMessage().substring("cas : ".length()) : e.getMessage();
+            return new TestResult("cas", 1, false, REVIEW + reason);
+        }
     }
+
+    /** Préfixe des cas « à revoir » rendus par {@link #grade} (jamais un 0 en correction). */
+    private static final String REVIEW = "[à revoir] ";
 
     /**
      * Détail d'un cas dont le HARNAIS a tourné et rendu faux. Les tests d'attaque l'affirment :
@@ -3812,16 +3826,21 @@ class RpcGradingIntegrationTest {
         assertThat(falseHarness.passed()).isFalse();
         // Motif EXACT du superviseur (HARNESS_BUILD_ERROR) : le harnais du prof, pas l'étudiant.
         assertThat(falseHarness.detail()).contains("Le harnais ne compile pas");
+        // #116 : le harnais n'a pas tourné, donc pas un 0 — la tentative va à l'enseignant.
+        assertThat(falseHarness.detail()).startsWith(REVIEW);
 
         TestResult withoutApi = grade("Java", "return true;",
                 "public class Solution { private static int cache = 1; }");
         assertThat(withoutApi.passed()).isFalse();
         // Motif EXACT du superviseur : le code soumis n'expose rien d'appelable.
         assertThat(withoutApi.detail()).contains("Aucune méthode statique ni objet exploitable");
+        assertThat(withoutApi.detail()).startsWith(REVIEW);
 
         TestResult brokenCode = grade("Rust", "doubler(5) == 10", "fn doubler(n: i32) -> i32 { n *");
         assertThat(brokenCode.passed()).isFalse();
         assertThat(brokenCode.detail()).contains("Échec de compilation");
+        // Le code soumis ne compile pas SEUL : c'est sa faute, prouvée par le compilateur — un 0.
+        assertThat(brokenCode.detail()).doesNotStartWith(REVIEW);
 
         TestResult throwingHarness = grade("Java",
                 "throw new IllegalStateException(\"le prof s'est trompé\");",

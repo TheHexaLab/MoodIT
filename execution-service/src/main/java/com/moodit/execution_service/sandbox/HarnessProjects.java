@@ -76,6 +76,16 @@ public final class HarnessProjects {
      */
     public static Project build(String language, String studentCode, List<TestCaseInput> cases,
             Integer timeoutMs, Long budgetMs) {
+        return build(language, studentCode, cases, timeoutMs, budgetMs, null);
+    }
+
+    /**
+     * {@code startCode} : code de départ de la question, transmis au superviseur ({@code
+     * start_code}), qui y lit l'API que le harnais appelle (#116). Absent : chaîne vide, l'API
+     * est alors lue dans le code soumis.
+     */
+    public static Project build(String language, String studentCode, List<TestCaseInput> cases,
+            Integer timeoutMs, Long budgetMs, String startCode) {
         String lang = runnerLanguage(language);
         String code = studentCode == null ? "" : studentCode;
         Map<String, String> files = new LinkedHashMap<>();
@@ -105,6 +115,7 @@ public final class HarnessProjects {
         files.put("job.json", "{\"language\":\"" + lang + "\","
                 + "\"timeout_ms\":" + (timeoutMs == null ? "null" : timeoutMs.toString()) + ","
                 + "\"budget_ms\":" + (budgetMs == null ? "null" : budgetMs.toString()) + ","
+                + "\"start_code\":" + jsonString(startCode == null ? "" : startCode) + ","
                 + "\"cases\":[" + caseList + "]}");
         return new Project(lang, files, cases.size());
     }

@@ -13,6 +13,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.moodit.core_service.dto.AttemptSummaryDTO;
+import java.util.Map;
+import com.moodit.core_service.exception.InvalidQuizException;
+import com.moodit.core_service.exception.CodeVerificationNeedsReviewException;
+import com.moodit.core_service.dto.ReviewCodeQuestionDTO;
 import com.moodit.core_service.dto.CourseQuizStatsDTO;
 import com.moodit.core_service.dto.QuizSubmissionDTO;
 import com.moodit.core_service.dto.ReviewAttemptDTO;
@@ -1108,6 +1112,25 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         }
 
         @Test
+        @DisplayName("Harnais qui n'a pas pu tourner → à revoir TOUT DE SUITE, avec la raison, sans compter")
+        void needsReview_keptImmediatelyWithReason() {
+            when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+                    .thenThrow(new CodeVerificationNeedsReviewException("cas 1 : API absente"));
+            when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
+            assertThat(attempt.getReviewReason()).isEqualTo("cas 1 : API absente");
+            verify(attemptRepository, never()).delete(any(Attempt.class));
+            // Pas un échec sans verdict : le compte de l'étudiant ne bouge pas.
+            verify(gradingFailureRepository, never()).save(any());
+            verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
+            verifyNoInteractions(submissionTestCaseRepository);
+        }
+
+        @Test
         @DisplayName("Plafond configurable : à 1, le premier échec sans verdict garde la tentative")
         void noVerdict_configurableCap() {
             service.setMaxNoVerdictFailures(1);
@@ -1287,9 +1310,69 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failure));
 
+            review.setReviewReason("cas : API absente");
+            Question codeQ = quiz.getQuestions().get(1);
+            List<ReviewCodeQuestionDTO.TestCase> cases = List.of(new ReviewCodeQuestionDTO.TestCase(90, "cas", 1));
             assertThat(service.getAttemptsToReview(4)).containsExactly(
-                    new ReviewAttemptDTO(81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3),
-                    new ReviewAttemptDTO(82, 1, "Bob Martin", null, 0));
+                    new ReviewAttemptDTO(81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3,
+                            "cas : API absente",
+                            List.of(new ReviewCodeQuestionDTO(11, codeQ.getPrompt(), "python", "print(1)", cases))),
+                    // Question Code sans réponse : elle se note quand même (code absent).
+                    new ReviewAttemptDTO(82, 1, "Bob Martin", null, 0, null,
+                            List.of(new ReviewCodeQuestionDTO(11, codeQ.getPrompt(), "python", null, cases))));
+        }
+
+        @Test
+        @DisplayName("Notation manuelle : verdicts persistés, tentative corrigée, compte remis à zéro, journalisée, poussée")
+        void manualGrade_finalizes() {
+            review.setReviewReason("cas : API absente");
+            when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
+            when(attemptRepository.findById(81)).thenReturn(Optional.of(review));
+
+            service.gradeAttemptManually(4, 81, Map.of(90, true));
+
+            assertThat(review.getStatus()).isEqualTo("done");
+            assertThat(review.getReviewReason()).isNull();
+            assertThat(review.isRegrade()).isFalse();
+            ArgumentCaptor<SubmissionTestCase> verdict = ArgumentCaptor.forClass(SubmissionTestCase.class);
+            verify(submissionTestCaseRepository).save(verdict.capture());
+            assertThat(verdict.getValue().getTestCase().getId()).isEqualTo(90);
+            assertThat(verdict.getValue().getPassed()).isTrue();
+            verify(gradingFailureRepository).deleteById(new GradingFailure.Key(4, 3));
+            ArgumentCaptor<String> summary = ArgumentCaptor.forClass(String.class);
+            verify(auditLogService).record(eq("QUIZ_MANUAL_GRADE"), eq("QUIZ"), eq(4), summary.capture(), any());
+            assertThat(summary.getValue()).contains("Tentative 2").contains("Éva Test").contains("à la main");
+            verify(realtimePublisher).quizAttemptGraded(3L, 4L, 81L);
+        }
+
+        @Test
+        @DisplayName("Notation manuelle : un cas absent de la carte est non réussi (0)")
+        void manualGrade_missingIsFailed() {
+            when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
+            when(attemptRepository.findById(81)).thenReturn(Optional.of(review));
+
+            service.gradeAttemptManually(4, 81, Map.of());
+
+            ArgumentCaptor<SubmissionTestCase> verdict = ArgumentCaptor.forClass(SubmissionTestCase.class);
+            verify(submissionTestCaseRepository).save(verdict.capture());
+            assertThat(verdict.getValue().getPassed()).isFalse();
+            assertThat(review.getStatus()).isEqualTo("done");
+        }
+
+        @Test
+        @DisplayName("Notation manuelle refusée : autre quiz (404), cas inconnu (400), pas à revoir (409)")
+        void manualGrade_rejected() {
+            when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
+            assertThatThrownBy(() -> service.gradeAttemptManually(5, 81, Map.of()))
+                    .isInstanceOf(AttemptNotFoundException.class);
+            assertThatThrownBy(() -> service.gradeAttemptManually(4, 81, Map.of(777, true)))
+                    .isInstanceOf(InvalidQuizException.class);
+            assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
+            review.setStatus("pending");
+            assertThatThrownBy(() -> service.gradeAttemptManually(4, 81, Map.of()))
+                    .isInstanceOf(AttemptNotReviewableException.class);
+            verifyNoInteractions(submissionTestCaseRepository);
+            verify(realtimePublisher, never()).quizAttemptGraded(anyLong(), anyLong(), anyLong());
         }
 
         @Test
@@ -1297,9 +1380,12 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void regrade_backToPendingAndAudited() {
             when(attemptRepository.findByIdForUpdate(81)).thenReturn(Optional.of(review));
 
+            review.setReviewReason("ancien diagnostic");
             service.regradeAttempt(4, 81);
 
             assertThat(review.getStatus()).isEqualTo("pending");
+            // Le diagnostic décrivait l'échec précédent.
+            assertThat(review.getReviewReason()).isNull();
             // Marqueur de relance : un nouvel échec la remettra à revoir (cf. failGrading).
             assertThat(review.isRegrade()).isTrue();
             verify(attemptRepository).saveAndFlush(review);

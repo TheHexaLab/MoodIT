@@ -24,6 +24,24 @@ export interface ReviewAttemptsLabels {
   regradeAria: (studentName: string, attemptNo: number) => string;
   /** Bouton « Réessayer » (échec du chargement). */
   retry: string;
+  /** Titre du diagnostic d'un harnais qui n'a pas pu tourner. */
+  reasonTitle: string;
+  /** Bouton qui ouvre la notation manuelle. */
+  manualGrade: string;
+  /** aria-label du bouton de notation manuelle. */
+  manualGradeAria: (studentName: string, attemptNo: number) => string;
+  /** Explication en tête du panneau de notation manuelle. */
+  manualIntro: string;
+  /** Question Code sans réponse de l'étudiant. */
+  noCode: string;
+  /** Case d'un cas de test : nom et pondération. */
+  testCaseLabel: (name: string, weight: number) => string;
+  /** Enregistrer la note manuelle. */
+  manualSave: string;
+  /** Fermer le panneau sans noter. */
+  manualCancel: string;
+  /** Question sans énoncé. */
+  questionFallback: (index: number) => string;
 }
 
 /** Date courte (fr-CA) d'une soumission, ou null. */
@@ -38,7 +56,7 @@ function formatDate(iso: string | null): string | null {
 /** Textes par défaut (FR). */
 export const defaultReviewAttemptsLabels: ReviewAttemptsLabels = {
   intro:
-    "La correction automatique de ces tentatives n'a pas abouti : après plusieurs échecs, le code de l'étudiant faisait peut-être tomber le conteneur de correction, ou une relance a elle-même échoué. Relancez-la ; si elle échoue encore, la tentative revient ici.",
+    "La correction automatique de ces tentatives n'a pas abouti : un harnais n'a pas pu être exécuté (le diagnostic est affiché), le code de l'étudiant faisait peut-être tomber le conteneur de correction, ou une relance a elle-même échoué. Relancez la correction (par exemple après avoir corrigé le harnais ou le code de départ) ou notez la tentative à la main.",
   loading: 'Chargement des tentatives…',
   empty: 'Aucune tentative à revoir.',
   attemptLabel: (attemptNo) => `Tentative ${attemptNo}`,
@@ -52,4 +70,15 @@ export const defaultReviewAttemptsLabels: ReviewAttemptsLabels = {
   regradeAria: (studentName, attemptNo) =>
     `Relancer la correction de la tentative ${attemptNo} de ${studentName}`,
   retry: 'Réessayer',
+  reasonTitle: 'Diagnostic',
+  manualGrade: 'Noter manuellement',
+  manualGradeAria: (studentName, attemptNo) =>
+    `Noter manuellement la tentative ${attemptNo} de ${studentName}`,
+  manualIntro:
+    "Cochez les cas de test que le code soumis réussit. Un cas non coché vaut 0 ; les autres questions gardent leur correction automatique.",
+  noCode: "Aucun code soumis pour cette question.",
+  testCaseLabel: (name, weight) => `${name} (pondération ${weight})`,
+  manualSave: 'Enregistrer la note',
+  manualCancel: 'Annuler',
+  questionFallback: (index) => `Question ${index}`,
 };

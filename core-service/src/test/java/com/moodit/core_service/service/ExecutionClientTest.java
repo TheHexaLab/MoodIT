@@ -142,6 +142,37 @@ class ExecutionClientTest {
     }
 
     @Test
+    @DisplayName("502 de cause « a_revoir » → exception dédiée portant le diagnostic, borné")
+    void evaluate_needsReview_carriesReason() throws Exception {
+        // #116 : un harnais n'a pas pu tourner. Core garde la tentative pour l'enseignant, avec
+        // le diagnostic d'execution-service ; un diagnostic absent devient un texte générique.
+        String url = startStub(502, "{\"status\":502,\"detail\":\"cas A : API absente\","
+                + "\"cause\":\"a_revoir\"}", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client(url, 2_000, 2_000).evaluate("Rust", "code", TWO_HARNESSES))
+                .isInstanceOfSatisfying(com.moodit.core_service.exception.CodeVerificationNeedsReviewException.class,
+                        e -> assertThat(e.getReason()).isEqualTo("cas A : API absente"));
+        server.stop(0);
+
+        String blank = startStub(502, "{\"cause\":\"a_revoir\"}", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client(blank, 2_000, 2_000).evaluate("Rust", "code", TWO_HARNESSES))
+                .isInstanceOfSatisfying(com.moodit.core_service.exception.CodeVerificationNeedsReviewException.class,
+                        e -> assertThat(e.getReason()).isEqualTo("Un harnais n'a pas pu être exécuté"));
+        server.stop(0);
+
+        String huge = startStub(502, "{\"detail\":\"" + "x".repeat(5000) + "\",\"cause\":\"a_revoir\"}", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client(huge, 2_000, 2_000).evaluate("Rust", "code", TWO_HARNESSES))
+                .isInstanceOfSatisfying(com.moodit.core_service.exception.CodeVerificationNeedsReviewException.class,
+                        e -> assertThat(e.getReason()).hasSize(ExecutionClient.MAX_REVIEW_REASON));
+        server.stop(0);
+
+        // Hors d'un 502 : pas une revue.
+        String other = startStub(500, "{\"cause\":\"a_revoir\"}", 0);
+        assertThat(client(other, 2_000, 2_000).evaluate("Rust", "code", TWO_HARNESSES)).isNull();
+        server.stop(0);
+        server = null;
+    }
+
+    @Test
     @DisplayName("Corps vide → null")
     void evaluate_corpsVide_null() throws Exception {
         String url = startStub(200, "", 0);

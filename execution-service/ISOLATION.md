@@ -73,8 +73,10 @@ est refusé en amont, voir plus bas).
 Le harnais du prof est un corps qui renvoie vrai ou faux. Le superviseur le compile dans un
 **programme séparé, lancé sous un UID séparé** (le noteur), et compile le code de l'étudiant
 **seul** dans un autre programme (le serveur). Les deux communiquent par des tubes croisés ; le
-noteur appelle des **bouchons typés** générés à partir des signatures réellement présentes dans le
-code soumis, et il est le seul à détenir le nonce, qu'il émet sur **son** stderr. L'étudiant ne
+noteur appelle des **bouchons typés** générés à partir de l'API de l'énoncé — les signatures du
+**code de départ** de la question en C, C++, C#, Go et Rust, celles du code soumis compilé en Java
+(`javap`), ou celles du code soumis quand le code de départ n'en déclare aucune utilisable —, et
+il est le seul à détenir le nonce, qu'il émet sur **son** stderr. L'étudiant ne
 peut donc ni lire le harnais, ni le modifier, ni forger son résultat — non parce qu'on le
 détecterait, mais parce que son processus ne contient ni le secret, ni le verdict, ni le harnais.
 Chaque appel porte un **identifiant imprévisible** (le stdout du code noté est le canal de
@@ -128,6 +130,28 @@ exactes : `canary_verdict` (`supervisor.py`).
 Modèle de menace complet, statut par langage, limites assumées, protocole et suivis ouverts :
 `docker/runners/README.md`. Filets d'intégration : `RpcGradingIntegrationTest` (notation) et
 `RunnerSandboxIntegrationTest` (isolation du conteneur).
+
+### Un 0 seulement si le harnais a tourné (#116)
+
+Une note de 0 n'est mise que dans deux cas : le harnais a **tourné** et rendu faux (ou le code
+soumis a été interrompu à l'exécution : temps limite, mémoire, plantage), ou le code soumis ne
+compile pas **seul** — il est compilé à part d'abord (`seul.*`), et son erreur est alors prouvée
+par le vrai compilateur. Toute autre issue où le harnais n'a pas pu tourner (le code soumis
+compile mais pas contre l'API de l'énoncé, harnais de l'enseignant qui ne compile pas, refus de
+l'extraction, nom réservé, membre absent signalé par le serveur C# à réflexion) n'est ni une note
+ni une panne : cause `revoir` dans le superviseur, `a_revoir` dans sa sortie, 502 de cause
+`a_revoir` (avec le diagnostic) sur le chemin interne, et core garde la tentative « à revoir »
+**tout de suite**, sans compter d'échec. L'enseignant y lit le diagnostic, puis relance la
+correction (après avoir corrigé le harnais ou le code de départ) ou **note à la main** (cas par
+cas). Le « Tester » garde les verdicts et leur message.
+
+L'API vient d'abord du code de départ : le compilateur résout ensuite les appels du serveur sur le
+code soumis, quelle que soit sa forme (héritage, espaces de noms, surcharges), au lieu qu'elle soit
+devinée dans son texte. Si cette API ne permet pas de faire tourner le harnais, celle du code
+soumis est essayée à son tour (questions dont le code de départ ne déclare pas l'API) ; si les
+deux échouent, la tentative va à l'enseignant avec le message de l'énoncé. Le code soumis peut
+forcer une relecture (en ne fournissant pas l'API, ou en C# en répondant « absent » au noteur) :
+il n'obtient jamais un « réussi » ni un nouvel essai.
 
 ## Limites du bac à sable (#24)
 

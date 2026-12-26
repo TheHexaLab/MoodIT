@@ -1,0 +1,16 @@
+package com.moodit.execution_service.sandbox;
+
+/**
+ * Le harnais d'au moins un cas n'a PAS pu tourner, sans que ce soit la faute avérée du code soumis
+ * (#116) : code soumis qui compile seul mais pas contre l'API de l'énoncé, harnais de
+ * l'enseignant qui ne compile pas, extraction refusée… Ni une note (un 0 n'est mis que si le
+ * harnais a tourné et rendu faux, ou si le code soumis ne compile pas seul), ni une panne à
+ * reprendre : 502 de cause {@code a_revoir}, et core garde la tentative « à revoir » par
+ * l'enseignant, avec ce diagnostic. Seul le chemin INTERNE (correction) la lève ; le « Tester »
+ * de l'enseignant garde les verdicts et leur message.
+ */
+public class NeedsReviewException extends SandboxException {
+    public NeedsReviewException(String message) {
+        super(message);
+    }
+}

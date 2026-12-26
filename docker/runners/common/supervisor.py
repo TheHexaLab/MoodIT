@@ -1932,6 +1932,11 @@ class CaseOutcome:
         #                  avant celle du noteur (require_box_room) (sauté) ;
         #   "environnement" OSError pendant le cas : disque, liens ou processus que l'étudiant
         #                  partage et peut provoquer (sauté).
+        # À REVOIR (ni note ni reprise : la tentative va à l'enseignant, cf. needs_review) :
+        #   "revoir"       le harnais n'a pas pu TOURNER contre le code soumis pour une autre
+        #                  raison que sa compilation seule ratée (sauté) : API de l'énoncé
+        #                  absente ou différente, noteur qui ne compile pas, refus de
+        #                  l'extraction. Un 0 n'est mis que si le harnais a tourné et rendu faux.
         self.cause = cause
         self.detail = detail
         self.ran = ran  # le run a eu lieu (≠ échec de compilation) — utilisé par les canaris
@@ -1959,6 +1964,90 @@ class SubmissionRefused(Exception):
     ne peut pas passer pour une falsification (cf. canary_verdict)."""
 
 
+# Début du message d'un code soumis qui ne compile pas SEUL (sa compilation à lui, avant tout
+# code généré) : la seule issue sans exécution qui reste une note (0, avec le diagnostic du
+# compilateur). Tout autre échec avant le harnais est « à revoir » (needs_review).
+STUDENT_BUILD_ERROR = "Échec de compilation"
+# Début du message d'un code soumis qui compile seul mais pas avec le serveur généré depuis l'API
+# de l'énoncé : il ne fournit pas ce que le harnais appelle (ou pas sous cette forme).
+API_MISMATCH = "Le code soumis compile, mais pas contre l'API de l'énoncé"
+# Code de départ de la question (job.json, `start_code`) : l'API que le harnais appelle est lue
+# DANS LUI (api_source), plus dans le code soumis — le compilateur résout ensuite les appels du
+# serveur sur le code de l'étudiant, quelle que soit sa forme. Vide : repli sur le code soumis.
+START_CODE = ""
+
+
+# Ligne du NOTEUR (sur son stderr, que le code soumis n'écrit pas) : le serveur a répondu qu'un
+# membre de l'API qu'appelle le harnais est absent du code soumis (réflexion C#). Le cas va à
+# l'enseignant (finish_rpc_pair). Le serveur étant le processus de l'étudiant, il peut forcer
+# cette réponse : il obtient une relecture, jamais un « réussi ».
+API_ABSENT_LINE = "[MOODIT] api absente : "
+
+
+def api_absent_member(grader_err):
+    """Membre de l'API signalé absent par le noteur (API_ABSENT_LINE), ou None. PURE (testée)."""
+    for line in (grader_err or "").splitlines():
+        if line.startswith(API_ABSENT_LINE):
+            return line[len(API_ABSENT_LINE):].strip()[:200]
+    return None
+
+
+def api_absent_message(member):
+    """Message d'un membre de l'API que le serveur n'a pas trouvé. PURE."""
+    return (API_MISMATCH + " : `%s`, que le harnais appelle, est absent du code soumis (ou n'y "
+            "a pas cette signature)." % member)
+
+
+def needs_review(detail):
+    """Un échec SANS exécution du harnais va-t-il à l'enseignant ? FONCTION PURE (testée).
+
+    Règle de #116 : un 0 n'est mis que si le harnais a TOURNÉ et rendu faux (ou si le code
+    soumis, compilé SEUL, ne compile pas : STUDENT_BUILD_ERROR, son erreur prouvée par le vrai
+    compilateur). Toute autre issue sans exécution — API absente, noteur qui ne compile pas,
+    refus de l'extraction, nom réservé… — n'est ni une note ni une panne à reprendre : la
+    tentative est gardée « à revoir ». Une interruption de la plateforme (platform_aborted)
+    reste « interrompu » (job incomplet, tentative à reprendre)."""
+    text = detail or ""
+    return not (platform_aborted(text) or text.startswith(STUDENT_BUILD_ERROR))
+
+
+def api_mismatch_message(diagnostic):
+    """Message d'un serveur qui ne compile pas alors que le code soumis compile seul. PURE."""
+    return (API_MISMATCH + " : il ne fournit pas (ou pas sous cette forme) une fonction, une "
+            "classe ou une méthode que le harnais appelle. Diagnostic du compilateur :\n"
+            + redact_tokens(diagnostic or "")[:1500])
+
+
+def run_with_api_sources(attempt):
+    """Note un cas avec l'API de l'ÉNONCÉ, puis, s'il le faut, avec celle du code soumis.
+
+    `attempt(from_start)` → (CaseOutcome, None) ou (None, message), comme un runner ; True lit
+    l'API dans START_CODE, False dans le code soumis (l'extraction d'avant #116). L'API de
+    l'énoncé d'abord : les appels du serveur sont alors résolus par le compilateur sur le code de
+    l'étudiant, quelle que soit sa forme (héritage, espaces de noms, surcharges…), au lieu
+    d'être devinés dans son texte. Si elle ne permet pas de faire tourner le harnais (issue « à
+    revoir » : code de départ sans l'API, signature différente…), l'API lue dans le code soumis
+    est essayée à son tour — une question dont le code de départ ne déclare pas l'API reste
+    notée comme avant. Si les deux échouent, le premier message, celui de l'énoncé, est rendu.
+    Un refus levé par l'extraction (SubmissionRefused) compte comme une issue « à revoir »."""
+    def guarded(from_start):
+        try:
+            return attempt(from_start)
+        except SubmissionRefused as refusal:
+            return None, str(refusal)
+
+    if not START_CODE.strip():
+        return guarded(False)
+    first = guarded(True)
+    if first[0] is not None or first[1] is None or not needs_review(first[1]):
+        return first
+    event("api_enonce_inutilisable", case=EXIT_STATE.case)
+    second = guarded(False)
+    if second[0] is None and second[1] is not None and needs_review(second[1]):
+        return first
+    return second
+
+
 def exception_cause(e):
     """Cause d'une exception attrapee pendant un cas : "environnement" ou "erreur". PURE (testee).
 
@@ -1984,6 +2073,13 @@ def job_incomplete(canaries, real_cases):
     Un verdict de FALSIFICATION l'emporte toujours : des canaris incoherents ne deviennent jamais
     une tentative a reprendre, meme si un cas a aussi subi une erreur interne."""
     return canaries != "incoherents" and grading_incomplete(real_cases)
+
+
+def job_review(canaries, real_cases):
+    """Le JOB est-il « à revoir » par l'enseignant (502 `a_revoir` sur le chemin interne) ? PURE
+    (testée). Un cas réel n'a pas pu exécuter son harnais (cause « revoir », cf. needs_review).
+    Une falsification (canaris incohérents) l'emporte, comme pour job_incomplete."""
+    return canaries != "incoherents" and any(o.cause == "revoir" for o in real_cases)
 
 
 def grader_killed(code, passed):
@@ -7947,6 +8043,10 @@ public static class MooditRpc {
         while ((ligne = Console.In.ReadLine()) != null) {
             string[] parts = ligne.Split(new char[] { '|' }, 3);
             if (parts.Length < 3 || parts[0] != id) { continue; }   // bruit, ou devancement
+            if (parts[1] == "absent") {
+                Console.Error.WriteLine("[MOODIT] api absente : " + parts[2]);
+                Environment.Exit(3);
+            }
             if (parts[1] != "ok") {
                 Console.Error.WriteLine("[MOODIT] appel refuse par le code soumis");
                 Environment.Exit(3);
@@ -8043,6 +8143,10 @@ static class MooditCibles {
 namespace MooditSrv {
 using global::System;
 using global::System.Reflection;
+
+public class MooditAbsent : Exception {
+    public MooditAbsent(string nom) : base(nom) { }
+}
 
 public static class MooditServer {
     // Objets construits CHEZ L'ÉTUDIANT : le noteur n'en connaît que la poignée.
@@ -8177,7 +8281,7 @@ public static class MooditServer {
                     // Aucun constructeur de cette arité : il faut le DIRE. Sans ce refus, on
                     // rendait la poignée d'un objet précédent (ou -1), et le harnais notait
                     // ensuite un objet qui n'était pas celui qu'il avait demandé.
-                    if (!construit) { throw new MissingMethodException(cible2.Name); }
+                    if (!construit) { throw new MooditAbsent(cible2.Name); }
                     Console.Out.Write("\\n" + id + "|ok|" + (OBJETS.Count - 1) + "\\n");
                     Console.Out.Flush();
                     continue;
@@ -8194,7 +8298,7 @@ public static class MooditServer {
                             break;
                         }
                     }
-                    if (cible3 == null) { throw new MissingMethodException(nomMethode); }
+                    if (cible3 == null) { throw new MooditAbsent(nomMethode); }
                     object v = cible3.Invoke(instance, Convertis(cible3.GetParameters(), parts, 4));
                     Console.Out.Write("\\n" + id + "|ok|" + Sortie(v) + "\\n");
                     Console.Out.Flush();
@@ -8213,13 +8317,17 @@ public static class MooditServer {
                     }
                     if (cible != null) { break; }
                 }
-                if (cible == null) { throw new MissingMethodException(nom); }
+                if (cible == null) { throw new MooditAbsent(nom); }
                 // UNE seule conversion pour les trois chemins (fonction, constructeur, méthode) :
                 // cette boucle-ci était écrite à part et ne décodait pas les chaînes, donc un
                 // argument contenant « | » arrivait mutilé et une réponse juste était notée
                 // fausse — sur le chemin le plus courant, celui de l'appel de fonction.
                 object valeur = cible.Invoke(null, Convertis(cible.GetParameters(), parts, 2));
                 reponse = id + "|ok|" + Sortie(valeur);
+            } catch (MooditAbsent e) {
+                // Membre de l'API de l'énoncé ABSENT du code soumis : ni une erreur de son code
+                // ni une note — le noteur le dit (« api absente »), et le cas va à l'enseignant.
+                reponse = id + "|absent|" + e.Message.Replace('|', ' ');
             } catch (Exception e) {
                 reponse = id + "|err|" + e.Message.Replace('|', ' ');
             }
@@ -9167,6 +9275,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # Même verdict que le chemin commun : le message du NOTEUR d'abord — c'est le harnais du
     # prof qui a échoué, et présenter le stderr de l'étudiant désignait le mauvais fautif.
     passed, detail = rpc_verdict(TOKENS.get(case_index) or "", g_err, s_err)
+    absent = None if passed else api_absent_member(g_err)
+    if absent is not None:
+        return None, api_absent_message(absent)
     # Noteur MORT PAR SIGNAL (OOM...) : cause NON CONCLUANTE. Sans ce marquage, un canari
     # « pass » tue par manque de memoire passait pour un canari en echec, et faisait
     # accuser de falsification une soumission dont un vrai cas avait reussi (regle 3 de
@@ -9187,10 +9298,37 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
         if ident == "solution.cs":
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
+    # Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son échec est un 0, tout échec
+    # après lui va à l'enseignant.
+    lock_src_dir(case_dir)
+    build_area = student_build_dir(case_dir)
+    alone_src = os.path.join(build_area, "seul.cs")
+    with open(alone_src, "w", encoding="utf-8") as f:
+        f.write(student_source)
+    set_owner_mode(alone_src, STUDENT_UID, STUDENT_GID, 0o600)
+    alone_dll = os.path.join(build_area, "seul.dll")
+    code, expired = compile_student(["mcs", "-target:library", "-out:" + alone_dll, alone_src],
+                                    build_area, student_build_env(build_area), case_dir,
+                                    [alone_src], os.path.join(case_dir, "seul.out"),
+                                    os.path.join(case_dir, "seul.err"), alone_dll)
+    if expired or code != 0:
+        return None, (STUDENT_BUILD_ERROR + " :\n"
+                      + (read_capped(os.path.join(case_dir, "seul.err"))
+                         or read_capped(os.path.join(case_dir, "seul.out")))[:1500])
     # L extraction lit la source DEPOUILLEE (commentaires et chaines blanchis) : un `class X`
     # ou une methode en commentaire leurrait le choix de la classe principale, la liste des
     # typeof du serveur et les bouchons. Le fichier depose, lui, reste l original.
-    extraction = cs_canonical_types(cs_strip_comments(student_source))
+    # Le SERVEUR cible toujours les classes du code soumis (typeof, réflexion) ; les BOUCHONS
+    # suivent l'API de l'énoncé, ou celle du code soumis à défaut (run_with_api_sources).
+    student_extraction = cs_canonical_types(cs_strip_comments(student_source))
+    return run_with_api_sources(lambda from_start: csharp_rpc_attempt(
+        case_dir, env, timeout_s, case_index, student_source, student_extraction,
+        cs_canonical_types(cs_strip_comments(START_CODE)) if from_start else student_extraction))
+
+
+def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
+                       extraction):
+    """run_csharp_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, dépouillé)."""
     method_list = cs_signatures(extraction)
     # Sur TOUTES les classes, avant de choisir celle que vise le harnais (cf. cs_relayed_params).
     relayed, entries = cs_relayed_params(extraction)
@@ -9209,9 +9347,9 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     # un simple Main) et était refusé, alors que le vrai cas visant `Rectangle` passait —
     # « falsification probable » sur une réponse juste. Même critère pour tous les cas.
     if not (method_list or cs_has_object_api(extraction)):
-        return None, ("Aucune méthode exploitable dans le code soumis : ni méthode statique, "
-                      "ni constructeur avec méthode d'instance (types acceptés : int, long, "
-                      "double, bool, string).")
+        return None, ("Aucune méthode exploitable dans l'API (code de départ de l'énoncé, ou "
+                      "code soumis) : ni méthode statique, ni constructeur avec méthode "
+                      "d'instance (types acceptés : int, long, double, bool, string).")
     harness = harness_rpc_body(case_dir) or ""
 
     lock_src_dir(case_dir)
@@ -9223,8 +9361,8 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     with open(student_copy, "w", encoding="utf-8") as f:
         f.write(student_source)
     with open(student_src, "w", encoding="utf-8") as f:
-        f.write(cs_server_source(cs_student_classes(extraction, harness),
-                                 cs_namespaces(extraction)))
+        f.write(cs_server_source(cs_student_classes(student_extraction, harness),
+                                 cs_namespaces(student_extraction)))
     for fpath in (student_copy, student_src):
         set_owner_mode(fpath, STUDENT_UID, STUDENT_GID, 0o600)
     write_private(grader_src, cs_grader_source(method_list, harness, TOKENS.get(case_index) or "",
@@ -9254,7 +9392,10 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
             if label == "harnais":
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
-            return None, "Échec de compilation :\n" + stderr_text[:1500]
+            # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            if expired:
+                return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
+            return None, api_mismatch_message(stderr_text)
     set_owner_mode(student_copy, STUDENT_UID, STUDENT_GID, 0o600)   # dans SON chantier
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
                            grader_src, grader_bin, student_src, student_bin,
@@ -9272,7 +9413,31 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
         if ident == "solution.rs":
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
-    extraction = blank_code(student_source, rust=True)
+    # Le code soumis compilé SEUL d'abord (cf. run_c_rpc), en bibliothèque : un `main` y est
+    # permis sans être exigé, et les métadonnées suffisent à vérifier qu'il compile.
+    lock_src_dir(case_dir)
+    build_area = student_build_dir(case_dir)
+    alone_src = os.path.join(build_area, "seul.rs")
+    with open(alone_src, "w", encoding="utf-8") as f:
+        f.write(student_source)
+    set_owner_mode(alone_src, STUDENT_UID, STUDENT_GID, 0o600)
+    alone_meta = os.path.join(build_area, "libseul.rmeta")
+    code, expired = compile_student(
+        ["rustc", "--edition", "2021", "--crate-type", "lib", "--crate-name", "seul",
+         "--emit=metadata", "-o", alone_meta, alone_src],
+        build_area, student_build_env(build_area), case_dir, [alone_src],
+        os.path.join(case_dir, "seul.out"), os.path.join(case_dir, "seul.err"), alone_meta)
+    if expired or code != 0:
+        return None, (STUDENT_BUILD_ERROR + " :\n"
+                      + read_capped(os.path.join(case_dir, "seul.err"))[:1500])
+    student_extraction = blank_code(student_source, rust=True)
+    return run_with_api_sources(lambda from_start: rust_rpc_attempt(
+        case_dir, env, timeout_s, case_index, student_source,
+        blank_code(START_CODE, rust=True) if from_start else student_extraction))
+
+
+def rust_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, extraction):
+    """run_rust_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, blanchi)."""
     method_list = rust_signatures(extraction)
     obj_list = rust_object_api(extraction)
     check_relayed_params(method_list, obj_list)
@@ -9281,8 +9446,8 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
     # ne compilait plus.
     field_list = rust_capture_fields(extraction)
     if not (method_list or obj_list):
-        return None, ("Aucune fonction exploitable dans le code soumis (types acceptés : i32, "
-                      "i64, f64, bool, String).")
+        return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
+                      "code soumis ; types acceptés : i32, i64, f64, bool, String).")
     harness = harness_rpc_body(case_dir) or ""
     check_rust_ambiguous_calls(extraction, harness)
 
@@ -9321,7 +9486,10 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
             if label == "harnais":
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
-            return None, "Échec de compilation :\n" + stderr_text[:1500]
+            # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            if expired:
+                return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
+            return None, api_mismatch_message(stderr_text)
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
                            grader_src, grader_bin, student_src, student_bin)
 
@@ -9381,6 +9549,9 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
     if expired:
         return CaseOutcome(False, "Interrompu (temps limite dépassé)", ran=True, timed_out=True), None
     passed, detail = rpc_verdict(TOKENS.get(case_index) or "", g_err, s_err)
+    absent = None if passed else api_absent_member(g_err)
+    if absent is not None:
+        return None, api_absent_message(absent)
     # Noteur MORT PAR SIGNAL (OOM...) : cause NON CONCLUANTE. Sans ce marquage, un canari
     # « pass » tue par manque de memoire passait pour un canari en echec, et faisait
     # accuser de falsification une soumission dont un vrai cas avait reussi.
@@ -9518,12 +9689,44 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         if ident.startswith("solution.") :
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
-    # Lecture du source APRÈS les directives (branches `#if` écartées, macros intactes) : une
-    # fonction, une méthode ou une surcharge sous `#ifdef DEBUG` figurait dans le texte, absente
-    # du code compilé — le serveur l'appelait, « implicit declaration », « has no member », 0 sur
-    # une réponse juste.
-    directives_done = c_directives_only_source(student_source, compiler, std, case_dir, ext)
-    extraction = blank_code(directives_done if directives_done is not None else student_source)
+    # Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est la
+    # seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS — serveur
+    # généré, noteur — va à l'enseignant (needs_review).
+    lock_src_dir(case_dir)
+    build_area = student_build_dir(case_dir)
+    alone_src = os.path.join(build_area, "seul." + ext)
+    with open(alone_src, "w", encoding="utf-8") as f:
+        f.write(student_source)
+    set_owner_mode(alone_src, STUDENT_UID, STUDENT_GID, 0o600)
+    alone_obj = os.path.join(build_area, "seul.o")
+    code, expired = compile_student([compiler, std, "-fno-builtin", "-c", alone_src, "-o", alone_obj],
+                                    build_area, student_build_env(build_area), case_dir,
+                                    [alone_src], os.path.join(case_dir, "seul.out"),
+                                    os.path.join(case_dir, "seul.err"), alone_obj)
+    if expired or code != 0:
+        return None, (STUDENT_BUILD_ERROR + " :\n"
+                      + read_capped(os.path.join(case_dir, "seul.err"))[:1500])
+
+    def attempt(from_start):
+        if from_start:
+            extraction = blank_code(START_CODE)
+        else:
+            # Lecture du source APRÈS les directives (branches `#if` écartées, macros intactes) :
+            # une fonction, une méthode ou une surcharge sous `#ifdef DEBUG` figurait dans le
+            # texte, absente du code compilé — le serveur l'appelait, « implicit declaration »,
+            # « has no member », 0 sur une réponse juste.
+            directives_done = c_directives_only_source(student_source, compiler, std, case_dir, ext)
+            extraction = blank_code(directives_done if directives_done is not None
+                                    else student_source)
+        return c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext,
+                             student_source, extraction)
+
+    return run_with_api_sources(attempt)
+
+
+def c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext, student_source,
+                  extraction):
+    """run_c_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, déjà blanchi)."""
     method_list, obj_list, scopes = c_extract_api(extraction, ext == "cpp")
     check_relayed_params(method_list, obj_list)
     harness = harness_rpc_body(case_dir) or ""
@@ -9534,8 +9737,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     if deduced:
         return None, deduced
     if not (method_list or obj_list):
-        return None, ("Aucune fonction exploitable dans le code soumis "
-                      "(types acceptés : int, long, double).")
+        return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
+                      "code soumis ; types acceptés : int, long, double).")
     # Le noteur ne recoit que les bouchons que le HARNAIS EMPLOIE : un bouchon que le harnais
     # ne nomme pas ne sert a rien, et son #define y detournerait un outil de la bibliotheque.
     # En C, une fonction d'aide `abs` que le harnais n'appelle pas n'est donc plus refusee
@@ -9611,7 +9814,12 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
             if label == "harnais":
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
-            return None, "Échec de compilation :\n" + stderr_text[:1500]
+            # Le code soumis compile SEUL (run_c_rpc) : c'est le serveur généré depuis l'API
+            # qui ne compile pas — à revoir, jamais un 0. Expirée, la compilation garde son
+            # traitement (timed_out, cause non concluante).
+            if expired:
+                return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
+            return None, api_mismatch_message(stderr_text)
         if label == "code soumis":
             # Symboles de la libc redéfinis par le code soumis, lus sur le BINAIRE (cf.
             # c_binary_linked_symbols). nm tourne sous l'UID étudiant, comme la compilation.
@@ -9681,7 +9889,40 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
                 body_text = f.read()
             if "__MOODIT_HARNAIS__" not in body_text and "_test.go" not in ident:
                 student_source = body_text
-    extraction = blank_code(student_source, backticks=True)
+    # Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son `main` retiré comme dans le
+    # serveur, un `main` vide à la place (`go build` exige un main dans le paquet main).
+    lock_src_dir(case_dir)
+    build_area = student_build_dir(case_dir)
+    alone_mod = os.path.join(case_dir, "etu_seul")
+    os.makedirs(alone_mod, exist_ok=True)
+    for name, text in (("go.mod", "module moodit_seul\n\ngo 1.23\n"),
+                       ("solution.go", go_student_without_main(student_source)),
+                       ("zz_moodit_main.go", "package main\n\nfunc main() {}\n")):
+        with open(os.path.join(alone_mod, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    chown_tree(alone_mod, STUDENT_UID, STUDENT_GID)
+    os.chmod(alone_mod, 0o700)
+    alone_bin = os.path.join(alone_mod, "seul_bin")
+    code, expired = compile_student(
+        ["go", "build", "-o", alone_bin, "."], alone_mod, student_build_env(build_area), case_dir,
+        [os.path.join(alone_mod, name) for name in ("go.mod", "solution.go", "zz_moodit_main.go")],
+        os.path.join(case_dir, "seul.out"), os.path.join(case_dir, "seul.err"), alone_bin)
+    if expired or code != 0:
+        return None, (STUDENT_BUILD_ERROR + " :\n"
+                      + read_capped(os.path.join(case_dir, "seul.err"))[:1500])
+    student_extraction = blank_code(student_source, backticks=True)
+    return run_with_api_sources(lambda from_start: go_rpc_attempt(
+        case_dir, env, timeout_s, case_index, student_source, student_extraction,
+        blank_code(START_CODE, backticks=True) if from_start else student_extraction))
+
+
+def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
+                   extraction):
+    """run_go_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, blanchi)."""
+    src = os.path.join(case_dir, "src")
+    student_mod = os.path.join(case_dir, "etu")
+    private = grader_private_dir(case_dir)
+    grader_src_dir = os.path.join(private, "noteur")
     method_list = go_signatures(extraction)
     obj_list = go_object_api(extraction)
     check_relayed_params(method_list, obj_list)
@@ -9693,8 +9934,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     # du code soumis, et ce message-là ne disait pas quoi écrire.
     check_go_uncapturable_types(extraction, harness)
     if not (method_list or obj_list):
-        return None, ("Aucune fonction exploitable dans le code soumis (types acceptés : int, "
-                      "int64, float64, bool, string).")
+        return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
+                      "code soumis ; types acceptés : int, int64, float64, bool, string).")
     # Les bouchons du noteur portent le nom exact des fonctions soumises, au niveau du paquet :
     # une `func max(a, b int) int` soumise y masquait la fonction INTEGREE `max` du harnais.
     # Meme chose pour les NOMS DE TYPE et les CONSTRUCTEURS de l'API objet, eux aussi declares
@@ -9709,7 +9950,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     reserved, packages, hidden = go_hidden_names(submitted, harness)
     # Toute déclaration de paquet compte pour le serveur, pas seulement celles qui reçoivent un
     # bouchon : variables, constantes, types sans méthode, fonctions non transportables.
-    reserved = list(dict.fromkeys(reserved + go_server_hidden(extraction)))
+    # Déclarations du CODE SOUMIS, quelle que soit l'API : c'est son paquet que le serveur partage.
+    reserved = list(dict.fromkeys(reserved + go_server_hidden(student_extraction)))
     if reserved:
         return None, go_predeclared_message(reserved)
     if packages:
@@ -9772,7 +10014,10 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
             if label == "harnais":
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
-            return None, "Échec de compilation :\n" + stderr_text[:1500]
+            # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            if expired:
+                return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
+            return None, api_mismatch_message(stderr_text)
 
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
                            grader_src_dir, grader_bin, student_mod, student_bin)
@@ -9843,9 +10088,11 @@ def execute_case(language, case, timeout_s):
     if compile_error is not None:
         # Le préfixe est NOTRE texte (le message du compilateur ne vient qu'après) : le code
         # soumis ne peut pas le produire.
-        outcome = CaseOutcome(False, compile_error, ran=False,
+        review = needs_review(compile_error)
+        outcome = CaseOutcome(False, compile_error, ran=False, skipped=review,
                               harness_build=is_harness_build_failure(compile_error),
-                              cause="interrompu" if platform_aborted(compile_error) else None)
+                              cause="interrompu" if platform_aborted(compile_error)
+                              else "revoir" if review else None)
     if EXIT_STATE.killed_by_signal and not outcome.passed:
         outcome.killed = True
     if EXIT_STATE.expired and not outcome.passed:
@@ -10161,6 +10408,8 @@ def main():
     os.chown(BOX, 0, 0)
     os.chmod(BOX, 0o755)
     language = job["language"]
+    global START_CODE
+    START_CODE = job.get("start_code") or ""
     if language not in RUNNERS:
         print(json.dumps({"v": 1, "error": "langage non pris en charge : " + language}))
         return
@@ -10317,14 +10566,17 @@ def main():
         results.append({"index": case["index"], "name": case.get("name", ""),
                         "passed": bool(passed),
                         "detail": redact_tokens(detail),
+                        # Cas dont le harnais n'a pas pu tourner (#116) : à l'enseignant.
+                        "a_revoir": outcome.cause == "revoir" and canaries != "incoherents",
                         "ms": timings[case["index"]]})
 
     # Un verdict de FALSIFICATION l'emporte : des canaris incoherents ne doivent jamais devenir
     # une tentative a reprendre, meme si un cas a aussi subi une erreur interne.
     incomplete = job_incomplete(
         canaries, (outcomes[c["index"]] for c in cases if not c.get("canary")))
+    review = job_review(canaries, (outcomes[c["index"]] for c in cases if not c.get("canary")))
     print(json.dumps({"v": 1, "results": results, "events": EVENTS, "canaries": canaries,
-                      "incomplet": incomplete},
+                      "incomplet": incomplete, "a_revoir": review},
                      ensure_ascii=False))
 
 

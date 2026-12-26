@@ -6,6 +6,7 @@ import com.moodit.core_service.dto.*;
 import com.moodit.core_service.exception.AlreadySubmittedException;
 import com.moodit.core_service.exception.AttemptNotFoundException;
 import com.moodit.core_service.exception.AttemptNotReviewableException;
+import com.moodit.core_service.exception.CodeVerificationNeedsReviewException;
 import com.moodit.core_service.exception.CodeVerificationNoVerdictException;
 import com.moodit.core_service.exception.CodeVerificationUnavailableException;
 import com.moodit.core_service.exception.GradingInProgressException;
@@ -727,6 +728,11 @@ public class QuizService {
      */
     private void failGrading(Integer attemptId, RuntimeException cause) {
         boolean noVerdict = cause instanceof CodeVerificationNoVerdictException;
+        // Un harnais n'a pas pu tourner sans faute avérée du code soumis (#116) : la tentative
+        // va TOUT DE SUITE à l'enseignant, avec le diagnostic — ni supprimée (l'étudiant
+        // resoumettrait le même code, pour le même résultat), ni notée 0.
+        String reviewReason = cause instanceof CodeVerificationNeedsReviewException review
+                ? review.getReason() : null;
         if (!(cause instanceof CodeVerificationUnavailableException)) {
             log.error("Correction de la tentative {} en échec inattendu", attemptId, cause);
         }
@@ -759,12 +765,15 @@ public class QuizService {
                     // Une relance revient TOUJOURS à revoir : son compte a pu être remis à zéro
                     // par une autre tentative corrigée entre-temps (quiz avec reprise).
                     boolean capped = a.isRegrade()
+                            || reviewReason != null
                             || failures >= maxNoVerdictFailures
                             && (noVerdict || !Boolean.TRUE.equals(a.getQuiz().getAllowRetry()));
                     if (capped) {
                         a.setStatus(REVIEW);
+                        a.setReviewReason(reviewReason);
                         attemptRepository.save(a);
                         // Raison du journal : une relance revient à revoir quel que soit le compte.
+                        if (reviewReason != null) return REVIEW + ":harnais";
                         return a.isRegrade() ? REVIEW + ":relance" : REVIEW;
                     }
                     attemptRepository.delete(a);
@@ -780,6 +789,8 @@ public class QuizService {
         if (kept && outcome.equals(REVIEW)) {
             log.warn("Tentative {} gardée à revoir : plafond de {} échecs sans verdict atteint",
                     attemptId, maxNoVerdictFailures);
+        } else if (outcome.equals(REVIEW + ":harnais")) {
+            log.warn("Tentative {} gardée à revoir : un harnais n'a pas pu tourner", attemptId);
         } else if (kept) {
             log.warn("Tentative {} gardée à revoir : relance de l'enseignant en échec", attemptId);
         } else {
@@ -835,8 +846,84 @@ public class QuizService {
                         a.getSubmittedAt() == null ? null : a.getSubmittedAt().toInstant(ZoneOffset.UTC),
                         gradingFailureRepository.findById(
                                         new GradingFailure.Key(quizId, a.getUser().getId()))
-                                .map(GradingFailure::getNoVerdictCount).orElse(0)))
+                                .map(GradingFailure::getNoVerdictCount).orElse(0),
+                        a.getReviewReason(),
+                        reviewCodeQuestions(a)))
                 .toList();
+    }
+
+    /** Questions Code d'une tentative, avec le code soumis et les cas à noter (notation manuelle). */
+    private List<ReviewCodeQuestionDTO> reviewCodeQuestions(Attempt attempt) {
+        Map<Integer, SubmittedAnswerDTO> answers = submittedAnswers(attempt);
+        List<ReviewCodeQuestionDTO> questions = new ArrayList<>();
+        for (Question question : sortedQuestions(attempt.getQuiz())) {
+            if (!"coding".equals(slugFor(question))) continue;
+            List<TestCase> harnesses = orderedTestCases(question);
+            if (harnesses.isEmpty()) continue;
+            SubmittedAnswerDTO answer = answers.get(question.getId());
+            questions.add(new ReviewCodeQuestionDTO(
+                    question.getId(),
+                    question.getPrompt(),
+                    question.getLanguage() != null ? question.getLanguage().getName() : null,
+                    answer != null ? answer.getCode() : null,
+                    harnesses.stream()
+                            .map(tc -> new ReviewCodeQuestionDTO.TestCase(tc.getId(), tc.getName(), weightOf(tc)))
+                            .toList()));
+        }
+        return questions;
+    }
+
+    /**
+     * L'enseignant NOTE À LA MAIN une tentative « à revoir » (#116) : verdict par cas de test des
+     * questions Code (un cas absent de la carte est non réussi), puis la tentative passe en
+     * {@code "done"} et l'étudiant reçoit son résultat ({@code quiz:attempt-graded}). Les autres
+     * types de question gardent leur correction automatique (calculée à la lecture).
+     *
+     * <p>404 si la tentative n'appartient pas à ce quiz ; 409 si elle n'est pas à revoir (déjà
+     * relancée, corrigée ou notée par un autre enseignant) ; 400 si la carte nomme un cas de test
+     * qui n'est pas celui d'une question Code de ce quiz.
+     */
+    public void gradeAttemptManually(Integer quizId, Integer attemptId, Map<Integer, Boolean> verdicts) {
+        TransactionTemplate writeTx = new TransactionTemplate(transactionManager);
+        Integer studentId = writeTx.execute(status -> {
+            Attempt attempt = attemptRepository.findByIdForUpdate(attemptId)
+                    .filter(a -> a.getQuiz().getId().equals(quizId))
+                    .orElseThrow(AttemptNotFoundException::new);
+            if (!REVIEW.equals(attempt.getStatus())) {
+                throw new AttemptNotReviewableException();
+            }
+            Map<Integer, Map<Integer, Boolean>> byQuestion = new HashMap<>();
+            java.util.Set<Integer> known = new java.util.HashSet<>();
+            for (Question question : sortedQuestions(attempt.getQuiz())) {
+                if (!"coding".equals(slugFor(question))) continue;
+                Map<Integer, Boolean> byTestCase = new HashMap<>();
+                for (TestCase testCase : orderedTestCases(question)) {
+                    known.add(testCase.getId());
+                    byTestCase.put(testCase.getId(), Boolean.TRUE.equals(verdicts.get(testCase.getId())));
+                }
+                byQuestion.put(question.getId(), byTestCase);
+            }
+            if (!known.containsAll(verdicts.keySet())) {
+                throw new InvalidQuizException("Cas de test inconnu pour cette tentative");
+            }
+            attempt.setStatus("pending");   // finalizeAttempt ne finalise qu'une tentative pending
+            if (!finalizeAttempt(attemptId, byQuestion)) {
+                throw new AttemptNotReviewableException();
+            }
+            Quiz quiz = attempt.getQuiz();
+            auditLogService.record("QUIZ_MANUAL_GRADE", "QUIZ", quizId,
+                    "Tentative " + attempt.getAttemptNo() + " de "
+                            + attempt.getUser().getFirstName() + " " + attempt.getUser().getLastName()
+                            + " notée à la main au quiz « " + quiz.getTitle() + " »",
+                    AuditContext.ofChildOfCourse(quiz.getCourse()));
+            return attempt.getUser().getId();
+        });
+        // Note COMMITTÉE : le push est best-effort, comme après une correction automatique.
+        try {
+            realtimePublisher.quizAttemptGraded(studentId, quizId, attemptId);
+        } catch (RuntimeException e) {
+            log.error("Push quiz:attempt-graded échoué pour la tentative {} (notée à la main)", attemptId, e);
+        }
     }
 
     /**
@@ -862,6 +949,8 @@ public class QuizService {
             }
             attempt.setStatus("pending");
             attempt.setRegrade(true);
+            // Le diagnostic décrit l'échec PRÉCÉDENT : la relance en produira un nouveau, ou aucun.
+            attempt.setReviewReason(null);
             try {
                 attemptRepository.saveAndFlush(attempt);
             } catch (DataIntegrityViolationException e) {
@@ -986,6 +1075,7 @@ public class QuizService {
         }
         attempt.setStatus("done");
         attempt.setRegrade(false);
+        attempt.setReviewReason(null);
         attemptRepository.save(attempt);
         // Correction ABOUTIE : les échecs sans verdict passés de l'étudiant sur ce quiz ne
         // comptent plus (#116, S4) — le plafond vise une série d'échecs, pas un cumul à vie.

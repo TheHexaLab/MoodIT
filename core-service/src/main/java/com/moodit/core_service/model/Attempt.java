@@ -57,6 +57,14 @@ public class Attempt {
     @Column(name = "regrade", nullable = false)
     private boolean regrade;
 
+    /**
+     * Diagnostic d'une tentative gardée « à revoir » parce qu'un harnais n'a pas pu tourner (#116 :
+     * API de l'énoncé absente du code soumis, harnais qui ne compile pas…), affiché à
+     * l'enseignant. {@code null} hors de ce cas (plafond d'échecs sans verdict, tentative corrigée).
+     */
+    @Column(name = "review_reason", length = 2000)
+    private String reviewReason;
+
     @CreationTimestamp(source = SourceType.DB)
     @Column(name = "submitted_at", updatable = false)
     private LocalDateTime submittedAt;

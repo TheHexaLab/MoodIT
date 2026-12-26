@@ -129,6 +129,19 @@ class ExecutionControllersTest {
     }
 
     @Test
+    void case_to_review_gives_502_with_its_cause_and_reason() throws Exception {
+        // #116 : core garde la tentative pour l'enseignant et lui montre ce diagnostic.
+        when(service.evaluate(any())).thenThrow(
+                new com.moodit.execution_service.sandbox.NeedsReviewException("cas 1 : API absente"));
+
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.detail").value("cas 1 : API absente"))
+                .andExpect(jsonPath("$.cause").value("a_revoir"));
+    }
+
+    @Test
     void interne_avec_le_bon_jeton_evalue() throws Exception {
         when(service.evaluate(any())).thenReturn(List.of(new TestResult("t1", 2, true, null)));
 

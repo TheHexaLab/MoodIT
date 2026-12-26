@@ -94,6 +94,22 @@ export interface ReviewAttempt {
   studentName: string;
   submittedAt?: string | null;
   noVerdictFailures: number;
+  /**
+   * Diagnostic quand un harnais n'a pas pu tourner (#116 : code soumis sans l'API de l'énoncé,
+   * harnais qui ne compile pas…) ; absent pour une tentative gardée au plafond d'échecs.
+   */
+  reviewReason?: string | null;
+  /** Questions Code de la tentative, pour la notation manuelle. */
+  codeQuestions?: ReviewCodeQuestion[];
+}
+
+/** Question Code d'une tentative à revoir : code soumis et cas de test à cocher. */
+export interface ReviewCodeQuestion {
+  questionId: number;
+  prompt?: string | null;
+  language?: string | null;
+  code?: string | null;
+  testCases: { testCaseId: number; name: string; weight: number }[];
 }
 
 /**
@@ -148,6 +164,15 @@ export interface QuizEditorHandlers {
   onFetchReviewAttempts?: (quizId: number) => MaybePromise<ReviewAttempt[]>;
   /** Relance la correction d'une tentative « à revoir » (#116). */
   onRegradeAttempt?: (quizId: number, attemptId: number) => MaybePromise<unknown>;
+  /**
+   * Note À LA MAIN une tentative « à revoir » (#116) : verdict par cas de test (id → réussi ; un
+   * cas absent est non réussi). Sans ce handler, le bouton « Noter manuellement » n'apparaît pas.
+   */
+  onManualGradeAttempt?: (
+    quizId: number,
+    attemptId: number,
+    verdicts: Record<number, boolean>,
+  ) => MaybePromise<unknown>;
 }
 
 /** Langages disponibles pour les questions Code (fournis par le parent ; sinon défaut). */

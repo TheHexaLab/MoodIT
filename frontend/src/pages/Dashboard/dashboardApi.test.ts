@@ -43,6 +43,7 @@ import {
   fetchAttemptResult,
   fetchReviewAttempts,
   regradeAttempt,
+  manualGradeAttempt,
   evaluateCode,
   runCode,
   createQuiz,
@@ -560,6 +561,15 @@ describe('tentatives à revoir (#116)', () => {
     expect(callArgs()[1]).toMatchObject({ method: 'POST' });
     mockedApiFetch.mockResolvedValueOnce(errRes());
     await expect(regradeAttempt(5, 81)).rejects.toThrow('Échec de la relance de la correction');
+  });
+
+  it('manualGradeAttempt : POST /api/quizzes/:id/attempts/:attemptId/manual-grade, verdicts en JSON', async () => {
+    mockedApiFetch.mockResolvedValueOnce(res(null, { status: 204 }));
+    await manualGradeAttempt(5, 81, { 90: true });
+    expect(callArgs()[0]).toBe('/api/quizzes/5/attempts/81/manual-grade');
+    expect(callArgs()[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ verdicts: { 90: true } }) });
+    mockedApiFetch.mockResolvedValueOnce(errRes());
+    await expect(manualGradeAttempt(5, 81, {})).rejects.toThrow('Échec de la notation manuelle');
   });
 });
 

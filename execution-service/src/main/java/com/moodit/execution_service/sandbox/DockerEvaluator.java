@@ -333,6 +333,16 @@ public class DockerEvaluator {
     /** {@code maxWallMs} : plafond du mur du conteneur — {@link #PUBLIC_WALL_MS} hors correction interne. */
     public List<TestResult> evaluate(String language, String code, List<TestCaseInput> cases,
             Integer timeoutMs, long maxWallMs) {
+        return evaluate(language, code, cases, timeoutMs, maxWallMs, null);
+    }
+
+    /**
+     * {@code startCode} : code de départ de la question. Le superviseur y lit l'API que le harnais
+     * appelle (#116), et le compilateur résout ensuite ces appels sur le code soumis ; vide ou
+     * absent, il la lit dans le code soumis, comme avant.
+     */
+    public List<TestResult> evaluate(String language, String code, List<TestCaseInput> cases,
+            Integer timeoutMs, long maxWallMs, String startCode) {
         List<TestResult> rejected = reservedMarkerRejection(code, cases);
         if (rejected != null) {
             return rejected;
@@ -349,7 +359,8 @@ public class DockerEvaluator {
         }
         Walls walls = walls(runnerLanguage, cases.size(), perRun, maxWallMs);
         HarnessProjects.Project project =
-                HarnessProjects.build(language, code, cases, (int) perRun, walls.budgetMs());
+                HarnessProjects.build(language, code, cases, (int) perRun, walls.budgetMs(),
+                        startCode);
 
         DockerSandbox.ContainerRun run = sandbox.run(imageFor(project.runnerLanguage()),
                 project.files(), walls.wallMs());
@@ -471,6 +482,23 @@ public class DockerEvaluator {
                     "Notation incomplète (panne du noteur) : la tentative est à reprendre");
         }
 
+        // À REVOIR (#116) : un cas n'a pas pu exécuter son harnais sans faute avérée du code
+        // soumis. Ni une note ni une panne : core garde la tentative pour l'enseignant, avec le
+        // diagnostic du premier cas concerné. Une falsification (canaris incohérents) l'emporte.
+        if (internal && !canariesInconsistent && root.path("a_revoir").asBoolean(false)) {
+            String reason = null;
+            for (JsonNode result : root.path("results")) {
+                if (result.path("a_revoir").asBoolean(false)) {
+                    reason = result.path("name").asString("") + " : "
+                            + result.path("detail").asString("");
+                    break;
+                }
+            }
+            log.warn("Notation compilée à revoir par l'enseignant : {}", truncate(reason));
+            throw new NeedsReviewException(reason == null
+                    ? "Un harnais n'a pas pu être exécuté" : truncateReason(reason));
+        }
+
         // Défense en PROFONDEUR : le superviseur neutralise déjà les verdicts quand les canaris
         // sont incohérents, mais Java ne doit pas lui faire confiance aveuglément — une
         // régression côté superviseur ne doit pas pouvoir produire un « réussi ».
@@ -519,6 +547,13 @@ public class DockerEvaluator {
      * Ligne témoin que le superviseur écrit sur SON stderr juste avant de prendre en charge le
      * code soumis (miroir de {@code SUBMITTED_CODE_STAGE} dans {@code supervisor.py}).
      */
+    /** Plafond du diagnostic transmis à core (colonne review_reason, affichée à l'enseignant). */
+    static final int MAX_REVIEW_REASON = 2000;
+
+    static String truncateReason(String reason) {
+        return reason.length() <= MAX_REVIEW_REASON ? reason : reason.substring(0, MAX_REVIEW_REASON);
+    }
+
     static final String SUBMITTED_CODE_STAGE = "moodit-supervisor: submitted-code-stage";
 
     /**

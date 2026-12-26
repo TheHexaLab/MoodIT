@@ -693,8 +693,12 @@ class RunnerSandboxIntegrationTest {
                     }
                 }
                 // Trois cas réels + deux canaris : une seule vraie compilation, quatre rejouées.
+                // Hors Java, le code soumis est d'abord compilé SEUL (#116) puis avec le serveur :
+                // deux compilations par job, chacune rejouée aux quatre autres cas — sauf quand
+                // la compilation seule échoue, qui arrête le cas avant le serveur.
+                long perCase = compiles && !"Java".equals(probe.language()) ? 2L : 1L;
                 assertThat(replays).withFailMessage("%s : %d rejeux — %s", what, replays,
-                        run.stdout()).isEqualTo(project.caseCount() + 2L - 1L);
+                        run.stdout()).isEqualTo((project.caseCount() + 2L - 1L) * perCase);
                 assertThat(root.path("results")).hasSize(3);
                 for (JsonNode result : root.path("results")) {
                     if (compiles) {

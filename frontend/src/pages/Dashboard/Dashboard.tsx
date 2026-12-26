@@ -98,6 +98,7 @@ const quizEditorHandlers: QuizEditorHandlers = {
   onRunCode: api.runCode,
   onFetchReviewAttempts: api.fetchReviewAttempts,
   onRegradeAttempt: api.regradeAttempt,
+  onManualGradeAttempt: api.manualGradeAttempt,
 };
 
 /** Popup ouvert dans le Dashboard, avec le contexte nécessaire à son rendu. */

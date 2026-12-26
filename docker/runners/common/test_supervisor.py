@@ -242,10 +242,10 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertTrue(issue.harness_build)
         self.assertTrue(supervisor.inconclusive(issue))
 
-    def test_extraction_refusal_becomes_a_refused_case(self):
-        # Une borne de l'extraction franchie par le code soumis (SubmissionRefused) donne un cas
-        # REFUSÉ avec son message, comme les refus que rendent les runners — pas l'exception que
-        # main() compterait en erreur interne (502 sans verdict, provoqué par l'étudiant).
+    def test_extraction_refusal_becomes_a_case_to_review(self):
+        # Une borne de l'extraction franchie (SubmissionRefused) donne un cas À REVOIR avec son
+        # message, comme les refus que rendent les runners — pas l'exception que main()
+        # compterait en erreur interne (502 sans verdict), ni un 0 : le harnais n'a pas tourné.
         def fake_runner(case_dir, env, timeout_s, case_index):
             raise supervisor.SubmissionRefused("Hiérarchie trop profonde pour la notation")
 
@@ -255,8 +255,10 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertFalse(issue.ran)
         self.assertEqual("Hiérarchie trop profonde pour la notation", issue.detail)
         self.assertFalse(issue.harness_build)
-        self.assertFalse(issue.skipped)
-        self.assertIsNone(issue.cause)
+        self.assertTrue(issue.skipped)
+        self.assertEqual("revoir", issue.cause)
+        self.assertTrue(supervisor.job_review("ok", [issue]))
+        self.assertFalse(supervisor.grading_incomplete([issue]))
 
     def test_student_build_failure_stays_conclusive(self):
         # Le message du compilateur vient APRÈS notre préfixe : un code soumis qui ne compile
@@ -675,7 +677,7 @@ class BoxExhaustedTest(unittest.TestCase):
             shutil.rmtree(directory, ignore_errors=True)
         # Dans run_go_rpc : l'instantané précède la compilation du noteur, le retrait la suit,
         # seulement une fois le cache chaud (bibliothèque standard compilée par une réussite).
-        source = inspect.getsource(supervisor.run_go_rpc)
+        source = runner_source(supervisor.run_go_rpc)
         grader = source[source.index("grader_cache = env_c.get(\"GOCACHE\")"):]
         self.assertLess(grader.index("before = go_cache_files(grader_cache) if warm"),
                         grader.index("run_proc(cmd, directory, env_c, COMPILE_TIMEOUT_S"))
@@ -2256,7 +2258,7 @@ class CoverageCsharpTest(unittest.TestCase):
         self.assertEqual(merged, [("int", "F", ["int"])])
         # Le chemin de notation applique bien cette priorité.
         self.assertIn("cs_class_signatures(extraction, klass) + method_list",
-                      inspect.getsource(supervisor.run_csharp_rpc))
+                      runner_source(supervisor.run_csharp_rpc))
 
     def test_main_class_statics_exclude_nested_and_main(self):
         src = self.NL.join(["public class Solution {",
@@ -4506,7 +4508,7 @@ class ReservedNamesTest(unittest.TestCase):
         # `aide__calc` que le harnais n'appelle pas : le détournement passe par le #define du
         # noteur, réservé aux noms qu'il emploie. Refusée, elle portait en plus un motif faux
         # (« fourni par la bibliothèque standard »). Le contrôle porte sur `harness_names`.
-        source = inspect.getsource(supervisor.run_c_rpc)
+        source = runner_source(supervisor.run_c_rpc)
         self.assertIn('c_implementation_refusal(harness_names, ext == "cpp", classes)', source)
         self.assertNotIn("c_implementation_reserved([ident for _, ident, _ in method_list])", source)
         # Le cas reproduit : C, `int aide__calc(int x)` et `int doubler(int x)`, harnais
@@ -4599,11 +4601,11 @@ class ReservedNamesTest(unittest.TestCase):
                                            "par un paquet Go importé pour le harnais."), package)
         # Et les run_*_rpc passent bien par ces fonctions d'aide (et plus par l'ancien appel
         # direct, au texte « fonction » adressé au harnais).
-        go_source = inspect.getsource(supervisor.run_go_rpc)
+        go_source = runner_source(supervisor.run_go_rpc)
         self.assertIn("go_predeclared_message(reserved)", go_source)
         self.assertIn("go_package_message(packages)", go_source)
         self.assertNotIn("reserved_name_message(", go_source)
-        c_source = inspect.getsource(supervisor.run_c_rpc)
+        c_source = runner_source(supervisor.run_c_rpc)
         self.assertIn("c_linked_symbols_message(linked)", c_source)
         self.assertNotIn("reserved_name_message(\n                    linked", c_source)
         self.assertNotIn("reserved_name_message(linked", c_source)
@@ -4644,7 +4646,7 @@ class NamedLimitsTest(unittest.TestCase):
         self.assertNotRegex(source, r"max\(timeout_s, 10\)")
         for runner in (supervisor.exec_main, supervisor.main):
             with self.subTest(runner=runner.__name__):
-                self.assertIn("max(timeout_s, VM_FLOOR_S)", inspect.getsource(runner))
+                self.assertIn("max(timeout_s, VM_FLOOR_S)", runner_source(runner))
 
     def test_rendered_text_is_unchanged(self):
         big = "x" * 300
@@ -4987,7 +4989,7 @@ class GraderPrivateDirTest(unittest.TestCase):
     def test_no_grader_file_is_built_in_the_case_dir(self):
         for name in self.RUNNERS:
             with self.subTest(runner=name):
-                source = inspect.getsource(getattr(supervisor, name))
+                source = runner_source(getattr(supervisor, name))
                 self.assertIsNone(re.search(
                     r'os\.path\.join\(case_dir, "(noteur|not_|grader|nc\.|sonde)', source))
                 self.assertNotIn("grader_dir(case_dir", source)
@@ -4995,10 +4997,10 @@ class GraderPrivateDirTest(unittest.TestCase):
         for name in ("run_csharp_rpc", "run_rust_rpc", "run_c_rpc", "run_go_rpc"):
             with self.subTest(runner=name):
                 self.assertIn('out_dir = case_dir if label == "code soumis" else private',
-                              inspect.getsource(getattr(supervisor, name)))
+                              runner_source(getattr(supervisor, name)))
         for name in ("run_java_rpc", "finish_rpc_pair"):
             with self.subTest(runner=name):
-                source = inspect.getsource(getattr(supervisor, name))
+                source = runner_source(getattr(supervisor, name))
                 self.assertIn('os.path.join(private, "grader.err")', source)
                 # Ouvert au noteur juste avant le lancement du couple.
                 self.assertLess(source.index("grader_private_ready(case_dir)"),
@@ -5011,7 +5013,7 @@ class GraderPrivateDirTest(unittest.TestCase):
         for name in ("run_java_rpc", "run_csharp_rpc", "run_rust_rpc", "run_c_rpc",
                      "run_go_rpc", "c_reserved_names"):
             with self.subTest(runner=name):
-                source = inspect.getsource(getattr(supervisor, name))
+                source = runner_source(getattr(supervisor, name))
                 self.assertIn("grader_build_env(case_dir, env)", source)
                 self.assertNotIn('"harnais", case_dir, env', source)
                 self.assertNotIn("case_dir, env, remaining", source)
@@ -5747,7 +5749,7 @@ class BoxRoomAfterStudentCompileTest(unittest.TestCase):
         for runner in (supervisor.run_csharp_rpc, supervisor.run_rust_rpc,
                        supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
-                source = inspect.getsource(runner)
+                source = runner_source(runner)
                 self.assertRegex(source, r'if label == "harnais":\n\s*require_box_room\(\)')
                 # La garde précède le lancement du noteur, dans le même tour de boucle.
                 guard = source.index("require_box_room()")
@@ -7719,7 +7721,7 @@ class StudentBuildMemoTest(unittest.TestCase):
         for runner in (supervisor.run_java_rpc, supervisor.run_csharp_rpc, supervisor.run_rust_rpc,
                        supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
-                source = inspect.getsource(runner)
+                source = runner_source(runner)
                 self.assertIn("compile_student(", source)
                 if runner is not supervisor.run_c_rpc:
                     self.assertNotIn("preexec_student_compile", source)
@@ -7822,6 +7824,16 @@ class SubmittedCodeStageTest(unittest.TestCase):
     def test_exec_mode_announces_after_setup_and_before_running_anything(self):
         self.assert_announced_between(supervisor.exec_main, "runtime non pris en charge",
                                       "exec_env(")
+
+
+def runner_source(runner):
+    """Source d'un runner compilé, AVEC celle de sa tentative par source d'API (c_rpc_attempt…) :
+    depuis #116 (API de l'énoncé), le corps de la notation vit dans cette tentative."""
+    attempts = {"run_c_rpc": "c_rpc_attempt", "run_csharp_rpc": "csharp_rpc_attempt",
+                "run_go_rpc": "go_rpc_attempt", "run_rust_rpc": "rust_rpc_attempt"}
+    source = inspect.getsource(runner)
+    name = attempts.get(getattr(runner, "__name__", ""))
+    return source + ("\n" + inspect.getsource(getattr(supervisor, name)) if name else "")
 
 
 def growth_ratio(function, prepare, small, large, rounds=3):
@@ -8064,7 +8076,7 @@ class ExtractionBoundsTest(unittest.TestCase):
     # caractères (3,6 Go). La borne porte sur l'API FINALE de chaque runner, avant génération.
 
     def assert_runner_checks_before(self, runner, *generators):
-        source = inspect.getsource(runner)
+        source = runner_source(runner)
         self.assertIn("check_relayed_params(", source)
         for generator in generators:
             self.assertLess(source.index("check_relayed_params("), source.index(generator),
@@ -8177,7 +8189,7 @@ class ExtractionBoundsTest(unittest.TestCase):
         cs = "class R {\n" + "".join("public int M%d() => 0;\n" % k for k in range(bound + 1)) + "}\n"
         relayed, entries = supervisor.cs_relayed_params(cs)
         self.assertEqual((0, bound + 1), (relayed, entries))
-        self.assertIn("extra_entries=entries", inspect.getsource(supervisor.run_csharp_rpc))
+        self.assertIn("extra_entries=entries", runner_source(supervisor.run_csharp_rpc))
         self.assertIn("extra_entries=", inspect.getsource(supervisor.run_java_rpc))
 
     def test_field_copies_bound_keeps_go_grader_small(self):
@@ -8278,11 +8290,14 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertTrue(supervisor.job_incomplete("ok", [issue]))
         # Une falsification l'emporte toujours.
         self.assertFalse(supervisor.job_incomplete("incoherents", [issue]))
-        # Un vrai diagnostic du compilateur du noteur reste une note (message au prof).
+        self.assertFalse(supervisor.job_review("ok", [issue]))
+        # Un vrai diagnostic du compilateur du noteur va à l'enseignant : ni 0 ni reprise.
         issue = self.run_case(lambda *a: (None, supervisor.harness_build_failure(
             False, 1, "contre le code soumis", "CS0117")))
-        self.assertIsNone(issue.cause)
+        self.assertEqual("revoir", issue.cause)
         self.assertFalse(supervisor.grading_incomplete([issue]))
+        self.assertTrue(supervisor.job_review("ok", [issue]))
+        self.assertFalse(supervisor.job_review("incoherents", [issue]))
 
     def test_tool_aborted_exception_interrupts_the_case(self):
         def runner(*a):
@@ -8426,13 +8441,19 @@ class PlatformInterruptionTest(unittest.TestCase):
         for runner in (supervisor.run_java_rpc, supervisor.run_csharp_rpc,
                        supervisor.run_rust_rpc, supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
-                source = inspect.getsource(runner)
+                source = runner_source(runner)
                 self.assertEqual(1, source.count("grader_build_failure("))
                 self.assertNotIn("harness_build_failure(", source)
+                # Messages du code soumis seulement : sa compilation (Java), sa compilation SEULE
+                # (seul.err/seul.out) et celle, expirée, du serveur (STUDENT_BUILD_ERROR).
+                student_lines = ('return None, "Échec de compilation :',
+                                 "return None, STUDENT_BUILD_ERROR + ",
+                                 '+ read_capped(os.path.join(case_dir, "seul.err"))',
+                                 'or read_capped(os.path.join(case_dir, "seul.out"))')
                 for line in source.splitlines():
                     if re.search(r"\[\s*:\s*\d+\s*\]", line):
                         self.assertTrue(
-                            line.strip().startswith('return None, "Échec de compilation :'),
+                            line.strip().startswith(student_lines),
                             "stderr tronqué hors du message de l'étudiant : " + line.strip())
 
     def test_killed_probe_worker_interrupts_instead_of_refusing(self):
@@ -8531,7 +8552,7 @@ class PlatformInterruptionTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         # nm et le préprocesseur passent par run_aux_proc ; les compilations, javap, le serveur
         # RPC Java et les sondes, non (leur expiration a déjà un sens pour le cas).
-        c_rpc = inspect.getsource(supervisor.run_c_rpc)
+        c_rpc = runner_source(supervisor.run_c_rpc)
         self.assertIn('run_aux_proc(["nm", "--defined-only"', c_rpc)
         self.assertIn("run_aux_proc(", inspect.getsource(supervisor.c_directives_only_source))
         self.assertNotIn("run_aux_proc(", inspect.getsource(supervisor.c_reserved_names))
@@ -8753,7 +8774,7 @@ class PlatformInterruptionTest(unittest.TestCase):
                       inspect.getsource(supervisor.c_reserved_names))
         self.assertIn("exception", supervisor.c_harness_headers(True))
         self.assertNotIn("exception", supervisor.c_harness_headers(False))
-        self.assertIn('c_harness_headers(ext == "cpp")', inspect.getsource(supervisor.run_c_rpc))
+        self.assertIn('c_harness_headers(ext == "cpp")', runner_source(supervisor.run_c_rpc))
         # Compilation réelle : cf. test_c_reserved_names_with_the_real_compilers (`offsetof`).
 
     def test_c_tools_have_short_dedicated_timeouts(self):
@@ -8761,11 +8782,120 @@ class PlatformInterruptionTest(unittest.TestCase):
         # et 10 s de `nm` par cas, 10 s de préprocesseur par job — et non 90 s chacun.
         self.assertEqual((20, 10, 10), (supervisor.C_PROBE_BUDGET_S, supervisor.NM_TIMEOUT_S,
                                         supervisor.C_PREPROCESS_TIMEOUT_S))
-        source = inspect.getsource(supervisor.run_c_rpc)
+        source = runner_source(supervisor.run_c_rpc)
         nm_call = source[source.index('["nm", "--defined-only"'):]
         self.assertIn("NM_TIMEOUT_S", nm_call[:200])
         self.assertNotIn("COMPILE_TIMEOUT_S", nm_call[:200])
 
+
+
+class ApiFromStartCodeTest(unittest.TestCase):
+    """#116 : API lue dans le code de départ ; seul un harnais qui a TOURNÉ (ou un code soumis
+    qui ne compile pas seul) donne un 0, toute autre issue va à l'enseignant."""
+
+    def setUp(self):
+        self.saved = supervisor.START_CODE
+
+    def tearDown(self):
+        supervisor.START_CODE = self.saved
+
+    def test_needs_review_spares_only_student_build_and_platform(self):
+        self.assertFalse(supervisor.needs_review("Échec de compilation :\nerreur"))
+        self.assertFalse(supervisor.needs_review(supervisor.HARNESS_BUILD_ABORTED))
+        self.assertTrue(supervisor.needs_review(supervisor.api_mismatch_message("x")))
+        self.assertTrue(supervisor.needs_review(supervisor.HARNESS_BUILD_ERROR + " : y"))
+        self.assertTrue(supervisor.needs_review("Aucune fonction exploitable dans l'API"))
+        self.assertTrue(supervisor.needs_review(None))
+
+    def test_api_mismatch_message_redacts_and_caps(self):
+        token = "f" * 32
+        supervisor.TOKENS[0] = token
+        try:
+            text = supervisor.api_mismatch_message(token + "z" * 5000)
+        finally:
+            supervisor.TOKENS.pop(0, None)
+        self.assertTrue(text.startswith(supervisor.API_MISMATCH))
+        self.assertNotIn(token, text)
+        self.assertLess(len(text), 1800)
+
+    def test_api_absent_member_reads_only_its_own_line(self):
+        self.assertEqual("Double(int)", supervisor.api_absent_member(
+            "bruit\n" + supervisor.API_ABSENT_LINE + "Double(int)\n"))
+        self.assertIsNone(supervisor.api_absent_member("x [MOODIT] api absente : F"))
+        self.assertIsNone(supervisor.api_absent_member(None))
+        self.assertEqual(200, len(supervisor.api_absent_member(
+            supervisor.API_ABSENT_LINE + "a" * 999)))
+        self.assertTrue(supervisor.needs_review(supervisor.api_absent_message("F")))
+
+    def attempts(self, results):
+        calls = []
+
+        def attempt(from_start):
+            calls.append(from_start)
+            value = results[from_start]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return attempt, calls
+
+    def test_without_start_code_only_the_submission_api_is_used(self):
+        supervisor.START_CODE = "  \n"
+        attempt, calls = self.attempts({False: ("ok", None)})
+        self.assertEqual(("ok", None), supervisor.run_with_api_sources(attempt))
+        self.assertEqual([False], calls)
+
+    def test_start_code_api_first_and_kept_when_it_grades(self):
+        supervisor.START_CODE = "int f(int);"
+        attempt, calls = self.attempts({True: ("graded", None)})
+        self.assertEqual(("graded", None), supervisor.run_with_api_sources(attempt))
+        self.assertEqual([True], calls)
+        # Un vrai 0 de compilation seule (ou une interruption) n'est PAS rejoué.
+        for message in ("Échec de compilation :\nx", supervisor.HARNESS_BUILD_ABORTED):
+            attempt, calls = self.attempts({True: (None, message)})
+            self.assertEqual((None, message), supervisor.run_with_api_sources(attempt))
+            self.assertEqual([True], calls)
+
+    def test_review_outcome_falls_back_to_the_submission_api(self):
+        supervisor.START_CODE = "int f(int);"
+        attempt, calls = self.attempts({True: (None, supervisor.api_mismatch_message("e")),
+                                        False: ("graded", None)})
+        self.assertEqual(("graded", None), supervisor.run_with_api_sources(attempt))
+        self.assertEqual([True, False], calls)
+        # Les deux à revoir : le message de l'énoncé, le plus parlant pour l'enseignant.
+        first = (None, supervisor.api_mismatch_message("e"))
+        attempt, _ = self.attempts({True: first,
+                                    False: supervisor.SubmissionRefused("refus")})
+        self.assertEqual(first, supervisor.run_with_api_sources(attempt))
+        # Le repli qui rend un vrai 0 l'emporte.
+        attempt, _ = self.attempts({True: first, False: (None, "Échec de compilation :\nx")})
+        self.assertEqual((None, "Échec de compilation :\nx"),
+                         supervisor.run_with_api_sources(attempt))
+
+    def test_refusal_is_a_review_outcome(self):
+        supervisor.START_CODE = ""
+        attempt, _ = self.attempts({False: supervisor.SubmissionRefused("nom réservé")})
+        outcome = supervisor.run_with_api_sources(attempt)
+        self.assertEqual((None, "nom réservé"), outcome)
+        self.assertTrue(supervisor.needs_review(outcome[1]))
+
+    def test_job_review_needs_a_review_case_and_coherent_canaries(self):
+        review = supervisor.CaseOutcome(False, "x", skipped=True, cause="revoir")
+        graded = supervisor.CaseOutcome(False, "faux", ran=True)
+        self.assertTrue(supervisor.job_review("ok", [graded, review]))
+        self.assertTrue(supervisor.job_review("indetermines", [review]))
+        self.assertFalse(supervisor.job_review("incoherents", [review]))
+        self.assertFalse(supervisor.job_review("ok", [graded]))
+
+    def test_every_compiled_runner_compiles_the_submission_alone_first(self):
+        for runner in (supervisor.run_c_rpc, supervisor.run_csharp_rpc,
+                       supervisor.run_go_rpc, supervisor.run_rust_rpc):
+            with self.subTest(runner=runner.__name__):
+                source = inspect.getsource(runner)
+                self.assertIn("seul.err", source)
+                self.assertIn("run_with_api_sources(", source)
+                self.assertLess(source.index("compile_student("),
+                                source.index("run_with_api_sources("))
+                self.assertIn("api_mismatch_message(stderr_text)", runner_source(runner))
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

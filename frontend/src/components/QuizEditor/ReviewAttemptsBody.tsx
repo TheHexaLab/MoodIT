@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import styles from './QuizEditor.module.css';
 import { Spinner } from '../Spinner/Spinner';
 import { type MaybePromise, type ReviewAttempt } from './editorTypes';
+import { ManualGradePanel } from './ManualGradePanel';
 import { defaultReviewAttemptsLabels, type ReviewAttemptsLabels } from './reviewAttemptsLabels';
 
 interface ReviewAttemptsBodyProps {
@@ -10,12 +11,18 @@ interface ReviewAttemptsBodyProps {
   onFetch: (quizId: number) => MaybePromise<ReviewAttempt[]>;
   /** Relance la correction d'une tentative ; rejette en cas d'échec. */
   onRegrade: (quizId: number, attemptId: number) => MaybePromise<unknown>;
+  /** Note une tentative à la main (#116) ; absent : pas de bouton « Noter manuellement ». */
+  onManualGrade?: (
+    quizId: number,
+    attemptId: number,
+    verdicts: Record<number, boolean>,
+  ) => MaybePromise<unknown>;
   /** Une relance est partie : le parent met à jour le compteur du quiz. */
   onRegraded: (attemptId: number) => void;
   /** Liste chargée : le parent recale le compteur du quiz sur sa longueur. */
   onLoaded?: (count: number) => void;
   /** Échec du chargement ou d'une relance : message affiché par le parent (ErrorPopup). */
-  onError: (message: 'load' | 'regrade') => void;
+  onError: (message: 'load' | 'regrade' | 'grade') => void;
   labels?: Partial<ReviewAttemptsLabels>;
 }
 
@@ -30,6 +37,7 @@ export function ReviewAttemptsBody({
   quizId,
   onFetch,
   onRegrade,
+  onManualGrade,
   onRegraded,
   onLoaded,
   onError,
@@ -39,6 +47,9 @@ export function ReviewAttemptsBody({
   const [attempts, setAttempts] = useState<ReviewAttempt[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [regrading, setRegrading] = useState<number | null>(null);
+  // Tentative dont le panneau de notation manuelle est ouvert (une à la fois).
+  const [grading, setGrading] = useState<number | null>(null);
+  const [savingGrade, setSavingGrade] = useState(false);
   // Focus à poser après le retrait d'une ligne relancée : le bouton de la ligne voisine, sinon
   // l'introduction. Sans lui, le focus tombait sur <body>, hors de la fenêtre modale.
   // Lu par ref (pas un état) : posé avec le retrait de la ligne, consommé au rendu qui suit.
@@ -99,19 +110,42 @@ export function ReviewAttemptsBody({
     reload();
   };
 
+  /** Retire une ligne traitée (relancée ou notée) et place le focus sur la voisine. */
+  const removeRow = (attempt: ReviewAttempt) => {
+    const list = attempts ?? [];
+    const index = list.findIndex((a) => a.attemptId === attempt.attemptId);
+    const neighbour = list[index + 1] ?? list[index - 1];
+    focusAfterRef.current =
+      neighbour && neighbour.attemptId !== attempt.attemptId ? neighbour.attemptId : 'intro';
+    setAttempts(list.filter((a) => a.attemptId !== attempt.attemptId));
+    onRegraded(attempt.attemptId);
+  };
+
+  const saveGrade = async (attempt: ReviewAttempt, verdicts: Record<number, boolean>) => {
+    if (!onManualGrade || savingGrade) return;
+    setSavingGrade(true);
+    try {
+      await onManualGrade(quizId, attempt.attemptId, verdicts);
+      setGrading(null);
+      removeRow(attempt);
+    } catch {
+      introRef.current?.focus();
+      onError('grade');
+      setGrading(null);
+      reload();
+    } finally {
+      setSavingGrade(false);
+    }
+  };
+
   const regrade = async (attempt: ReviewAttempt) => {
     // Une relance à la fois : les boutons restent focalisables (aria-disabled), d'où ce garde.
-    if (regrading != null) return;
+    if (regrading != null || savingGrade) return;
     setRegrading(attempt.attemptId);
     try {
       await onRegrade(quizId, attempt.attemptId);
-      const list = attempts ?? [];
-      const index = list.findIndex((a) => a.attemptId === attempt.attemptId);
-      const neighbour = list[index + 1] ?? list[index - 1];
-      focusAfterRef.current =
-        neighbour && neighbour.attemptId !== attempt.attemptId ? neighbour.attemptId : 'intro';
-      setAttempts(list.filter((a) => a.attemptId !== attempt.attemptId));
-      onRegraded(attempt.attemptId);
+      if (grading === attempt.attemptId) setGrading(null);
+      removeRow(attempt);
     } catch {
       // Focus sur l'introduction AVANT le message d'erreur : la fenêtre d'erreur mémorise
       // l'élément focalisé à son ouverture pour le lui rendre, et le bouton cliqué disparaît
@@ -145,7 +179,8 @@ export function ReviewAttemptsBody({
         )}
         {attempts?.length === 0 && <p className={styles.listEmpty}>{t.empty}</p>}
         {attempts?.map((attempt) => (
-          <div key={attempt.attemptId} className={[styles.listRow, styles.listRowStatic].join(' ')}>
+          <div key={attempt.attemptId} className={styles.reviewItem}>
+          <div className={[styles.listRow, styles.listRowStatic].join(' ')}>
             <div className={styles.rowBody}>
               <div className={styles.rowTitleLine}>
                 <span className={styles.rowTitle}>{attempt.studentName}</span>
@@ -156,7 +191,28 @@ export function ReviewAttemptsBody({
               <span className={styles.rowSub}>
                 {t.attemptSub(attempt.submittedAt ?? null, attempt.noVerdictFailures)}
               </span>
+              {attempt.reviewReason && (
+                <details className={styles.reviewReason}>
+                  <summary>{t.reasonTitle}</summary>
+                  <pre>{attempt.reviewReason}</pre>
+                </details>
+              )}
             </div>
+            {onManualGrade && (attempt.codeQuestions?.length ?? 0) > 0 && (
+              <button
+                type="button"
+                className={styles.addLinkButton}
+                aria-label={t.manualGradeAria(attempt.studentName, attempt.attemptNo)}
+                aria-expanded={grading === attempt.attemptId}
+                aria-disabled={regrading != null || savingGrade}
+                onClick={() => {
+                  if (regrading != null || savingGrade) return;
+                  setGrading((g) => (g === attempt.attemptId ? null : attempt.attemptId));
+                }}
+              >
+                {t.manualGrade}
+              </button>
+            )}
             <button
               type="button"
               className={styles.addLinkButton}
@@ -164,7 +220,7 @@ export function ReviewAttemptsBody({
               aria-busy={regrading === attempt.attemptId}
               // aria-disabled et non disabled : un bouton désactivé perd le focus, qui sortait
               // alors de la fenêtre modale.
-              aria-disabled={regrading != null}
+              aria-disabled={regrading != null || savingGrade}
               ref={(el) => {
                 if (el) buttonRefs.current.set(attempt.attemptId, el);
                 else buttonRefs.current.delete(attempt.attemptId);
@@ -173,6 +229,16 @@ export function ReviewAttemptsBody({
             >
               {regrading === attempt.attemptId ? <Spinner size={15} /> : t.regrade}
             </button>
+          </div>
+          {grading === attempt.attemptId && attempt.codeQuestions && (
+            <ManualGradePanel
+              questions={attempt.codeQuestions}
+              saving={savingGrade}
+              labels={t}
+              onCancel={() => setGrading(null)}
+              onSave={(verdicts) => void saveGrade(attempt, verdicts)}
+            />
+          )}
           </div>
         ))}
       </div>

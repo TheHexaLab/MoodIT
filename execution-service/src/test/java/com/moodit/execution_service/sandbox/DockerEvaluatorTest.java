@@ -133,6 +133,53 @@ class DockerEvaluatorTest {
     }
 
     @Test
+    void case_to_review_goes_to_the_teacher_internally_and_readable_in_tester() {
+        // #116 : un harnais n'a pas pu tourner sans faute avérée du code soumis. Ni une note ni
+        // une panne : 502 « à revoir » en interne, avec le diagnostic du PREMIER cas concerné.
+        supervisorReturns("""
+                {"v":1,"results":[
+                  {"index":0,"passed":true,"detail":null,"a_revoir":false,"ms":1},
+                  {"index":1,"name":"cas 2","passed":false,"a_revoir":true,
+                   "detail":"Le code soumis compile, mais pas contre l'API de l'énoncé","ms":0}
+                ],"events":[],"canaries":"ok","incomplet":false,"a_revoir":true}
+                """);
+        assertThatThrownBy(() -> evaluator.evaluate("Go", "code", TWO_CASES, null))
+                .isInstanceOf(NeedsReviewException.class)
+                .hasMessage("cas 2 : Le code soumis compile, mais pas contre l'API de l'énoncé");
+        // « Tester » : verdicts et message rendus tels quels.
+        List<TestResult> r = evaluator.evaluate("Go", "code", TWO_CASES, null,
+                DockerEvaluator.PUBLIC_WALL_MS);
+        assertThat(r.get(0).passed()).isTrue();
+        assertThat(r.get(1).detail()).contains("API de l'énoncé");
+    }
+
+    @Test
+    void forgery_wins_over_review_and_reason_is_bounded() {
+        supervisorReturns("""
+                {"v":1,"results":[{"index":0,"passed":false,"a_revoir":true,"detail":"x","ms":1},
+                  {"index":1,"passed":false,"ms":1}],
+                 "events":[],"canaries":"incoherents","incomplet":false,"a_revoir":true}
+                """);
+        assertThat(evaluator.evaluate("Go", "code", TWO_CASES, null)).hasSize(2);
+        supervisorReturns("""
+                {"v":1,"results":[{"index":0,"name":"a","passed":false,"a_revoir":true,"detail":"%s","ms":1},
+                  {"index":1,"passed":false,"ms":1}],
+                 "events":[],"canaries":"ok","incomplet":false,"a_revoir":true}
+                """.formatted("y".repeat(5000)));
+        assertThatThrownBy(() -> evaluator.evaluate("Go", "code", TWO_CASES, null))
+                .isInstanceOf(NeedsReviewException.class)
+                .satisfies(e -> assertThat(e.getMessage()).hasSize(DockerEvaluator.MAX_REVIEW_REASON));
+        // Drapeau du job sans cas marqué (superviseur d'une autre version) : texte générique.
+        supervisorReturns("""
+                {"v":1,"results":[{"index":0,"passed":false,"ms":1},{"index":1,"passed":false,"ms":1}],
+                 "events":[],"canaries":"ok","incomplet":false,"a_revoir":true}
+                """);
+        assertThatThrownBy(() -> evaluator.evaluate("Go", "code", TWO_CASES, null))
+                .isInstanceOf(NeedsReviewException.class)
+                .hasMessage("Un harnais n'a pas pu être exécuté");
+    }
+
+    @Test
     void interrupted_case_is_no_verdict_internally_and_readable_in_tester() {
         // CONTRAT côté Java : tout job « incomplet » est sans verdict en interne et lisible au
         // « Tester », quel que soit le détail — ici celui d'un cas INTERROMPU par la plateforme.

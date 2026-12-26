@@ -35,6 +35,8 @@ export interface QuizEditorLabels {
   reviewLoadError: string;
   /** Relance d'une correction refusée ou impossible (#116). */
   regradeError: string;
+  /** Notation manuelle refusée ou impossible (#116). */
+  manualGradeError: string;
 
   // ── Confirmations de suppression ──
   deleteQuizTitle: string;
@@ -73,6 +75,8 @@ export const defaultQuizEditorLabels: QuizEditorLabels = {
   reviewLoadError: 'Chargement des tentatives à revoir impossible.',
   regradeError:
     "La relance a échoué : la tentative n'est peut-être plus à revoir, ou une correction est déjà en cours.",
+  manualGradeError:
+    "La note n'a pas été enregistrée : la tentative n'est peut-être plus à revoir.",
 
   deleteQuizTitle: 'Supprimer le quiz ?',
   deleteQuizBody:

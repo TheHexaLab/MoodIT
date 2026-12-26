@@ -370,6 +370,23 @@ export async function regradeAttempt(quizId: number, attemptId: number): Promise
 }
 
 /**
+ * Note à la main une tentative « à revoir » (enseignant, #116) : verdict par cas de test des
+ * questions Code ; la tentative est corrigée et l'étudiant reçoit son résultat.
+ */
+export async function manualGradeAttempt(
+  quizId: number,
+  attemptId: number,
+  verdicts: Record<number, boolean>,
+): Promise<void> {
+  const res = await apiFetch(`/api/quizzes/${quizId}/attempts/${attemptId}/manual-grade`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ verdicts }),
+  });
+  if (!res.ok) throw new Error('Échec de la notation manuelle');
+}
+
+/**
  * Statut d'une tentative de l'étudiant (attente de sa correction) : `pending`, `done`, `review`,
  * ou `gone` sur un 404 (tentative absente : correction en échec, tentative supprimée).
  */

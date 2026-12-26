@@ -63,6 +63,17 @@ class HarnessProjectsTest {
     }
 
     @Test
+    void job_json_carries_the_start_code() {
+        // #116 : le superviseur lit l'API du harnais dans le code de départ. Absent : vide.
+        List<TestCaseInput> one = List.of(new TestCaseInput("a", "h", 1));
+        assertThat(HarnessProjects.build("Rust", "fn f() {}", one, null, null,
+                "pub fn f(x: i32) -> i32 {\n    \"todo\"\n}").files().get("job.json"))
+                .contains("\"start_code\":\"pub fn f(x: i32) -> i32 {\\n    \\\"todo\\\"\\n}\"");
+        assertThat(HarnessProjects.build("Rust", "fn f() {}", one, null).files().get("job.json"))
+                .contains("\"start_code\":\"\"");
+    }
+
+    @Test
     void every_language_has_a_canary_template() {
         // LES DEUX canaris (« pass » en cases/1, « fail » en cases/2, après l'unique cas), et le
         // gabarit COMPLET : une comparaison des deux valeurs que le superviseur tire au sort. Ne

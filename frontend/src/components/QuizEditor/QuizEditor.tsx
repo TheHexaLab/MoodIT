@@ -767,9 +767,18 @@ export function QuizEditor({
               quizId={view.quizId}
               onFetch={handlers.onFetchReviewAttempts}
               onRegrade={handlers.onRegradeAttempt}
+              onManualGrade={handlers.onManualGradeAttempt}
               onRegraded={() => markRegraded(view.quizId)}
               onLoaded={(count) => setReviewCount(view.quizId, count)}
-              onError={(kind) => setError(kind === 'load' ? t.reviewLoadError : t.regradeError)}
+              onError={(kind) =>
+                setError(
+                  kind === 'load'
+                    ? t.reviewLoadError
+                    : kind === 'grade'
+                      ? t.manualGradeError
+                      : t.regradeError,
+                )
+              }
               labels={labels?.review}
             />
           )}

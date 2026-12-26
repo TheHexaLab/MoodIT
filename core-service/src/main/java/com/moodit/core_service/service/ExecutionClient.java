@@ -1,7 +1,9 @@
 package com.moodit.core_service.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.moodit.core_service.exception.CodeVerificationNeedsReviewException;
 import com.moodit.core_service.exception.CodeVerificationNoVerdictException;
 import com.moodit.core_service.exception.GradingInterruptedException;
 import org.slf4j.Logger;
@@ -482,6 +484,13 @@ public class ExecutionClient {
                 return Arrays.stream(verdicts).map(Verdict::passed).toList();
             } catch (RestClientException e) {
                 long remainingMs = Duration.ofNanos(retryDeadline - System.nanoTime()).toMillis();
+                String review = reviewReason(e);
+                if (review != null) {
+                    // Un harnais n'a pas pu tourner sans faute avérée du code soumis (#116) :
+                    // ni une note ni une panne, la tentative va à l'enseignant.
+                    log.warn("Exécution du code (langage {}) à revoir : {}", language, review);
+                    throw new CodeVerificationNeedsReviewException(review);
+                }
                 if (noVerdict(e)) {
                     // Le conteneur a TOURNÉ sans rendre de verdict : échec compté par étudiant
                     // et par quiz (#116, S4), jamais retenté ici.
@@ -511,6 +520,9 @@ public class ExecutionClient {
     /** Propriété et valeur du 502 d'execution-service quand le conteneur n'a rendu aucun verdict. */
     static final String CAUSE = "cause";
     static final String NO_VERDICT = "sans_verdict";
+    static final String NEEDS_REVIEW = "a_revoir";
+    /** Plafond du diagnostic gardé (colonne Attempt.review_reason). */
+    static final int MAX_REVIEW_REASON = 2000;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     /**
@@ -527,6 +539,31 @@ public class ExecutionClient {
             return NO_VERDICT.equals(JSON.readTree(server.getResponseBodyAsString()).path(CAUSE).asText());
         } catch (JsonProcessingException | RuntimeException unreadable) {
             return false;
+        }
+    }
+
+    /**
+     * Diagnostic d'un 502 de cause {@code a_revoir} (un harnais n'a pas pu tourner, #116), ou
+     * {@code null} pour toute autre réponse. Le diagnostic est le {@code detail} du ProblemDetail,
+     * borné ; absent, un texte générique le remplace (la cause seule suffit à garder la tentative).
+     */
+    static String reviewReason(RestClientException e) {
+        if (!(e instanceof HttpServerErrorException server)
+                || server.getStatusCode().value() != HttpStatus.BAD_GATEWAY.value()) {
+            return null;
+        }
+        try {
+            JsonNode root = JSON.readTree(server.getResponseBodyAsString());
+            if (!NEEDS_REVIEW.equals(root.path(CAUSE).asText())) {
+                return null;
+            }
+            String detail = root.path("detail").asText("");
+            if (detail.isBlank()) {
+                detail = "Un harnais n'a pas pu être exécuté";
+            }
+            return detail.length() <= MAX_REVIEW_REASON ? detail : detail.substring(0, MAX_REVIEW_REASON);
+        } catch (JsonProcessingException | RuntimeException unreadable) {
+            return null;
         }
     }
 

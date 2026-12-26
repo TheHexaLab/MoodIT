@@ -3,12 +3,14 @@ package com.moodit.core_service.controller;
 import com.moodit.core_service.dto.AttemptAcceptedDTO;
 import com.moodit.core_service.dto.AttemptStatusDTO;
 import com.moodit.core_service.dto.AttemptSummaryDTO;
+import com.moodit.core_service.dto.ManualGradeRequest;
 import com.moodit.core_service.dto.QuizDetailDTO;
 import com.moodit.core_service.dto.QuizResultDTO;
 import com.moodit.core_service.dto.QuizSubmissionDTO;
 import com.moodit.core_service.dto.ReviewAttemptDTO;
 import com.moodit.core_service.service.QuizService;
 
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -99,6 +101,22 @@ public class QuizController {
             @PathVariable Integer attemptId) {
         quizService.regradeAttempt(quizId, attemptId);
         return ResponseEntity.accepted().build();
+    }
+
+    /**
+     * Note À LA MAIN une tentative « à revoir » (#116) : verdict par cas de test des questions Code,
+     * puis la tentative est corrigée ({@code "done"}) et l'étudiant reçoit son résultat.
+     * <b>204</b> ; 404 si la tentative n'est pas de ce quiz, 409 si elle n'est plus à revoir, 400
+     * si un cas de test est inconnu. Autorisation par rôle assurée en amont par le
+     * permission-service (règle POST /quizzes/{quizId}/attempts/{attemptId}/manual-grade).
+     */
+    @PostMapping("/{quizId}/attempts/{attemptId}/manual-grade")
+    public ResponseEntity<Void> gradeAttemptManually(
+            @PathVariable Integer quizId,
+            @PathVariable Integer attemptId,
+            @Valid @RequestBody ManualGradeRequest request) {
+        quizService.gradeAttemptManually(quizId, attemptId, request.verdicts());
+        return ResponseEntity.noContent().build();
     }
 
     /**

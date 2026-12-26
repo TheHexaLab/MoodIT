@@ -8,7 +8,10 @@ tableau, une structure ou une collection : son harnais ne compile plus, et chaqu
 reçoit 0 sur une tentative unique, sans panne visible. Ce script le détecte avant les étudiants.
 
 Pour chaque question compilée qui a des cas, il envoie son CODE DE DÉPART et ses harnais à
-l'endpoint interne d'execution-service (le chemin de la correction), puis classe le verdict :
+l'endpoint interne d'execution-service (le chemin de la correction), puis classe le verdict.
+Depuis #116, un harnais qui n'a pas pu tourner y répond 502 « a_revoir » (la correction garde la
+tentative pour l'enseignant au lieu de noter 0) : le détail du cas concerné est classé comme un
+verdict, les autres cas restent À VÉRIFIER :
 
   BLOQUANT    le harnais ne compile pas contre la signature, et le compilateur le dit : la
               question notera 0 à tout le monde ;
@@ -266,6 +269,9 @@ RETRY_BUDGET_S = 120
 CAUSE = "cause"
 CAUSE_UNAVAILABLE = "indisponible"
 CAUSE_NO_VERDICT = "sans_verdict"
+# #116 : un harnais n'a pas pu tourner (harnais qui ne compile pas, API absente…). Le 502 porte
+# en `detail` « <nom du cas> : <détail du superviseur> », celui du premier cas concerné.
+CAUSE_NEEDS_REVIEW = "a_revoir"
 
 
 class GraderUnavailable(Exception):
@@ -281,6 +287,23 @@ class GraderUnavailable(Exception):
 
 class GraderNoVerdict(Exception):
     """502 « sans_verdict » : le conteneur a tourné avec ce code sans rendre de verdict."""
+
+
+class GraderNeedsReview(Exception):
+    """502 « a_revoir » : un harnais n'a pas pu tourner ; `reason` = « <cas> : <détail> »."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason or ""
+
+
+def review_case(reason, names):
+    """(index du cas, détail) d'un 502 « a_revoir », d'après son préfixe « <nom> : ». PURE
+    (testée). Nom inconnu (ou ambigu) : (None, raison entière)."""
+    matches = [i for i, name in enumerate(names) if reason.startswith(name + " : ")]
+    if len(matches) != 1:
+        return None, reason
+    return matches[0], reason[len(names[matches[0]]) + 3:]
 
 # Même borne que core (ExecutionClient) : un temps limite plus long n'est jamais demandé.
 MAX_TIMEOUT_MS = 60_000
@@ -569,13 +592,19 @@ def evaluate(base_url, token, question, timeout_s=None):
         return json.loads(response.read().decode("utf-8"))
 
 
+def error_body(error):
+    """Corps JSON d'une erreur HTTP (dict), ou {} s'il est illisible. PURE sur l'erreur reçue."""
+    try:
+        body = json.loads(error.read().decode("utf-8"))
+        return body if isinstance(body, dict) else {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
 def error_cause(error):
     """Cause d'un 502 d'execution-service (« indisponible », « sans_verdict »), ou None si le
     corps est illisible. FONCTION PURE sur l'erreur reçue (testée)."""
-    try:
-        return json.loads(error.read().decode("utf-8")).get(CAUSE)
-    except (OSError, ValueError, AttributeError, TypeError):
-        return None
+    return error_body(error).get(CAUSE)
 
 
 def retry_after_s(error):
@@ -593,7 +622,8 @@ def evaluate_with_retry(base_url, token, question, timeout_s=None):
     introuvable), seul cas que core retente aussi. Lève GraderUnavailable quand le budget est
     épuisé, ou sans nouvel essai pour une réponse coupée ou un délai de lecture dépassé (la
     correction a pu tourner : la relancer prendrait une place de plus) et pour un jeton refusé ;
-    GraderNoVerdict sur un 502 « sans_verdict ». Tout autre échec remonte tel quel.
+    GraderNoVerdict sur un 502 « sans_verdict », GraderNeedsReview sur un 502 « a_revoir ».
+    Tout autre échec remonte tel quel.
 
     Le budget ne part pas avant le premier appel : un appel interne attend déjà jusqu'à
     EXEC_INTERNAL_QUEUE_WAIT_MS (120 s) une place côté serveur avant de répondre 429, et une
@@ -607,7 +637,8 @@ def evaluate_with_retry(base_url, token, question, timeout_s=None):
         except urllib.error.HTTPError as e:
             # Corps lu puis réponse fermée : une erreur gardée ouverte par essai épuisait les
             # connexions pendant les 2 min de nouveaux essais.
-            cause = error_cause(e) if e.code == 502 else None
+            body = error_body(e) if e.code == 502 else {}
+            cause = body.get(CAUSE)
             e.close()
             unreachable = False   # le service a répondu : il tourne
             if e.code in (401, 403):
@@ -616,6 +647,8 @@ def evaluate_with_retry(base_url, token, question, timeout_s=None):
             if e.code == 502:
                 if cause == CAUSE_NO_VERDICT:
                     raise GraderNoVerdict() from e
+                if cause == CAUSE_NEEDS_REVIEW:
+                    raise GraderNeedsReview(str(body.get("detail") or "")) from e
                 if cause != CAUSE_UNAVAILABLE:
                     raise
                 reason, wait = "sandbox indisponible (HTTP 502)", delay
@@ -698,6 +731,21 @@ def check_question(base_url, token, question, timeout_s=None, grader=None):
         statuses.append(TO_CHECK)
         lines.append("le noteur n'a rendu aucun verdict (HTTP 502 sans_verdict) : rejouer à la "
                      "main avec une solution")
+        return worst(statuses), lines
+    except GraderNeedsReview as e:
+        # Un harnais n'a pas pu tourner (#116) : la correction réelle garderait chaque tentative
+        # à revoir. Le détail du cas concerné se classe comme un verdict (un harnais qui ne
+        # compile pas, diagnostic à l'appui, reste BLOQUANT). Les autres cas ne sont pas
+        # rejoués séparément : sans preuve, À VÉRIFIER.
+        names = [case_name(c, i) for i, c in enumerate(question["cases"])]
+        index, detail = review_case(e.reason, names)
+        status = classify(detail, False, question.get("start_code") or "")
+        statuses.append(TO_CHECK if status == OK else status)
+        where = ("cas %s « %s »" % (question["cases"][index]["id"], question["cases"][index]["name"])
+                 if index is not None else "un cas")
+        first_line = detail.strip().splitlines()[:1]
+        lines.append("%s : %s (correction gardée à revoir)" % (
+            where, first_line[0] if first_line else TO_CHECK))
         return worst(statuses), lines
     except (OSError, http.client.HTTPException, ValueError) as e:
         # Réponse du noteur qui refuse la demande (400, 500…) ou illisible : sans ce filet le

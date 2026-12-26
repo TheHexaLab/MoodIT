@@ -780,6 +780,7 @@ class PermissionServiceRulesTest {
       when(membershipService.hasRoleInQuizCourse(5, 12, RoleNames.TEACHER)).thenReturn(true);
       assertThat(allowed("/api/quizzes/12/review-attempts", "GET", null)).isTrue();
       assertThat(allowed("/api/quizzes/12/attempts/81/regrade", "POST", null)).isTrue();
+      assertThat(allowed("/api/quizzes/12/attempts/81/manual-grade", "POST", null)).isTrue();
     }
 
     @Test
@@ -792,6 +793,7 @@ class PermissionServiceRulesTest {
       org.mockito.Mockito.lenient().when(membershipService.isQuizPublished(12)).thenReturn(true);
       assertThat(allowed("/api/quizzes/12/review-attempts", "GET", null)).isFalse();
       assertThat(allowed("/api/quizzes/12/attempts/81/regrade", "POST", null)).isFalse();
+      assertThat(allowed("/api/quizzes/12/attempts/81/manual-grade", "POST", null)).isFalse();
     }
 
     @Test

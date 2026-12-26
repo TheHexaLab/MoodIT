@@ -694,7 +694,12 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   n'attendent jamais derrière une correction compilée. Au-delà de la file du pool de code
   (`QUIZ_CODE_GRADING_QUEUE`, 500), une soumission est refusée proprement : tentative supprimée,
   `quiz:attempt-failed` poussé, l'étudiant resoumet (sauf relance de l'enseignant, ou plafond
-  d'échecs atteint sur un quiz sans reprise : gardée « à revoir », cf. `QuizService#failGrading`). Le bouton « Tester » d'un
+  d'échecs atteint sur un quiz sans reprise : gardée « à revoir », cf. `QuizService#failGrading`).
+  Un harnais qui n'a pas pu tourner sans faute avérée du code soumis (code soumis qui compile
+  mais pas contre l'API du code de départ, harnais qui ne compile pas…) donne un 502 de cause
+  `a_revoir` : la tentative est gardée « à revoir » tout de suite, avec le diagnostic (colonne
+  `Attempt.review_reason`, V8), sans compter d'échec ; l'enseignant relance ou note à la main
+  (`POST /quizzes/{id}/attempts/{id}/manual-grade`). Le bouton « Tester » d'un
   prof sur une question compilée pèse autant qu'une correction (même conteneur, même place).
   Une CLASSE ENTIÈRE qui soumet un quiz compilé dans la même minute (fin de créneau, examen)
   attendra longtemps ses résultats : avant ce scénario, relever **ensemble**

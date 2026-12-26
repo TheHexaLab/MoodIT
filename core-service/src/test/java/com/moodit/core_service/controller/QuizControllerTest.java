@@ -22,6 +22,7 @@ import com.moodit.core_service.dto.QuestionDTO;
 import com.moodit.core_service.dto.QuizDetailDTO;
 import com.moodit.core_service.dto.QuizResultDTO;
 import com.moodit.core_service.dto.ReviewAttemptDTO;
+import com.moodit.core_service.dto.ReviewCodeQuestionDTO;
 import com.moodit.core_service.exception.AttemptNotFoundException;
 import com.moodit.core_service.exception.AttemptNotReviewableException;
 import com.moodit.core_service.exception.ForbiddenException;
@@ -212,14 +213,38 @@ class QuizControllerTest {
     @DisplayName("GET /quizzes/{id}/review-attempts → tentatives à revoir du quiz")
     void review_list() throws Exception {
         when(quizService.getAttemptsToReview(4)).thenReturn(List.of(new ReviewAttemptDTO(
-                81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3)));
+                81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3, "cas : API absente",
+                List.of(new ReviewCodeQuestionDTO(11, "Écrire f", "python", "print(1)",
+                        List.of(new ReviewCodeQuestionDTO.TestCase(90, "cas", 2)))))));
 
         mockMvc.perform(get("/api/quizzes/4/review-attempts"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].attemptId").value(81))
                 .andExpect(jsonPath("$[0].attemptNo").value(2))
                 .andExpect(jsonPath("$[0].studentName").value("Éva Test"))
-                .andExpect(jsonPath("$[0].noVerdictFailures").value(3));
+                .andExpect(jsonPath("$[0].noVerdictFailures").value(3))
+                .andExpect(jsonPath("$[0].reviewReason").value("cas : API absente"))
+                .andExpect(jsonPath("$[0].codeQuestions[0].code").value("print(1)"))
+                .andExpect(jsonPath("$[0].codeQuestions[0].testCases[0].testCaseId").value(90));
+    }
+
+    @Test
+    @DisplayName("POST /quizzes/{id}/attempts/{attemptId}/manual-grade → 204, verdicts transmis ; 400 sans carte ; 409 pas à revoir")
+    void review_manualGrade() throws Exception {
+        mockMvc.perform(post("/api/quizzes/4/attempts/81/manual-grade")
+                        .contentType("application/json").content("{\"verdicts\":{\"90\":true}}"))
+                .andExpect(status().isNoContent());
+        verify(quizService).gradeAttemptManually(4, 81, java.util.Map.of(90, true));
+
+        mockMvc.perform(post("/api/quizzes/4/attempts/81/manual-grade")
+                        .contentType("application/json").content("{}"))
+                .andExpect(status().isBadRequest());
+
+        doThrow(new AttemptNotReviewableException()).when(quizService)
+                .gradeAttemptManually(4, 82, java.util.Map.of());
+        mockMvc.perform(post("/api/quizzes/4/attempts/82/manual-grade")
+                        .contentType("application/json").content("{\"verdicts\":{}}"))
+                .andExpect(status().isConflict());
     }
 
     @Test
