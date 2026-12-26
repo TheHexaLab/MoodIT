@@ -7,7 +7,6 @@ import {
   isAnswered,
   toSubmission,
   fromSubmission,
-  CodeVerificationUnavailableError,
   type AttemptAnswers,
   type QuizSubmission,
 } from './quizAttempt';
@@ -435,26 +434,5 @@ describe('fromSubmission', () => {
     };
     const rebuilt = fromSubmission(quiz, toSubmission(quiz, answers));
     expect(rebuilt).toEqual(answers);
-  });
-});
-
-// ── CodeVerificationUnavailableError ────────────────────────────────────────────
-
-describe('CodeVerificationUnavailableError', () => {
-  it('a le bon name, message et est une Error', () => {
-    const e = new CodeVerificationUnavailableError();
-    expect(e).toBeInstanceOf(Error);
-    expect(e.name).toBe('CodeVerificationUnavailableError');
-    expect(e.message).toBe('Code verification unavailable');
-  });
-
-  it('est capturable par son type', () => {
-    let caught: unknown;
-    try {
-      throw new CodeVerificationUnavailableError();
-    } catch (err) {
-      caught = err;
-    }
-    expect(caught).toBeInstanceOf(CodeVerificationUnavailableError);
   });
 });

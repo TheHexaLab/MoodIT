@@ -250,7 +250,7 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     expect(screen.getByText('Ta réponse')).toBeTruthy();
   });
 
-  it('result.tests null → placeholder « Évaluation en cours »', () => {
+  it('result.tests null → mention fixe « Non évalué », sans spinner (cause permanente)', () => {
     render(
       <CodingQuestion
         question={codingQuestion('Python')}
@@ -260,7 +260,10 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
         result={{ questionId: 1, earned: 0, max: 5, tests: null }}
       />
     );
-    expect(screen.getByText('Évaluation du code en cours…')).toBeTruthy();
+    expect(
+      screen.getByText('Non évalué : aucun verdict de test n’est disponible pour cette question.')
+    ).toBeTruthy();
+    expect(document.querySelector('[class*="spinner"]')).toBeNull();
   });
 
   it('result.tests fourni → une ligne par harnais avec nom et verdict', () => {
@@ -288,6 +291,70 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     // Score par harnais : +3/5 (réussi) et −2/5 (échoué), total = 5.
     expect(screen.getByText('+3/5')).toBeTruthy();
     expect(screen.getByText('−2/5')).toBeTruthy();
+  });
+
+  /** Rend la révision avec un harnais en échec portant le diagnostic `detail`. */
+  function renderDetail(detail: string) {
+    render(
+      <CodingQuestion
+        question={codingQuestion('C')}
+        mode="review"
+        answer={{ kind: 'coding', code: 'int main() {}' }}
+        onChange={noop}
+        result={{
+          questionId: 1, earned: 0, max: 5,
+          tests: [{ name: 'Cas limite', passed: false, weight: 5, detail }],
+        }}
+      />
+    );
+  }
+
+  it('diagnostic de plusieurs lignes (compilateur) : bloc non enroulé, défilant et focalisable', () => {
+    const output = "main.c:1:5: error: expected ';'\n    1 | int x\n      |     ^~";
+    renderDetail(output);
+    const region = screen.getByRole('region', { name: 'Diagnostic du harnais « Cas limite »' });
+    expect(region.tagName).toBe('PRE');
+    expect(region.textContent).toBe(output);
+    expect(region.className).toMatch(/testDetailOutput/);
+    // Défilant : parcouru au clavier (WCAG 2.1.1, règle axe scrollable-region-focusable).
+    expect(region.tabIndex).toBe(0);
+  });
+
+  it('diagnostic d’une seule ligne (refus du harnais) : enroulé aux espaces, sans région focalisable', () => {
+    const sentence = 'Ce harnais importe un framework de test, ce qui n’est pas permis ici.';
+    renderDetail(sentence);
+    const detail = screen.getByText(sentence);
+    expect(detail.tagName).toBe('PRE');
+    expect(detail.className).toMatch(/testDetail/);
+    expect(detail.className).not.toMatch(/testDetailOutput/);
+    expect(detail.hasAttribute('tabindex')).toBe(false);
+    expect(screen.queryByRole('region')).toBeNull();
+  });
+
+  it('stderr d’une ligne avec son saut de ligne final : phrase enroulée, sans région focalisable', () => {
+    renderDetail('attendu 5\n');
+    const detail = screen.getByText('attendu 5');
+    expect(detail.tagName).toBe('PRE');
+    expect(detail.className).not.toMatch(/testDetailOutput/);
+    expect(detail.hasAttribute('tabindex')).toBe(false);
+    expect(screen.queryByRole('region')).toBeNull();
+  });
+
+  it('libellé du diagnostic surchargeable (labels.testDetailAria)', () => {
+    render(
+      <CodingQuestion
+        question={codingQuestion('C')}
+        mode="review"
+        answer={{ kind: 'coding', code: '' }}
+        onChange={noop}
+        labels={{ testDetailAria: (name) => `SORTIE_${name}` }}
+        result={{
+          questionId: 1, earned: 0, max: 5,
+          tests: [{ name: 'Cas', passed: false, weight: 5, detail: 'a\nb' }],
+        }}
+      />
+    );
+    expect(screen.getByRole('region', { name: 'SORTIE_Cas' })).toBeTruthy();
   });
 
   it('affiche result.submittedCode (code soumis) et NON le template, même si answer vaut le squelette', () => {

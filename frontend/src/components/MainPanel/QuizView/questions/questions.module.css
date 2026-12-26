@@ -374,6 +374,7 @@
 
 .testRow {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.625rem;
     padding: 0.5rem 0;
@@ -386,8 +387,42 @@
     border-bottom: none;
 }
 
+/* Diagnostic sous la ligne du harnais en échec (« Tester ») : texte du serveur, sur sa propre
+   ligne, retours à la ligne du serveur gardés. Une phrase d'une ligne (refus d'un harnais, nom
+   réservé) s'enroule aux espaces ; une sortie de plusieurs lignes, cf. .testDetailOutput. */
+.testDetail {
+    flex: 1 0 100%;
+    margin: 0;
+    padding-left: calc(1.125rem + 0.625rem);
+    /* Sortie brute du compilateur : les repères « ^~~ » de gcc ou javac s'alignent sur les
+       colonnes de la ligne citée, ce qui demande une police à chasse fixe (même pile que le
+       Markdown et le journal d'audit, le projet n'a pas de variable de police mono). */
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    white-space: pre-wrap;
+    /* Coupe un mot seulement s'il ne tient pas seul sur la ligne (chemin, identifiant long). */
+    overflow-wrap: break-word;
+    /* `min-width: 0` empêche le bloc d'élargir la ligne du harnais à la largeur de son contenu. */
+    min-width: 0;
+    /* Base 100 % retrait compris : sinon le bloc dépassait la ligne de son retrait. */
+    box-sizing: border-box;
+}
+
+/* Sortie de plusieurs lignes (compilateur) : lignes jamais enroulées, un retour automatique
+   décalait les repères « ^~~ » sous une longue ligne citée. Le bloc défile horizontalement. */
+.testDetailOutput {
+    white-space: pre;
+    overflow-wrap: normal;
+    overflow-x: auto;
+}
+
 .testName {
-    flex: 1 1 auto;
+    /* Base 0 : le nom partage TOUJOURS la ligne du ✓/✗ et du score (largeur fixe, flex 0 0 auto)
+       et s'enroule à l'intérieur. En base `auto`, un nom long prenait sa largeur entière et, la
+       ligne étant en flex-wrap, passait seul sur une ligne (✓ / nom / score sur trois lignes sur
+       mobile). Le diagnostic (.testDetail, base 100 %) garde sa propre ligne. */
+    flex: 1 1 0;
     min-width: 0;
     /* Un nom long (surtout sans espace) s'enroule au lieu de déborder horizontalement. */
     overflow-wrap: anywhere;

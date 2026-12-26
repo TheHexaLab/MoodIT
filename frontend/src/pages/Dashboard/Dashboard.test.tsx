@@ -143,6 +143,7 @@ vi.mock('../../components/MainPanel/QuizView/QuizView.tsx', () => ({
       <button type="button" onClick={() => props.onReloadStale?.()}>
         quiz:reload
       </button>
+      {probe(props, 'quiz:status', 'onFetchAttemptStatus', props.channel.id, 9)}
     </>
   ),
 }));
@@ -1432,18 +1433,78 @@ describe('Dashboard — compléments', () => {
     it('verdict de correction reçu via WS : transmis à la vue de quiz ouverte', async () => {
       await openGlo();
       fireEvent.click(screen.getByText('Quiz intro'));
+      // Instant de réception estampillé (cf. AttemptOutcome.receivedAt) : il sert à écarter un
+      // verdict reçu avant un envoi dont l'id est inconnu.
+      const before = Date.now();
       act(() => programsWs().onQuizAttemptGraded(7, 99));
-      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
-        quizId: 7,
-        attemptId: 99,
-        ok: true,
-      });
+      const graded = JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '');
+      expect(graded).toEqual({ quizId: 7, attemptId: 99, ok: true, receivedAt: expect.any(Number) });
+      expect(graded.receivedAt).toBeGreaterThanOrEqual(before);
+      expect(graded.receivedAt).toBeLessThanOrEqual(Date.now());
       act(() => programsWs().onQuizAttemptFailed(7, 100, 'délai dépassé'));
-      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
+      const failed = JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '');
+      expect(failed).toEqual({
         quizId: 7,
         attemptId: 100,
         ok: false,
         reason: 'délai dépassé',
+        receivedAt: expect.any(Number),
+      });
+      expect(failed.receivedAt).toBeGreaterThanOrEqual(before);
+      expect(failed.receivedAt).toBeLessThanOrEqual(Date.now());
+    });
+
+    it('statut d’une tentative attendue : routé vers l’API (attente d’une correction)', async () => {
+      await openGlo();
+      fireEvent.click(screen.getByText('Quiz intro'));
+      fireEvent.click(screen.getByRole('button', { name: 'quiz:status' }));
+      expect(api.fetchAttemptStatus).toHaveBeenCalledWith(7, 9);
+    });
+
+    it('verdict d’un AUTRE quiz : n’écrase pas celui du quiz ouvert (un verdict par quiz)', async () => {
+      await openGlo();
+      fireEvent.click(screen.getByText('Quiz intro'));
+      act(() => programsWs().onQuizAttemptFailed(7, 100));
+      act(() => programsWs().onQuizAttemptGraded(8, 200));
+      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
+        quizId: 7,
+        attemptId: 100,
+        ok: false,
+        receivedAt: expect.any(Number),
+      });
+    });
+
+    it('verdict reçu pendant que SON quiz est fermé : transmis à son ouverture', async () => {
+      // Quiz 8 ajouté au cours 10 pour ce test seulement (la fixture partagée reste intacte).
+      vi.mocked(api.fetchCourses).mockImplementation(async (id: number) =>
+        id === 1
+          ? structuredClone(coursesByProgram[1]).map((c) =>
+              c.id === 10 ? { ...c, quizzes: [...(c.quizzes ?? []), { id: 8, title: 'Quiz deux' }] } : c
+            )
+          : structuredClone(coursesByProgram[id] ?? [])
+      );
+      await openGlo();
+      fireEvent.click(screen.getByText('Quiz intro'));
+      // Quiz 7 ouvert : le verdict de 8 arrive (fermé) à T1, puis celui de 7.
+      // `receivedAt` est l'heure de RÉCEPTION WS, pas celle de la remise à la vue (ouverture à
+      // T2) : un verdict reçu avant un envoi dont l'id est inconnu doit rester écartable.
+      const T1 = 1_700_000_000_000;
+      const T2 = T1 + 60_000;
+      const now = vi.spyOn(Date, 'now').mockReturnValue(T1);
+      try {
+        act(() => programsWs().onQuizAttemptFailed(8, 200));
+        act(() => programsWs().onQuizAttemptGraded(7, 100));
+        now.mockReturnValue(T2);
+        fireEvent.click(screen.getByText('Quiz deux'));
+        await waitFor(() => expect(screen.getByTestId('quiz-view').textContent).toBe('Quiz deux'));
+      } finally {
+        now.mockRestore();
+      }
+      expect(JSON.parse(screen.getByTestId('quiz-view').dataset.outcome ?? '')).toEqual({
+        quizId: 8,
+        attemptId: 200,
+        ok: false,
+        receivedAt: T1,
       });
     });
 
