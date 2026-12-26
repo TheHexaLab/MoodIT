@@ -3063,7 +3063,10 @@ class CoverageCppRound59Test(unittest.TestCase):
     def test_name_lookup_bounds_count_as_ambiguous(self):
         origins = supervisor.cpp_name_origins
         # Cycle (impossible en C++ compilé) et base trop large : tenus pour ambigus.
-        self.assertEqual(len(origins("A", "f", {"A": [("B", False)], "B": [("A", False)]}, {})), 2)
+        # Le cycle mène à un déclarant (C) : sans déclarant atteignable, la branche est sautée
+        # sans être parcourue (revue #246, cpp_name_origins) et rien n'est trouvé.
+        cycle = {"A": [("B", False)], "B": [("A", False), ("C", False)]}
+        self.assertEqual(len(origins("A", "f", cycle, {"C": {"f"}})), 2)
         wide = {"D": [("B%d" % i, False) for i in range(supervisor.MAX_ANCESTORS + 1)]}
         self.assertEqual(len(origins("D", "f", wide, {})), 2)
         # Plus de MAX_LOOKUP_SOURCES déclarations distinctes : ambigu sans les énumérer.
@@ -3222,6 +3225,107 @@ class CoverageCppRound60Test(unittest.TestCase):
                             "struct C : A {", "    using ::A::id;",
                             "    int k() { return 4; }", "};", ""])
         self.assertEqual(self._api(top)["C"], [("k", []), ("id", ["int"])])
+
+
+class CoverageCppRound61Test(unittest.TestCase):
+    """Revue #246, 61e tour (C++) : coût des recherches de nom sur une ascendance privée étendue,
+    et `using B::A::f;` (nom de classe injecté) de nouveau relayé."""
+
+    NL = chr(10)
+
+    def _api(self, src):
+        return {name: [(m[1], m[2]) for m in methods]
+                for name, _ctors, methods in supervisor.cpp_object_api(supervisor.blank_code(src))}
+
+    @staticmethod
+    def _tree_source(methods, nodes):
+        # `struct T` à `methods` méthodes, arbre binaire de bases PRIVÉES N1..N<nodes> (hors de
+        # `parents`), et `struct D : T, N1` : chaque nom hérité de T était recherché dans tout
+        # l'arbre, et chaque nœud mémoïsé pour chaque nom.
+        lines = ["struct T {"] + ["int a%d();" % i for i in range(methods)] + ["};"]
+        for k in range(nodes, 0, -1):
+            kids = [c for c in (2 * k, 2 * k + 1) if c <= nodes]
+            lines.append("class N%d%s {};" % (k, (" : " + ",".join("N%d" % c for c in kids))
+                                              if kids else ""))
+        lines.append("struct D : T, N1 { int z(); };")
+        return chr(10).join(lines + [""])
+
+    # 1. Ascendance privée trop étendue : refusée vite, sans mémoire, avec un message qui dit
+    #    quoi faire (10 s et 1,36 Go par cas avant le correctif).
+    def test_huge_private_ancestry_is_refused_cheaply(self):
+        src = supervisor.blank_code(self._tree_source(4000, 2047))
+        self.assertLess(len(src), 100_000)
+        tracemalloc.start()
+        try:
+            with self.assertRaises(supervisor.SubmissionRefused) as caught:
+                supervisor.cpp_object_api(src)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn("classes de base", str(caught.exception))
+        self.assertIn("« D »", str(caught.exception))
+        self.assertLess(peak, 60_000_000)
+
+    # 2. Sous la borne d'ascendance : les branches qui ne déclarent pas le nom sont sautées, le
+    #    coût suit la taille du code (pas noms × classes) et les méthodes de T restent héritées.
+    def test_private_tree_lookup_is_linear(self):
+        api = self._api(self._tree_source(4000, 255))
+        self.assertEqual(len(api["D"]), 4001)
+        tracemalloc.start()
+        try:
+            supervisor.cpp_object_api(supervisor.blank_code(self._tree_source(4000, 255)))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 60_000_000)
+
+        def prepare(n):
+            return (supervisor.blank_code(self._tree_source(n, max(1, n // 20))),)
+
+        # Avant le correctif : environ 9 (noms et classes grandissent ensemble).
+        self.assertLess(growth_ratio(supervisor.cpp_object_api, prepare, 500, 4500), 3.0)
+
+    # 3. Budget de travail partagé entre les recherches : au-delà, refus explicite.
+    def test_total_lookup_work_is_bounded(self):
+        lines = ["struct T {"] + ["int a%d();" % i for i in range(50)] + ["};"]
+        lines += ["class X%d : T {};" % k for k in range(20)]
+        lines.append("struct D : T, " + ",".join("X%d" % k for k in range(20)) + " { int z(); };")
+        src = supervisor.blank_code(self.NL.join(lines + [""]))
+        with unittest.mock.patch.object(supervisor, "MAX_LOOKUP_WORK", 200):
+            with self.assertRaises(supervisor.SubmissionRefused) as caught:
+                supervisor.cpp_object_api(src)
+        self.assertIn("Hiérarchie trop étendue", str(caught.exception))
+        # Sous le budget par défaut, la même forme passe : `a0` est ambigu (T direct et par les
+        # X), rien n'est relayé faussement.
+        self.assertEqual(self._api(self.NL.join(lines + [""]))["D"], [("z", [])])
+
+    # 4. `using B::A::f;` : A, base de B, nommée par le nom de classe injecté — relayé, comme
+    #    g++ l'accepte ; un préfixe qui n'est pas une classe dont A est un ancêtre ne relaie rien.
+    def test_injected_class_name_using_relays(self):
+        src = self.NL.join(["struct A { int f(int x) { return x; } };",
+                            "struct B : A { int f() { return 0; } };",
+                            "struct C : B {", "    using B::A::f;",
+                            "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(src)["C"], [("k", []), ("f", ["int"])])
+        deep = self.NL.join(["struct A { int f(int x) { return x; } };",
+                             "struct M : A {};", "struct B : M { int f() { return 0; } };",
+                             "struct C : B {", "    using ::B::M::A::f;",
+                             "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(deep)["C"], [("k", []), ("f", ["int"])])
+        # `X` n'a pas A pour base : rien n'est relayé (et `f` reste masqué).
+        stranger = self.NL.join(["struct A { int f(int x) { return x; } };",
+                                 "struct X { int g() { return 1; } };",
+                                 "struct C : A, X {", "    using X::A::f;",
+                                 "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(stranger)["C"], [("k", []), ("g", [])])
+        chain = supervisor.cpp_class_qualifier_chain
+        bases = {"B": [("A", False)], "C": [("B", False)]}
+        apis = {"A": None, "B": None, "C": None}
+        self.assertTrue(chain(["B", "A"], apis, bases))
+        self.assertTrue(chain(["C", "B", "A"], apis, bases))
+        self.assertTrue(chain(["A", "A"], apis, bases))
+        self.assertFalse(chain(["A", "B"], apis, bases))
+        self.assertFalse(chain(["geo", "A"], apis, bases))
 
 
 class Review24Test(unittest.TestCase):

@@ -5038,6 +5038,7 @@ def cpp_object_api(source):
     bases, inheriting_ctors = {}, set()
     all_bases = {}        # classe -> [(base, virtuelle)] (tout accès), pour les noms ambigus
     usings = {}           # classe -> [(base désignée, nom)] des `using Base::nom;` publics
+    qualified_usings = {}  # classe -> [(mots du nom qualifié, nom)] des `using X::Base::nom;`
     cover = span_cover(cpp_class_spans(src_text) + cpp_namespace_spans(src_text))
     heads = [m.start() for m in CPP_TEMPLATE_HEAD.finditer(src_text)]
     bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
@@ -5085,7 +5086,7 @@ def cpp_object_api(source):
         if public_bases:
             parents[class_ident] = public_bases
         ctors, method_list, ctor_entries = [], [], []
-        declared_names, class_usings = set(), []
+        declared_names, class_usings, class_qualified = set(), [], []
         declares_ctor = False
         depths = _closings(src_text)[0]
         level = depths[begin] + 1
@@ -5129,9 +5130,15 @@ def cpp_object_api(source):
                     # tort — serveur refusé sur une réponse juste (revue #246). Comme une base
                     # inconnue, elle n'amène rien (`id` reste masqué) ; `::A` est bien le `A` de
                     # premier niveau.
-                    qualified = "::" in using.group(1).lstrip(":")
-                    if public and not qualified:
+                    # Nom qualifié par une CLASSE du code soumis (`using B::A::f;`, A base de B :
+                    # nom de classe injecté) : il désigne bien ce A-là, et g++ l'accepte. Décidé
+                    # une fois toutes les bases connues (cpp_class_qualifier_chain) ; tenu pour
+                    # inconnu, il ne relayait plus `f` — 0 sur une réponse juste (revue #246).
+                    parts = using.group(1).lstrip(":").split("::")
+                    if public and len(parts) == 1:
                         class_usings.append((designated, using.group(2)))
+                    elif public:
+                        class_qualified.append((parts, using.group(2)))
             else:
                 declared = CPP_DECLARED_NAME.search(head)
                 if declared and declared.group(1) not in (class_ident, "~" + class_ident, "operator"):
@@ -5195,6 +5202,7 @@ def cpp_object_api(source):
             apis[class_ident] = (ctors, method_list)
             hiding[class_ident] = declared_names
             usings[class_ident] = class_usings
+            qualified_usings[class_ident] = class_qualified
             found.append((class_ident, ctors, not abstract))
     # Methodes HERITEES d'une base publique du code soumis : `Carre c(3); c.aire()` avec un
     # `aire()` de `Forme` compile cote serveur (recherche de nom C++), mais le bouchon ne le
@@ -5204,6 +5212,10 @@ def cpp_object_api(source):
     # déclare rien que l'extraction sache lire.
     all_bases = {klass: [(b, virtual) for b, virtual in found if b in apis]
                  for klass, found in all_bases.items()}
+    for klass, pending in qualified_usings.items():
+        for parts, ident in pending:
+            if cpp_class_qualifier_chain(parts, apis, all_bases):
+                usings[klass].append((parts[-1], ident))
     lookups = {}
     # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS.
     brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
@@ -5300,9 +5312,71 @@ def cpp_base_list(clause, is_struct, with_virtual=False):
     return result
 
 
+def cpp_class_qualifier_chain(parts, apis, all_bases):
+    """`using B::A::f;` : vrai si `B::A` désigne, par noms de classe injectés, une classe du
+    code soumis — B en est une, de premier niveau, et chaque mot suivant est B lui-même ou une
+    de ses bases (à toute profondeur, tout accès). PURE (testée). Un préfixe qui n'est pas une
+    classe (`geo::A`, espace de noms) ne désigne rien que l'extraction sache lire : faux.
+    Parcours borné à MAX_ANCESTORS classes par mot ; au-delà, faux (le nom reste masqué, jamais
+    faussement relayé)."""
+    if not parts or parts[0] not in apis:
+        return False
+    current = parts[0]
+    for word in parts[1:]:
+        if word != current:
+            seen, queue = {current}, collections.deque([current])
+            while queue and word not in seen and len(seen) <= MAX_ANCESTORS:
+                for b, _virtual in all_bases.get(queue.popleft(), ()):
+                    if b not in seen:
+                        seen.add(b)
+                        queue.append(b)
+            if word not in seen:
+                return False
+        current = word
+    return True
+
+
 # Au plus autant de sous-objets distincts suivis par recherche de nom (cpp_name_origins) : au-delà,
 # le nom est tenu pour ambigu (non relayé). Un code réel en a un ou deux.
 MAX_LOOKUP_SOURCES = 8
+# Travail TOTAL des recherches de nom d'une extraction (cpp_name_origins : classes visitées et
+# résultats mémoïsés, tous noms et toutes classes confondus), et classes de base, directes ou
+# non, privées comprises, d'une classe dont un nom est recherché. Au-delà : SubmissionRefused.
+# Un code réel en reste loin (quelques milliers d'unités, une dizaine de bases).
+MAX_LOOKUP_WORK = 400_000
+MAX_ANCESTRY_CLASSES = 256
+# Clé de l'état partagé dans le mémo des recherches (un 1-uplet : aucune clé (classe, nom) ne
+# peut l'égaler).
+CPP_LOOKUP_STATE = ("état",)
+
+
+def cpp_lookup_state(memo, all_bases, hiding):
+    """État partagé des recherches de nom d'une extraction, créé au premier appel : compteur de
+    travail, déclarants de chaque nom, dérivées directes de chaque classe, classes d'où chaque nom
+    est atteignable, classes dont l'ascendance est vérifiée. Index construits en temps linéaire."""
+    state = memo.get(CPP_LOOKUP_STATE)
+    if state is None:
+        declarers, derived = {}, {}
+        for owner, names in hiding.items():
+            for name in names:
+                declarers.setdefault(name, []).append(owner)
+        for child, found in all_bases.items():
+            for b, _virtual in found:
+                derived.setdefault(b, []).append(child)
+        state = memo[CPP_LOOKUP_STATE] = {"work": 0, "declarers": declarers,
+                                          "derived": derived, "reaching": {}, "checked": set()}
+    return state
+
+
+def cpp_lookup_charge(state, units):
+    # Budget de travail partagé par toutes les recherches d'une extraction (MAX_LOOKUP_WORK).
+    state["work"] += units
+    if state["work"] > MAX_LOOKUP_WORK:
+        raise SubmissionRefused(
+            "Hiérarchie trop étendue pour la notation : la recherche des méthodes héritées "
+            "(héritage multiple, `using Base::nom;`) dépasse %d étapes, toutes classes "
+            "confondues. Réduisez le nombre de classes de base ou de méthodes qu'elles "
+            "déclarent." % MAX_LOOKUP_WORK)
 
 
 def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
@@ -5325,10 +5399,52 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
     (et ses bases virtuelles calculées une fois).
     Bornes : au plus MAX_ANCESTORS niveaux et MAX_ANCESTORS bases directes par classe, au plus
     MAX_LOOKUP_SOURCES sous-objets ; au-delà (ou sur un cycle, impossible en C++ compilé), le
-    nom est tenu pour ambigu — deux entrées rendues — et n'est pas relayé."""
+    nom est tenu pour ambigu — deux entrées rendues — et n'est pas relayé. Seules les bases d'où
+    le nom est atteignable sont parcourues ; le travail TOTAL des recherches d'une extraction
+    (MAX_LOOKUP_WORK) et l'ascendance de `klass` (MAX_ANCESTRY_CLASSES classes, bases privées
+    comprises) sont bornés : au-delà, SubmissionRefused."""
     memo = {} if lookups is None else lookups
     on_path = set()
     ambiguous = [(klass, None), (klass, None)]
+    state = cpp_lookup_state(memo, all_bases, hiding)
+
+    # Ascendance de `klass` (toutes bases, privées comprises), vérifiée une fois par classe :
+    # au-delà de MAX_ANCESTRY_CLASSES classes, refus. Un arbre de 2 047 bases privées (hors de
+    # `parents`, donc hors des bornes de inherit_instance_methods) était parcouru pour chaque
+    # nom hérité (revue #246).
+    if klass not in state["checked"]:
+        seen, queue = {klass}, collections.deque([klass])
+        while queue:
+            for b, _virtual in all_bases.get(queue.popleft(), ()):
+                if b not in seen:
+                    seen.add(b)
+                    queue.append(b)
+                    if len(seen) > MAX_ANCESTRY_CLASSES + 1:
+                        raise SubmissionRefused(
+                            "Hiérarchie trop étendue pour la notation : « %s » a plus de %d "
+                            "classes de base (directes ou non, privées comprises) dans le code "
+                            "soumis. Réduisez le nombre de classes de base."
+                            % (klass, MAX_ANCESTRY_CLASSES))
+        cpp_lookup_charge(state, len(seen))
+        state["checked"].add(klass)
+
+    # Classes d'où `ident` est ATTEIGNABLE (elles le déclarent, ou une de leurs bases à toute
+    # profondeur) : remontée des dérivées depuis ses déclarants, une fois par nom. Une base hors
+    # de cet ensemble n'apporte rien à la recherche : elle est sautée sans être parcourue ni
+    # mémoïsée. Parcourue, l'ascendance de chaque autre base l'était pour chaque nom hérité, et
+    # mémoïsée — (noms × classes) entrées : 4 000 méthodes et 2 047 bases privées, 8 millions
+    # d'entrées, 10 s et 1,36 Go par cas pour 96 Ko (revue #246).
+    reaching = state["reaching"].get(ident)
+    if reaching is None:
+        reaching = set(state["declarers"].get(ident, ()))
+        queue = collections.deque(reaching)
+        while queue:
+            for child in state["derived"].get(queue.popleft(), ()):
+                if child not in reaching:
+                    reaching.add(child)
+                    queue.append(child)
+        cpp_lookup_charge(state, len(reaching) + 1)
+        state["reaching"][ident] = reaching
 
     # Bases VIRTUELLES de chaque classe (à toute profondeur), calculées UNE fois par classe et
     # gardées dans le mémo partagé (clé None, distincte des clés (classe, nom)) : le parcours
@@ -5355,6 +5471,8 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
             return None
         sources = {}
         for b, virtual in bases:
+            if b not in reaching:
+                continue
             found = lookup(b, depth + 1)
             if found is None:
                 return None
@@ -5391,6 +5509,7 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
             on_path.add(name)
             found = merge(all_bases.get(name, ()), depth)
             on_path.discard(name)
+        cpp_lookup_charge(state, 1)
         memo[(name, ident)] = found
         return found
 
@@ -5398,6 +5517,7 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
     # ignore la déclaration de `klass` elle-même, contrairement à lookup).
     top = (klass, ident, "bases")
     if top not in memo:
+        cpp_lookup_charge(state, 1)
         on_path.add(klass)
         memo[top] = merge(all_bases.get(klass, ()), 0)
     sources = memo[top]

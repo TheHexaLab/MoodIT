@@ -973,6 +973,17 @@ class RpcGradingIntegrationTest {
                     int k() { return 4; }
                 };
                 """, "return 4;", "return 5;");
+        // `using B::A::f;` : A, base de B, nommée par le nom de classe injecté. Tenue pour une
+        // base inconnue, elle ne relayait plus `f(int)` — « Le harnais ne compile pas » sur une
+        // réponse juste (revue #246). Relayée, comme g++ l'accepte.
+        gradedThenWrong("C++", "C c; return c.f(3) == 3;", """
+                struct A { int f(int x) { return x; } };
+                struct B : A { int f() { return 0; } };
+                struct C : B {
+                    using B::A::f;
+                    int k() { return 4; }
+                };
+                """, "return x;", "return x + 1;");
     }
 
     @Test
