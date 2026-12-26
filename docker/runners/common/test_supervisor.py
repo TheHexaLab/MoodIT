@@ -3558,6 +3558,53 @@ class CoverageCppRound62Test(unittest.TestCase):
         self.assertEqual(self._api(src)["D"], [("z", [])])
         self.assertEqual(self._api(self._distinct_triples(40))["D"], [("z", [])])
 
+    def test_budget_is_shared_with_imported_namespaces(self):
+        # Revue #246 (64e tour) : chaque bloc d'espace de noms importé était extrait avec ses
+        # propres bornes ; quatre copies de la forme coûteuse coûtaient 1,2 s par cas.
+        one = self._distinct_triples(300)
+        src = ("".join("namespace n%d{\n%s}\n" % (b, one) for b in range(4))
+               + "".join("using namespace n%d;\n" % b for b in range(4)))
+        ex = supervisor.blank_code(src)
+        begin = time.perf_counter()
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            budget = {}
+            objects = supervisor.cpp_object_api(ex, budget)
+            supervisor.cpp_namespace_imports(
+                ex, supervisor.c_signatures(ex, cpp=True), objects, budget)
+        self.assertLess(time.perf_counter() - begin, 2)
+        self.assertIn("classes avec des bases", str(refused.exception))
+        # Un seul bloc importé reste noté : la borne vaut pour la soumission entière.
+        single = "namespace n0{\n%s}\nusing namespace n0;\n" % self._distinct_triples(40)
+        ex = supervisor.blank_code(single)
+        budget = {}
+        objects = supervisor.cpp_object_api(ex, budget)
+        _, found, _ = supervisor.cpp_namespace_imports(
+            ex, supervisor.c_signatures(ex, cpp=True), objects, budget)
+        self.assertEqual([("z", [])], [m[1:] for o in found if o[0] == "D" for m in o[2]])
+
+    def test_friend_and_elaborated_types_are_not_nested(self):
+        # `friend class A;` et `struct A* self;` ne déclarent pas de type membre : `B::A` reste
+        # le nom de classe injecté de la base, et `using B::A::f;` est relayé.
+        tail = "struct C : B { using B::A::f; int k() { return 4; } };\n"
+        base = "struct A { int f(int x) { return x; } };\n"
+        for body in ("friend class A;", "struct A* self;", "class A* p; friend struct A;"):
+            src = base + "struct B : A { %s };\n" % body + tail
+            self.assertIn(("f", ["int"]), [tuple(m) for m in self._api(src)["C"]], body)
+        # Une vraie classe membre masque toujours le nom injecté.
+        src = base + "struct B : A { struct A { int f() { return 1; } }; };\n" + tail
+        self.assertNotIn(("f", ["int"]), [tuple(m) for m in self._api(src)["C"]])
+
+    def test_single_declarer_sets_escape_the_bound(self):
+        # Seuls les jeux à PLUSIEURS déclarants sont comptés : un nom hérité d'une seule classe
+        # et un `using A::f;` d'une base unique restent relayés, même la borne épuisée.
+        src = ("struct A { int f(int x) { return x; } int g() { return 2; } };\n"
+               "struct B : A {};\n"
+               "struct C : B { using A::f; int k() { return 4; } };\n")
+        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 0):
+            relayed = [tuple(m) for m in self._api(src)["C"]]
+        self.assertIn(("f", ["int"]), relayed)
+        self.assertIn(("g", []), relayed)
+
 class Review24Test(unittest.TestCase):
     """Champs lus sur la source nettoyee, `pub` Rust, import serveur aliase, classe Java de
     premier niveau, zombies. Chaque test garde aussi la forme qui marchait deja."""

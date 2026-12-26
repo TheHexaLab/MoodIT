@@ -5025,10 +5025,14 @@ def cpp_class_body_start(src_text, head_end, bounds):
 
 
 # Type déclaré par son nom (classe, structure, union, énumération), où qu'il soit écrit.
-CPP_NESTED_TYPE = re.compile(r"\b(?:class|struct|union|enum(?:\s+(?:class|struct))?)\s+(\w+)")
+# Seulement une vraie DÉCLARATION (suivie de `{`, `;`, `final` ou d'une liste de bases) : ni
+# `friend class A;` ni un spécificateur élaboré `struct A* p;` ne déclarent de type membre, et
+# `B::A` y reste le nom de classe injecté de la base (revue #246, 64e tour).
+CPP_NESTED_TYPE = re.compile(r"(\bfriend\s+)?\b(?:class|struct|union|enum(?:\s+(?:class|struct))?)"
+                             r"\s+(\w+)\s*(?:final\b\s*)?(?:\{|;|:(?!:))")
 
 
-def cpp_object_api(source):
+def cpp_object_api(source, budget=None):
     """API OBJET C++ → [(classe, [constructeurs], [(retour, méthode, [types])])]. PURE (testée).
 
     Le corps de la classe est découpé par appariement d'accolades, et seules les déclarations de
@@ -5049,8 +5053,8 @@ def cpp_object_api(source):
     # (`struct B : A { struct A {…}; };`) : ils masquent le nom de classe injecté d'une base
     # homonyme (cpp_class_qualifier_chain).
     class_cover = span_cover(class_spans)
-    nested = {m.group(1) for m in CPP_NESTED_TYPE.finditer(src_text)
-              if covered(class_cover, m.start())}
+    nested = {m.group(2) for m in CPP_NESTED_TYPE.finditer(src_text)
+              if not m.group(1) and covered(class_cover, m.start(2))}
     heads = [m.start() for m in CPP_TEMPLATE_HEAD.finditer(src_text)]
     bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
     for klass in CPP_CLASS.finditer(src_text):
@@ -5225,13 +5229,14 @@ def cpp_object_api(source):
                  for klass, found in all_bases.items()}
     # Borne STRUCTURELLE, une fois, avant toute recherche de nom : elle borne à elle seule le
     # travail des recherches qui suivent (cpp_check_hierarchy).
-    cpp_check_hierarchy(all_bases)
+    budget = {} if budget is None else budget
+    cpp_check_hierarchy(all_bases, budget)
     ancestry = {}
     for klass, pending in qualified_usings.items():
         for parts, ident in pending:
             if cpp_class_qualifier_chain(parts, apis, all_bases, nested, ancestry):
                 usings[klass].append((parts[-1], ident))
-    lookups = {}
+    lookups = {CPP_BUDGET: budget}
     # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS.
     brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
     merged = inherit_instance_methods(apis, parents, hiding, inherited=brought)
@@ -5333,7 +5338,7 @@ def cpp_base_list(clause, is_struct, with_virtual=False):
 # recherches, qui fuyaient tour après tour (DAG dense : 5 s par cas pour 60 Ko ; chaîne de
 # qualificatifs : 1 s ; revue #246). Un exercice de cours a quelques classes et quelques bases ;
 # sous ces bornes, la pire forme mesurée (DAG dense, bases virtuelles, arbre privé, noms déclarés
-# par paires de classes, 100 000 caractères) reste sous 0,5 s et 50 Mo, avec MAX_DECLARER_SETS
+# par paires de classes, 100 000 caractères) reste vers 0,5 s et sous 50 Mo, avec MAX_DECLARER_SETS
 # qui borne le nombre de jeux de déclarants (la structure seule ne le borne pas).
 MAX_BASED_CLASSES = 64
 MAX_BASE_EDGES = 256
@@ -5346,7 +5351,7 @@ MAX_QUALIFIER_WORDS = 8
 MAX_DECLARER_SETS = 256
 
 
-def cpp_check_hierarchy(all_bases):
+def cpp_check_hierarchy(all_bases, budget=None):
     """Refuse (SubmissionRefused) une hiérarchie hors des bornes structurelles : plus de
     MAX_BASED_CLASSES classes avec au moins une base, plus de MAX_BASE_EDGES arêtes de base, ou
     une classe à plus de MAX_DIRECT_BASES bases directes. PURE (testée).
@@ -5354,16 +5359,23 @@ def cpp_check_hierarchy(all_bases):
     `all_bases` : classe → [(base, virtuelle)], bases du code soumis seulement, sans doublon. Ces
     bornes bornent, avec MAX_DECLARER_SETS (nombre de jeux de déclarants), le travail des recherches de nom (cpp_name_origins,
     cpp_resolve_usings, cpp_class_qualifier_chain, cpp_drop_ambiguous) : chaque recherche ne
-    parcourt que les classes de la hiérarchie, au plus une fois chacune par jeu de déclarants."""
+    parcourt que les classes de la hiérarchie, au plus une fois chacune par jeu de déclarants.
+
+    `budget` : compteurs partagés par TOUTE la soumission (premier niveau et blocs d'espaces de
+    noms importés, cf. cpp_namespace_imports) — chaque bloc extrait à part repartait de zéro, et
+    quatre copies de la forme coûteuse quadruplaient le coût (revue #246, 64e tour)."""
+    budget = {} if budget is None else budget
     based = {klass: found for klass, found in all_bases.items() if found}
-    edges = sum(len(found) for found in based.values())
+    budget["based"] = budget.get("based", 0) + len(based)
+    budget["edges"] = budget.get("edges", 0) + sum(len(found) for found in based.values())
+    edges = budget["edges"]
     wide = next((klass for klass, found in based.items() if len(found) > MAX_DIRECT_BASES), None)
-    if len(based) > MAX_BASED_CLASSES or edges > MAX_BASE_EDGES or wide is not None:
+    if budget["based"] > MAX_BASED_CLASSES or edges > MAX_BASE_EDGES or wide is not None:
         if wide is not None:
             detail = "« %s » a %d bases directes (au plus %d)" % (
                 wide, len(based[wide]), MAX_DIRECT_BASES)
-        elif len(based) > MAX_BASED_CLASSES:
-            detail = "%d classes avec des bases (au plus %d)" % (len(based), MAX_BASED_CLASSES)
+        elif budget["based"] > MAX_BASED_CLASSES:
+            detail = "%d classes avec des bases (au plus %d)" % (budget["based"], MAX_BASED_CLASSES)
         else:
             detail = "%d liens de base en tout (au plus %d)" % (edges, MAX_BASE_EDGES)
         raise SubmissionRefused(
@@ -5413,6 +5425,10 @@ MAX_LOOKUP_SOURCES = 8
 CPP_LOOKUP_STATE = ("état",)
 
 
+# Clé des compteurs partagés par la soumission dans le mémo des recherches (cf. cpp_check_hierarchy).
+CPP_BUDGET = ("budget",)
+
+
 def cpp_lookup_state(memo, all_bases, hiding):
     """État partagé des recherches de nom d'une extraction, créé au premier appel : déclarants de
     chaque nom (un frozenset), dérivées directes de chaque classe, et résultats par JEU DE
@@ -5428,7 +5444,8 @@ def cpp_lookup_state(memo, all_bases, hiding):
                 derived.setdefault(b, []).append(child)
         state = memo[CPP_LOOKUP_STATE] = {
             "declarers": {name: frozenset(owners) for name, owners in declarers.items()},
-            "derived": derived, "by_set": {}, "virtual": {}}
+            "derived": derived, "by_set": {}, "virtual": {},
+            "budget": memo.get(CPP_BUDGET, {})}
     return state
 
 
@@ -5447,8 +5464,9 @@ def cpp_subobjects(klass, declarers, all_bases, state):
             # pas leur NOMBRE (3 400 noms déclarés chacun par trois classes distinctes : 1 s et
             # 100 Mo par cas, revue #246). Au-delà de MAX_DECLARER_SETS jeux à plusieurs
             # déclarants, le nom est tenu pour ambigu (non relayé) : un exercice en a quelques-uns.
-            state["sets"] = state.get("sets", 0) + 1
-            if state["sets"] > MAX_DECLARER_SETS:
+            budget = state["budget"]
+            budget["sets"] = budget.get("sets", 0) + 1
+            if budget["sets"] > MAX_DECLARER_SETS:
                 return None
         # Classes d'où un déclarant est ATTEIGNABLE (lui-même, ou une base à toute profondeur) :
         # remontée des dérivées, une fois par jeu. Une base hors de cet ensemble n'apporte rien.
@@ -5769,7 +5787,7 @@ def cpp_namespace_blocks(source, wanted=None):
     return [(names[node], begin, finish) for node, begin, finish in placed if node in names]
 
 
-def cpp_namespace_imports(source, method_list=(), obj_list=()):
+def cpp_namespace_imports(source, method_list=(), obj_list=(), budget=None):
     """Fonctions et classes d'un espace de noms NOMMÉ amenées au premier niveau par `using`.
     FONCTION PURE (testée). Rend (fonctions, classes, portées) à ajouter à l'API.
 
@@ -5813,7 +5831,7 @@ def cpp_namespace_imports(source, method_list=(), obj_list=()):
                 by_name = {}
                 for method in c_signatures(body, cpp=True):
                     by_name.setdefault(method[1], []).append(method)
-                found = cpp_object_api(body)
+                found = cpp_object_api(body, budget)
                 extracted[(begin, finish)] = (by_name, found, {o[0]: [o] for o in found})
             by_name, found_objects, objects_by_name = extracted[(begin, finish)]
             chosen = ([m for group in by_name.values() for m in group] if name is None
@@ -9397,13 +9415,17 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     # une réponse juste.
     directives_done = c_directives_only_source(student_source, compiler, std, case_dir, ext)
     extraction = blank_code(directives_done if directives_done is not None else student_source)
-    obj_list = cpp_object_api(extraction) if ext == "cpp" else []
+    # Bornes de la hiérarchie et des recherches de nom : UN budget pour toute la soumission,
+    # premier niveau et espaces de noms importés (cf. cpp_check_hierarchy).
+    budget = {}
+    obj_list = cpp_object_api(extraction, budget) if ext == "cpp" else []
     method_list = c_signatures(extraction, cpp=(ext == "cpp"))
     scopes = {}
     if ext == "cpp":
         # Fonctions et classes d'un espace de noms amenées au premier niveau par `using` (cf.
         # cpp_namespace_imports) : relayées sous le nom que le harnais écrit.
-        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list)
+        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list,
+                                                             budget)
         method_list = method_list + ns_methods
         obj_list = obj_list + ns_objects
     check_relayed_params(method_list, obj_list)
