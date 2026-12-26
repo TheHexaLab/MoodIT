@@ -5333,13 +5333,17 @@ def cpp_base_list(clause, is_struct, with_virtual=False):
 # recherches, qui fuyaient tour après tour (DAG dense : 5 s par cas pour 60 Ko ; chaîne de
 # qualificatifs : 1 s ; revue #246). Un exercice de cours a quelques classes et quelques bases ;
 # sous ces bornes, la pire forme mesurée (DAG dense, bases virtuelles, arbre privé, noms déclarés
-# par paires de classes, 100 000 caractères) reste sous 0,5 s et 50 Mo.
+# par paires de classes, 100 000 caractères) reste sous 0,5 s et 50 Mo, avec MAX_DECLARER_SETS
+# qui borne le nombre de jeux de déclarants (la structure seule ne le borne pas).
 MAX_BASED_CLASSES = 64
 MAX_BASE_EDGES = 256
 MAX_DIRECT_BASES = 16
 # Au plus autant de mots dans le nom qualifié d'un `using X::Y::nom;` relayé : au-delà, il ne
 # relaie rien (un code réel en écrit deux ou trois).
 MAX_QUALIFIER_WORDS = 8
+# Au plus autant de jeux distincts de classes déclarantes (un nom déclaré par plusieurs classes)
+# recherchés par extraction : au-delà, le nom est tenu pour ambigu (cpp_subobjects).
+MAX_DECLARER_SETS = 256
 
 
 def cpp_check_hierarchy(all_bases):
@@ -5348,7 +5352,7 @@ def cpp_check_hierarchy(all_bases):
     une classe à plus de MAX_DIRECT_BASES bases directes. PURE (testée).
 
     `all_bases` : classe → [(base, virtuelle)], bases du code soumis seulement, sans doublon. Ces
-    bornes bornent à elles seules tout le travail des recherches de nom (cpp_name_origins,
+    bornes bornent, avec MAX_DECLARER_SETS (nombre de jeux de déclarants), le travail des recherches de nom (cpp_name_origins,
     cpp_resolve_usings, cpp_class_qualifier_chain, cpp_drop_ambiguous) : chaque recherche ne
     parcourt que les classes de la hiérarchie, au plus une fois chacune par jeu de déclarants."""
     based = {klass: found for klass, found in all_bases.items() if found}
@@ -5438,6 +5442,14 @@ def cpp_subobjects(klass, declarers, all_bases, state):
     et les 7 000 méthodes d'une même base ne font qu'une recherche (revue #246)."""
     entry = state["by_set"].get(declarers)
     if entry is None:
+        if len(declarers) > 1:
+            # Chaque jeu de déclarants reparcourt la hiérarchie : la borne structurelle ne limite
+            # pas leur NOMBRE (3 400 noms déclarés chacun par trois classes distinctes : 1 s et
+            # 100 Mo par cas, revue #246). Au-delà de MAX_DECLARER_SETS jeux à plusieurs
+            # déclarants, le nom est tenu pour ambigu (non relayé) : un exercice en a quelques-uns.
+            state["sets"] = state.get("sets", 0) + 1
+            if state["sets"] > MAX_DECLARER_SETS:
+                return None
         # Classes d'où un déclarant est ATTEIGNABLE (lui-même, ou une base à toute profondeur) :
         # remontée des dérivées, une fois par jeu. Une base hors de cet ensemble n'apporte rien.
         reaching, queue = set(declarers), collections.deque(declarers)

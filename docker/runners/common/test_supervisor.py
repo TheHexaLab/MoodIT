@@ -22,6 +22,8 @@ import stat
 import sys
 import tempfile
 import inspect
+import itertools
+import string
 import io
 import unittest
 import types
@@ -3512,6 +3514,49 @@ class CoverageCppRound62Test(unittest.TestCase):
                                  300, 2700)
             self.assertLess(ratio, 3.0, "recherche de nom non linéaire (rapport %.1f)" % ratio)
 
+
+    @staticmethod
+    def _distinct_triples(names):
+        # Revue #246 (63e tour) : sous les bornes structurelles, chaque nom est déclaré par un
+        # Ua et deux racines distinctes — un JEU de déclarants différent par nom.
+        letters = string.ascii_letters
+        def ident(i):
+            out, i = "", i + 52
+            while i:
+                out, i = letters[i % 52] + out, i // 52
+            return out
+        roots = ["R%d" % i for i in range(61)]
+        pubs = ["U%d" % i for i in range(15)]
+        decl = {c: [] for c in roots + pubs}
+        combos = itertools.product(range(15), itertools.combinations(range(61), 2))
+        for i, (a, rs) in zip(range(names), combos):
+            decl[pubs[a]].append("int %s();" % ident(i))
+            for r in rs:
+                decl[roots[r]].append("int %s();" % ident(i))
+        parts = ["struct %s{%s};\n" % (c, "".join(decl[c])) for c in roots + pubs]
+        parts.append("class M1:%s{};\n" % ",".join("virtual " + r for r in roots[:16]))
+        for m in range(2, 5):
+            bases = ["M%d" % (m - 1)] + roots[16 + 15 * (m - 2):31 + 15 * (m - 2)]
+            parts.append("class M%d:%s{};\n" % (m, ",".join("virtual " + b for b in bases)))
+        chain = ["M4"]
+        for c in range(58):
+            parts.append("class C%d:%s{};\n" % (c, ",".join("virtual " + b for b in chain[-3:])))
+            chain.append("C%d" % c)
+        parts.append("struct D:%s{int z();};\n" % ",".join(pubs + [chain[-1]]))
+        return "".join(parts)
+
+    def test_declarer_sets_are_bounded(self):
+        src = self._distinct_triples(3400)
+        self.assertLess(len(src), 100_000)
+        elapsed, peak = self._cost(src)
+        self.assertLess(elapsed, 2)
+        self.assertLess(peak, 50_000_000)
+        # Sans la borne sur le nombre de jeux, chaque nom reparcourt la hiérarchie (≈ 95 Mo).
+        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 10 ** 9):
+            self.assertGreater(self._cost(src)[1], 50_000_000)
+        # Le résultat reste juste : chaque nom est ambigu, seul `z` est relayé sur D.
+        self.assertEqual(self._api(src)["D"], [("z", [])])
+        self.assertEqual(self._api(self._distinct_triples(40))["D"], [("z", [])])
 
 class Review24Test(unittest.TestCase):
     """Champs lus sur la source nettoyee, `pub` Rust, import serveur aliase, classe Java de
