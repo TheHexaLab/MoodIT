@@ -984,6 +984,32 @@ class RpcGradingIntegrationTest {
                     int k() { return 4; }
                 };
                 """, "return x;", "return x + 1;");
+        // A base AMBIGUË de C (deux sous-objets, par X et par Y) : `using B::A::f;` comme
+        // `using A::f;` ne compile pas tel quel côté serveur s'il relaie `f(int)` — « 'A' is an
+        // ambiguous base of 'C' », 0 sur une réponse juste (revue #246, 62e tour). Rien n'est
+        // relayé, et le harnais qui n'appelle que `k` est noté.
+        for (String using : new String[] {"using B::A::f;", "using A::f;"}) {
+            gradedThenWrong("C++", "C c; return c.k() == 4;", """
+                    struct A { int f(int x) { return x; } };
+                    struct X : A {};
+                    struct Y : A {};
+                    struct B : X, Y { int f() { return 0; } };
+                    struct C : B {
+                        %s
+                        int k() { return 4; }
+                    };
+                    """.formatted(using), "return 4;", "return 5;");
+        }
+        // Classe imbriquée homonyme : dans `B`, `A` nomme `B::A`, pas la base ; ses `f` à elle
+        // étaient relayés à tort. Rien n'est relayé (revue #246, 62e tour).
+        gradedThenWrong("C++", "C c; return c.k() == 4;", """
+                struct A { int f(int x) { return x; } };
+                struct B : A { struct A { int f() { return 1; } }; };
+                struct C : B, B::A {
+                    using B::A::f;
+                    int k() { return 4; }
+                };
+                """, "return 4;", "return 5;");
     }
 
     @Test

@@ -3133,12 +3133,12 @@ class CoverageCppRound60Test(unittest.TestCase):
                 for name, _ctors, methods in supervisor.cpp_object_api(src)}
 
     @staticmethod
-    def _virtual_fan(virtuals, classes=1):
+    def _virtual_fan(virtuals, classes=1, roots=60):
         # Z0..Z59 ; O0..O7 : Z0..Z59 avec f ; V0..Vn : O0..O7 ; P avec f ; Yk : P, virtual V…
         # avec g. C++ valide : `f` est ambigu sur Yk (P::f et les Oi::f), `g` seul est relayé.
-        zs = ", ".join("Z%d" % z for z in range(60))
+        zs = ", ".join("Z%d" % z for z in range(roots))
         os_ = ", ".join("O%d" % o for o in range(8))
-        parts = ["struct Z%d {};" % z for z in range(60)]
+        parts = ["struct Z%d {};" % z for z in range(roots)]
         parts += ["struct O%d : %s { int f(); };" % (o, zs) for o in range(8)]
         parts += ["class V%d : %s { };" % (v, os_) for v in range(virtuals)]
         parts.append("struct P { int f(); };")
@@ -3149,17 +3149,19 @@ class CoverageCppRound60Test(unittest.TestCase):
     # 1. Bornes de la recherche de nom vérifiées pendant l'accumulation, bases virtuelles une
     #    fois par classe : 297 s par cas pour 91 Ko avant.
     def test_many_virtual_bases_lookup_is_bounded(self):
-        def prepare(size):
-            return (supervisor.blank_code(self._virtual_fan(size)),)
-        # Mesuré : environ 1 ; plus de 100 avant (domination quadratique dans les sous-objets,
-        # chaque comparaison refaisant un parcours des bases).
-        ratio = growth_ratio(supervisor.cpp_object_api, prepare, 7, 63)
-        self.assertLess(ratio, 4, "recherche de nom quadratique (rapport %.1f)" % ratio)
+        # La forme du 60e tour (60 bases directes par classe, 100 dérivées à 64 bases) est
+        # désormais refusée d'emblée par la borne structurelle (revue #246, 62e tour).
         started = time.perf_counter()
-        api = self._api(supervisor.blank_code(self._virtual_fan(63, 100)))
-        self.assertLess(time.perf_counter() - started, 10)
+        with self.assertRaises(supervisor.SubmissionRefused) as caught:
+            supervisor.cpp_object_api(supervisor.blank_code(self._virtual_fan(63, 100)))
+        self.assertLess(time.perf_counter() - started, 2)
+        self.assertIn("bases directes", str(caught.exception))
+        # Sous la borne : 15 bases virtuelles par dérivée, 4 dérivées (232 liens), résultat juste.
+        started = time.perf_counter()
+        api = self._api(supervisor.blank_code(self._virtual_fan(15, 4, roots=6)))
+        self.assertLess(time.perf_counter() - started, 2)
         self.assertEqual(api["Y0"], [("g", [])])
-        self.assertEqual(api["Y99"], [("g", [])])
+        self.assertEqual(api["Y3"], [("g", [])])
         # La domination reste juste, bases virtuelles mémoïsées comprises : B::f domine A::f.
         bases = {"D": [("B", False), ("C", False)], "B": [("A", True)], "C": [("A", True)]}
         memo = {}
@@ -3173,7 +3175,7 @@ class CoverageCppRound60Test(unittest.TestCase):
         sigs = [t for n in (5, 6) for t in itertools.product(["int", "long", "double"], repeat=n)]
         src = ("struct A {" + self.NL
                + "".join("int f(%s){return 0;}" % ",".join(t) + self.NL for t in sigs) + "};"
-               + self.NL + "".join("struct C%d:A{using A::f;};" % k + self.NL for k in range(100)))
+               + self.NL + "".join("struct C%d:A{using A::f;};" % k + self.NL for k in range(60)))
         with self.assertRaises(supervisor.SubmissionRefused) as refused:
             supervisor.cpp_object_api(supervisor.blank_code(src))
         self.assertIn("trop étendue", str(refused.exception))
@@ -3196,9 +3198,10 @@ class CoverageCppRound60Test(unittest.TestCase):
             lines = ["struct C%d : C%d { using C%d::f; };" % (k, k - 1, k - 1)
                      for k in range(size, 0, -1)]
             return self.NL.join(lines + ["struct C0 { int f() { return 1; } };", ""])
+        # 1 200 classes dérivées : refusées d'emblée par la borne structurelle (62e tour).
         with self.assertRaises(supervisor.SubmissionRefused) as refused:
             supervisor.cpp_object_api(supervisor.blank_code(chain(1200)))
-        self.assertIn("trop profonde", str(refused.exception))
+        self.assertIn("1200 classes avec des bases", str(refused.exception))
         # Chaîne courte écrite à l'envers : `f` remonte jusqu'à la dernière dérivée.
         api = self._api(supervisor.blank_code(chain(30)))
         self.assertEqual(api["C30"], [("f", [])])
@@ -3262,42 +3265,44 @@ class CoverageCppRound61Test(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        self.assertIn("classes de base", str(caught.exception))
-        self.assertIn("« D »", str(caught.exception))
+        # Refusé par la borne structurelle (62e tour) : 1 023 classes à bases sur 64.
+        self.assertIn("Hiérarchie de classes trop étendue", str(caught.exception))
+        self.assertIn("classes avec des bases (au plus 64)", str(caught.exception))
         self.assertLess(peak, 60_000_000)
 
     # 2. Sous la borne d'ascendance : les branches qui ne déclarent pas le nom sont sautées, le
     #    coût suit la taille du code (pas noms × classes) et les méthodes de T restent héritées.
     def test_private_tree_lookup_is_linear(self):
-        api = self._api(self._tree_source(4000, 255))
+        # 127 nœuds : 63 classes à bases, sous la borne structurelle (62e tour).
+        api = self._api(self._tree_source(4000, 127))
         self.assertEqual(len(api["D"]), 4001)
         tracemalloc.start()
         try:
-            supervisor.cpp_object_api(supervisor.blank_code(self._tree_source(4000, 255)))
+            supervisor.cpp_object_api(supervisor.blank_code(self._tree_source(4000, 127)))
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         self.assertLess(peak, 60_000_000)
 
         def prepare(n):
-            return (supervisor.blank_code(self._tree_source(n, max(1, n // 20))),)
+            return (supervisor.blank_code(self._tree_source(n, min(127, max(1, n // 20)))),)
 
         # Avant le correctif : environ 9 (noms et classes grandissent ensemble).
         self.assertLess(growth_ratio(supervisor.cpp_object_api, prepare, 500, 4500), 3.0)
 
-    # 3. Budget de travail partagé entre les recherches : au-delà, refus explicite.
+    # 3. Bases nombreuses (le budget de travail compté au fil des recherches est remplacé par la
+    #    borne structurelle, 62e tour) : sous la borne, `a0` est ambigu (T direct et par les X),
+    #    rien n'est relayé faussement ; au-delà de 16 bases directes, refus explicite.
     def test_total_lookup_work_is_bounded(self):
         lines = ["struct T {"] + ["int a%d();" % i for i in range(50)] + ["};"]
-        lines += ["class X%d : T {};" % k for k in range(20)]
-        lines.append("struct D : T, " + ",".join("X%d" % k for k in range(20)) + " { int z(); };")
-        src = supervisor.blank_code(self.NL.join(lines + [""]))
-        with unittest.mock.patch.object(supervisor, "MAX_LOOKUP_WORK", 200):
-            with self.assertRaises(supervisor.SubmissionRefused) as caught:
-                supervisor.cpp_object_api(src)
-        self.assertIn("Hiérarchie trop étendue", str(caught.exception))
-        # Sous le budget par défaut, la même forme passe : `a0` est ambigu (T direct et par les
-        # X), rien n'est relayé faussement.
+        lines += ["class X%d : T {};" % k for k in range(15)]
+        lines.append("struct D : T, " + ",".join("X%d" % k for k in range(15)) + " { int z(); };")
         self.assertEqual(self._api(self.NL.join(lines + [""]))["D"], [("z", [])])
+        wide = self.NL.join(lines + [""]).replace("X14 {", "X14, X15 {").replace(
+            "class X0 :", "class X15 : T {};" + self.NL + "class X0 :")
+        with self.assertRaises(supervisor.SubmissionRefused) as caught:
+            supervisor.cpp_object_api(supervisor.blank_code(wide))
+        self.assertIn("« D » a 17 bases directes (au plus 16)", str(caught.exception))
 
     # 4. `using B::A::f;` : A, base de B, nommée par le nom de classe injecté — relayé, comme
     #    g++ l'accepte ; un préfixe qui n'est pas une classe dont A est un ancêtre ne relaie rien.
@@ -3326,6 +3331,186 @@ class CoverageCppRound61Test(unittest.TestCase):
         self.assertTrue(chain(["A", "A"], apis, bases))
         self.assertFalse(chain(["A", "B"], apis, bases))
         self.assertFalse(chain(["geo", "A"], apis, bases))
+
+
+class CoverageCppRound62Test(unittest.TestCase):
+    """Revue #246, 62e tour (C++) : borne STRUCTURELLE de la hiérarchie vérifiée une fois avant
+    toute recherche de nom (au lieu de budgets comptés au fil de l'eau), base désignée ambiguë,
+    classe imbriquée homonyme d'une base."""
+
+    NL = chr(10)
+
+    def _api(self, src):
+        return {name: [(m[1], m[2]) for m in methods]
+                for name, _ctors, methods in supervisor.cpp_object_api(supervisor.blank_code(src))}
+
+    @staticmethod
+    def _dense(methods, levels, width, virtual=False):
+        # `struct T` à `methods` méthodes ; `levels` niveaux de `width` classes, chacune à bases
+        # (privées) T et tout le niveau précédent ; X sur le dernier niveau ; `struct D : T, X`.
+        v = "virtual " if virtual else ""
+        lines = ["struct T {"] + ["int f%d();" % i for i in range(methods)] + ["};"]
+        prev = []
+        for level in range(levels):
+            cur = ["L%dW%d" % (level, w) for w in range(width)]
+            lines += ["class %s : %s {};" % (c, ", ".join(v + b for b in ["T"] + prev)) for c in cur]
+            prev = cur
+        lines.append("class X : %s {};" % ", ".join(v + b for b in prev))
+        lines.append("struct D : %sT, X { int z(); };" % v)
+        return chr(10).join(lines + [""])
+
+    @staticmethod
+    def _roots_pairs(names):
+        # D : P0..P15 ; Pa : G0..G3 (privées) ; Gi : B0..B7 ; Bk : 16 racines R. Chaque nom est
+        # déclaré par un Pa et par une racine : jusqu'à 2 048 jeux de déclarants distincts, chacun
+        # parcourant la hiérarchie au-dessus de sa racine (240 liens de base).
+        roots, ps = ["R%d" % j for j in range(128)], ["P%d" % a for a in range(16)]
+        dp, dr = {p: [] for p in ps}, {r: [] for r in roots}
+        for i in range(names):
+            k = i % 2048
+            dp[ps[k % 16]].append("int g%d();" % i)
+            dr[roots[k // 16]].append("int g%d();" % i)
+        lines = ["struct %s{%s};" % (r, "".join(dr[r])) for r in roots]
+        lines += ["struct B%d:%s{};" % (b, ",".join(roots[16 * b:16 * b + 16])) for b in range(8)]
+        lines += ["class G%d:%s{};" % (x, ",".join("B%d" % b for b in range(8))) for x in range(4)]
+        lines += ["struct %s:%s{%s};" % (q, ",".join("G%d" % x for x in range(4)), "".join(dp[q]))
+                  for q in ps]
+        lines.append("struct D:%s{int z();};" % ",".join(ps))
+        return chr(10).join(lines + [""])
+
+    def _cost(self, src):
+        # (durée, pic mémoire) d'une extraction, refus compris : durée mesurée sans tracemalloc
+        # (qui la multiplie), pic mesuré par une seconde extraction.
+        src = supervisor.blank_code(src)
+        supervisor._closings(src)
+
+        def run():
+            try:
+                supervisor.cpp_object_api(src)
+            except supervisor.SubmissionRefused:
+                pass
+        started = time.perf_counter()
+        run()
+        elapsed = time.perf_counter() - started
+        tracemalloc.start()
+        try:
+            run()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        return elapsed, peak
+
+    # 1. `using A::f;` / `using B::A::f;` sur une base A AMBIGUË (deux sous-objets) : rien relayé.
+    def test_using_of_an_ambiguous_base_relays_nothing(self):
+        for using in ("using B::A::f;", "using A::f;"):
+            src = self.NL.join(["struct A { int f(int x) { return x; } };",
+                                "struct X : A {};", "struct Y : A {};",
+                                "struct B : X, Y { int f() { return 0; } };",
+                                "struct C : B {", "    " + using, "    int k() { return 4; }",
+                                "};", ""])
+            # Relayé, `f(int)` faisait refuser le serveur : « 'A' is an ambiguous base of 'C' ».
+            self.assertEqual(self._api(src)["C"], [("k", [])], using)
+        # Base VIRTUELLE par les deux chemins : un seul sous-objet, `f(int)` relayé.
+        virtual = self.NL.join(["struct A { int f(int x) { return x; } };",
+                                "struct X : virtual A {};", "struct Y : virtual A {};",
+                                "struct B : X, Y { int f() { return 0; } };",
+                                "struct C : B {", "    using A::f;", "    int k() { return 4; }",
+                                "};", ""])
+        self.assertEqual(self._api(virtual)["C"], [("k", []), ("f", ["int"])])
+        count = supervisor.cpp_base_subobjects
+        diamond = {"C": [("B", False)], "B": [("X", False), ("Y", False)],
+                   "X": [("A", False)], "Y": [("A", False)]}
+        self.assertEqual(count("C", "A", diamond, {}), 2)
+        self.assertEqual(count("C", "X", diamond, {}), 1)
+        self.assertEqual(count("C", "Z", diamond, {}), 0)
+        shared = {"C": [("B", False)], "B": [("X", False), ("Y", False)],
+                  "X": [("A", True)], "Y": [("A", True)]}
+        self.assertEqual(count("C", "A", shared, {}), 1)
+
+    # 2. Classe imbriquée homonyme d'une base : `B::A` la désigne, elle ; rien n'est relayé.
+    def test_nested_class_named_like_a_base_relays_nothing(self):
+        src = self.NL.join(["struct A { int f(int x) { return x; } };",
+                            "struct B : A { struct A { int f() { return 1; } }; };",
+                            "struct C : B, B::A {", "    using B::A::f;",
+                            "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(src)["C"], [("k", [])])
+        chain = supervisor.cpp_class_qualifier_chain
+        bases = {"B": [("A", False)], "C": [("B", False)]}
+        apis = {"A": None, "B": None, "C": None}
+        self.assertTrue(chain(["C", "B", "A"], apis, bases))
+        self.assertFalse(chain(["C", "B", "A"], apis, bases, nested={"A"}))
+        # Au plus MAX_QUALIFIER_WORDS mots : au-delà, rien n'est relayé (sans parcours).
+        loop = {"B": [("Q", False)], "Q": [("B", False)]}
+        words = supervisor.MAX_QUALIFIER_WORDS
+        self.assertTrue(chain(["B", "Q"] * (words // 2), {"B": None, "Q": None}, loop))
+        self.assertFalse(chain(["B", "Q"] * (words // 2) + ["B"], {"B": None, "Q": None}, loop))
+
+    # 3. Borne structurelle : chacune des trois limites, au plus juste et au-delà.
+    def test_structural_bound_limits(self):
+        check = supervisor.cpp_check_hierarchy
+        n, edges, wide = (supervisor.MAX_BASED_CLASSES, supervisor.MAX_BASE_EDGES,
+                          supervisor.MAX_DIRECT_BASES)
+        check({"C%d" % k: [("A", False)] for k in range(n)})
+        check({"C%d" % k: [("A%d" % b, False) for b in range(wide)] for k in range(edges // wide)})
+        check({"C": [], "D": []})
+        with self.assertRaises(supervisor.SubmissionRefused) as caught:
+            check({"C%d" % k: [("A", False)] for k in range(n + 1)})
+        self.assertIn("65 classes avec des bases (au plus 64)", str(caught.exception))
+        self.assertIn("simplifiez", str(caught.exception).lower())
+        with self.assertRaises(supervisor.SubmissionRefused) as caught:
+            check({"C%d" % k: [("A%d" % b, False) for b in range(wide)]
+                   for k in range(edges // wide + 1)})
+        self.assertIn("272 liens de base en tout (au plus 256)", str(caught.exception))
+        with self.assertRaises(supervisor.SubmissionRefused) as caught:
+            check({"C": [("A%d" % b, True) for b in range(wide + 1)]})
+        self.assertIn("« C » a 17 bases directes (au plus 16)", str(caught.exception))
+        # Seules les bases du code soumis comptent : `std::vector` et une base répétée, non.
+        src = self.NL.join(["struct A { int a() { return 1; } };",
+                            "struct C : A, A, std::vector<int> { int k() { return 4; } };", ""])
+        self.assertEqual(self._api(src)["C"], [("k", []), ("a", [])])
+
+    # 4. Formes hostiles du 62e tour : DAG dense (5 s par cas pour 60 Ko avant) et chaîne de
+    #    qualificatifs (1 s) refusés d'emblée, sans mémoire.
+    def test_hostile_hierarchies_are_refused_cheaply(self):
+        dense = self._dense(700, 4, 63)
+        qual = "".join("class Q%d:B{};" % i + self.NL for i in range(2000))
+        qual += ("class B:" + ",".join("Q%d" % i for i in range(2000)) + "{public:int f();};"
+                 + self.NL + "struct C:B{using B" + "::Q0::B" * 7000 + "::f;int k();};" + self.NL)
+        for src in (dense, qual):
+            self.assertLess(len(src), 100_000)
+            with self.assertRaises(supervisor.SubmissionRefused) as caught:
+                supervisor.cpp_object_api(supervisor.blank_code(src))
+            self.assertIn("Hiérarchie de classes trop étendue", str(caught.exception))
+            elapsed, peak = self._cost(src)
+            # Mesuré : 0,05 s et 4 Mo (5,2 s et 85 Mo, 1,3 s avant).
+            self.assertLess(elapsed, 2)
+            self.assertLess(peak, 50_000_000)
+
+    # 5. Pires formes SOUS la borne, à ~100 000 caractères : mesurées sous 0,35 s et 30 Mo
+    #    (DAG dense de 30 classes à 240 liens, virtuel ou non ; DAG profond de 20 niveaux ; arbre
+    #    privé de 127 nœuds ; noms déclarés par 2 048 paires de classes distinctes).
+    def test_worst_forms_under_the_bound_are_cheap(self):
+        forms = {"dense": self._dense(6900, 2, 14), "dense virtuel": self._dense(6900, 2, 14, True),
+                 "profond": self._dense(6900, 20, 3, True),
+                 "arbre privé": CoverageCppRound61Test._tree_source(6900, 127),
+                 "paires": self._roots_pairs(4000)}
+        for label, src in forms.items():
+            self.assertLess(len(src), 110_000, label)
+            elapsed, peak = self._cost(src)
+            # Marge pour une machine chargée : mesuré sous 0,35 s.
+            self.assertLess(elapsed, 2, label)
+            self.assertLess(peak, 50_000_000, label)
+        # Résultats justes : `f0` est ambigu sur D (T direct et par X), rien n'est relayé ; chaque
+        # `g` est ambigu (Pa et la racine par les autres P), seul `z` reste.
+        self.assertEqual(self._api(self._dense(5, 2, 3))["D"], [("z", [])])
+        self.assertEqual(self._api(self._roots_pairs(50))["D"], [("z", [])])
+        # Coût linéaire en nombre de noms, hiérarchie fixe (mémo par JEU de déclarants : les
+        # 7 000 méthodes de T ne font qu'une recherche).
+        for build in (lambda n: self._dense(n, 2, 14, True), self._roots_pairs):
+            ratio = growth_ratio(supervisor.cpp_object_api,
+                                 lambda n, build=build: (supervisor.blank_code(build(n)),),
+                                 300, 2700)
+            self.assertLess(ratio, 3.0, "recherche de nom non linéaire (rapport %.1f)" % ratio)
 
 
 class Review24Test(unittest.TestCase):
