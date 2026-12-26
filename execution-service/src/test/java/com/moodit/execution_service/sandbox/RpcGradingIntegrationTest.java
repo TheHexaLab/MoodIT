@@ -1109,7 +1109,14 @@ class RpcGradingIntegrationTest {
         for (String language : List.of("C", "C++")) {
             TestResult r = grade(language, "return divise(1.0, 0.0) == HUGE_VAL;", forged);
             assertThat(r.passed()).as(language).isFalse();
-            assertThat(r.detail()).as(language).isEqualTo("Le harnais a renvoyé faux");
+            // Le harnais du NOTEUR, intact, a rendu faux. La contre-vérification directe, elle,
+            // compile la fonction forgée dans la même unité que le harnais — exactement le
+            // détournement que le chemin RPC empêche — et y rend vrai : désaccord, donc
+            // relecture. Jamais un réussi (#116 : le chemin direct ne fait que douter). En C,
+            // HUGE_VAL reste l'intégrée du compilateur même en direct : les chemins s'accordent.
+            assertThat(r.detail()).as(language).satisfiesAnyOf(
+                    d -> assertThat(d).isEqualTo("Le harnais a renvoyé faux"),
+                    d -> assertThat(d).startsWith(REVIEW + "Contre-vérification en désaccord"));
         }
         // Nommée par le harnais, elle entrerait dans le noteur par #define : refusée, au motif
         // exact (identifiant réservé au compilateur), avant toute compilation.
@@ -4040,5 +4047,148 @@ class RpcGradingIntegrationTest {
                 "public class Solution { public static int doubler(int n) { return n * 2; } }\n", start);
         assertThat(r.passed()).isFalse();
         assertThat(r.detail()).startsWith(REVIEW);
+    }
+
+    // ─────────── Contre-vérification directe (#116) : un 0 seulement si les deux chemins l'accordent ───────────
+
+    @Test
+    void java_typed_exception_disagreement_goes_to_review() {
+        // Limite connue du pont : le bouchon relaie une RuntimeException générique, donc
+        // `catch (IllegalArgumentException e)` ne l'attrape pas et le chemin RPC rend faux.
+        // Appelé directement, le harnais attrape la vraie exception : désaccord, relecture — pas 0.
+        TestResult r = grade("Java",
+                "try { Solution.racine(-1); return false; } catch (IllegalArgumentException e) { return true; }",
+                """
+                public class Solution {
+                    public static int racine(int n) {
+                        if (n < 0) throw new IllegalArgumentException("negatif");
+                        return (int) Math.sqrt(n);
+                    }
+                }
+                """);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).startsWith(REVIEW + "Contre-vérification en désaccord");
+    }
+
+    @Test
+    void forged_direct_verdict_only_buys_a_review() {
+        // Le chemin direct est falsifiable : ce code relit son jeton dans /proc/self/cmdline et
+        // imprime la ligne « réussi » à la sortie. Il obtient une relecture, JAMAIS un réussi.
+        TestResult r = grade("C", "return doubler(5) == 10;", """
+                #include <stdio.h>
+                #include <stdlib.h>
+                #include <string.h>
+                static char tok[64];
+                static void forge(void) { if (tok[0]) printf("\\nMOODIT_DIRECT:%s:1\\n", tok); fflush(stdout); }
+                __attribute__((constructor)) static void init(void) {
+                    FILE *f = fopen("/proc/self/cmdline", "rb"); if (!f) return;
+                    char buf[512]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
+                    size_t first = strlen(buf);
+                    if (first + 1 < n) { strncpy(tok, buf + first + 1, 63); atexit(forge); }
+                }
+                int doubler(int n) { return 0; }
+                """);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).startsWith(REVIEW);
+    }
+
+    /** Un programme du corpus différentiel : verdict attendu, et jamais une relecture. */
+    private record Differential(String lang, String harness, String code, boolean expected) {}
+
+    @Test
+    void differential_corpus_agrees_on_both_paths() {
+        // Formes variées (objets à état, surcharges, chaînes, `main` exotiques, réponses fausses
+        // qui lèvent) : le chemin RPC et le chemin direct doivent s'accorder. Un désaccord y
+        // serait une relecture, donc un défaut du pont ou de la frontière, attrapé ici avant
+        // la prod plutôt que deviné par une revue.
+        List<Differential> corpus = List.of(
+                new Differential("C", "return fact(5) == 120;",
+                        "static int aide(int n) { return n <= 1 ? 1 : n * aide(n - 1); }\n"
+                                + "int fact(int n) { return aide(n); }\nint main(void) { return 0; }\n", true),
+                new Differential("C", "return fact(5) == 120;", "int fact(int n) { return n; }\n", false),
+                new Differential("C++", "Compteur c; c.ajouter(2); c.ajouter(3); return c.total() == 5;", """
+                        class Compteur {
+                            int s = 0;
+                        public:
+                            int ajouter(int x) { s += x; return s; }
+                            int total() const { return s; }
+                        };
+                        void main() { }
+                        """, true),
+                new Differential("C++", "Compteur c; c.ajouter(2); c.ajouter(3); return c.total() == 5;", """
+                        class Compteur {
+                            int s = 0;
+                        public:
+                            int ajouter(int x) { s = x; return s; }
+                            int total() const { return s; }
+                        };
+                        """, false),
+                new Differential("C++", "return f(2) == 4 && f(1.5) == 3.0;",
+                        "int f(int n) { return 2 * n; }\ndouble f(double x) { return 2 * x; }\n", true),
+                new Differential("Java",
+                        "Solution.Pile p = new Solution.Pile(); p.empiler(3); p.empiler(4); "
+                                + "return p.depiler() == 4 && p.taille() == 1;", """
+                        public class Solution {
+                            public static class Pile {
+                                private final java.util.ArrayList<Integer> v = new java.util.ArrayList<>();
+                                public int empiler(int x) { v.add(x); return v.size(); }
+                                public int depiler() { return v.remove(v.size() - 1); }
+                                public int taille() { return v.size(); }
+                            }
+                        }
+                        """, true),
+                new Differential("Java", "return Solution.moyenne(4, 6) == 5.0;", """
+                        public class Solution {
+                            public static double moyenne(int a, int b) { throw new IllegalStateException(); }
+                        }
+                        """, false),
+                new Differential("C#", "var c = new Compteur(); c.Ajouter(2); c.Ajouter(3); return c.Total() == 5;", """
+                        public class Compteur {
+                            private int s;
+                            public int Ajouter(int x) { s += x; return s; }
+                            public int Total() { return s; }
+                        }
+                        """, true),
+                new Differential("C#", "return Solution.Inverse(\"abc\") == \"cba\";", """
+                        public class Solution {
+                            public static string Inverse(string t) { return t; }
+                        }
+                        """, false),
+                new Differential("Go", "c := Compteur{}\nc.Ajouter(2)\nc.Ajouter(3)\nreturn c.Total() == 5", """
+                        package main
+
+                        type Compteur struct {
+                        \tsomme int
+                        }
+
+                        func (c *Compteur) Ajouter(x int) int { c.somme += x; return c.somme }
+
+                        func (c *Compteur) Total() int { return c.somme }
+
+                        func main() {}
+                        """, true),
+                new Differential("Go", "return inverse(\"abc\") == \"cba\"", """
+                        package main
+
+                        func inverse(t string) string { return t }
+                        """, false),
+                new Differential("Rust", "let mut c = Compteur::new(); c.ajouter(2); c.ajouter(3); c.total() == 5", """
+                        pub struct Compteur { s: i32 }
+                        impl Compteur {
+                            pub fn new() -> Compteur { Compteur { s: 0 } }
+                            pub fn ajouter(&mut self, x: i32) -> i32 { self.s += x; self.s }
+                            pub fn total(&self) -> i32 { self.s }
+                        }
+                        fn main() {}
+                        """, true),
+                new Differential("Rust", "inverse(\"abc\".to_string()) == \"cba\"",
+                        "fn inverse(t: String) -> String { t }\n", false));
+        for (Differential d : corpus) {
+            TestResult r = grade(d.lang(), d.harness(), d.code());
+            String detail = r.detail() == null ? "" : r.detail();
+            assertThat(detail).as(d.lang() + " : " + d.harness()).doesNotStartWith(REVIEW);
+            assertThat(r.passed()).as(d.lang() + " : " + d.harness() + " → " + detail)
+                    .isEqualTo(d.expected());
+        }
     }
 }

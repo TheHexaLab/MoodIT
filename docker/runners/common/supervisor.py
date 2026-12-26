@@ -4198,6 +4198,15 @@ def go_pointer_methods(source):
             for star, receiver, ident, _, _ in go_methods(source) if star}
 
 
+def go_merged_capture_fields(api_source, student_source):
+    """Champs capturables : ceux du CODE SOUMIS d'abord (un champ ajouté par l'étudiant survit
+    entre deux appels), ceux de l'API pour un type qu'il ne déclare pas en structure (alias).
+    FONCTION PURE (testée)."""
+    merged = dict(go_capture_fields(api_source)) if api_source != student_source else {}
+    merged.update(go_capture_fields(student_source))
+    return merged
+
+
 def go_capture_fields(source):
     """Champs CAPTURABLES → {type: [(champ, type)]}. FONCTION PURE (testée).
 
@@ -9934,7 +9943,9 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     # Disposition des structures lue dans le CODE SOUMIS, pas dans l'API : un littéral Go accepte
     # un sous-ensemble des champs, donc le serveur compile même si l'étudiant en ajoute — mais
     # l'objet, reconstruit à chaque appel depuis les champs capturés, perdait les siens (0 faux).
-    field_list = go_capture_fields(student_extraction)
+    # Un type que le code soumis ne déclare pas en structure (alias `type Point = Base`) garde la
+    # disposition de l'API : sans elle, `Point{X: 1}` ne compilait plus dans le noteur.
+    field_list = go_merged_capture_fields(extraction, student_extraction)
     harness = harness_rpc_body(case_dir) or ""
     # Avant « Aucune fonction exploitable » : une pile sans constructeur est souvent le seul type
     # du code soumis, et ce message-là ne disait pas quoi écrire.
@@ -10061,6 +10072,279 @@ def substitute_placeholders(case_dir, mapping):
                     f.write(content)
 
 
+# ──────────── CONTRE-VÉRIFICATION DIRECTE : un 0 n'est mis que si deux chemins l'accordent ────────────
+#
+# Le chemin RPC appelle le code soumis par un PONT (bouchons, transport des valeurs, objets à
+# poignée ou reconstruits depuis leurs champs). Un défaut du pont fait tourner le harnais sur une
+# valeur déformée : il rend faux, et le 0 a l'air légitime (champ Go ajouté perdu entre deux
+# appels, revue #246). La relecture ne le rattrapait pas : le harnais avait tourné.
+#
+# D'où un SECOND chemin, sans pont : sur un cas RÉEL en échec (jamais un canari, jamais un cas
+# interrompu), le harnais est recompilé AVEC le code soumis, comme avant #116, et appelé
+# directement. S'il rend vrai, ou s'il ne compile pas alors que le chemin RPC a tourné, les deux
+# chemins sont en désaccord : le cas va à l'enseignant (cause « revoir ») au lieu d'un 0. Même
+# règle pour la frontière : un code qui ne compile pas SEUL n'est noté 0 que s'il ne compile pas
+# non plus avec le harnais (le `void main()` C++ y aurait été rattrapé sans qu'on le prévoie).
+#
+# Ce chemin est FALSIFIABLE (le harnais y est dans le processus étudiant) et ne sert donc
+# qu'à DOUTER : son « vrai » ne fait jamais réussir un cas, il l'envoie en relecture. Un code
+# soumis qui le forge n'obtient que ce qu'il obtient déjà en ne fournissant pas l'API de l'énoncé.
+# Il voit en revanche le harnais de CE cas, après son verdict RPC : aucune sortie de ce chemin ne
+# remonte à l'étudiant (seul le diagnostic de compilation va à l'enseignant), et le seul canal
+# restant est le choix relecture / 0, que l'enseignant voit.
+
+DIRECT_DISAGREES = ("Contre-vérification en désaccord : appelé directement, sans le pont du "
+                    "noteur, le code soumis réussit ce cas — à vérifier par l'enseignant")
+DIRECT_NO_BUILD = ("Contre-vérification impossible : le chemin du noteur a tourné, mais le code "
+                   "soumis ne compile pas avec le harnais appelé directement")
+DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis ne compile pas seul, "
+                          "mais compile avec le harnais appelé directement")
+DIRECT_MARK = "MOODIT_DIRECT:"
+DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
+# Langages notés par le chemin RPC (RUNNERS) qui ont une contre-vérification.
+DIRECT_LANGUAGES = ("c", "cpp", "java", "csharp", "go", "rust")
+
+
+def indent_body(code, prefix="    "):
+    """Corps indenté ligne à ligne (lignes vides laissées vides). PURE."""
+    return "\n".join(prefix + l if l.strip() else l for l in (code or "").splitlines())
+
+
+C_MACRO_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
+
+
+def direct_c_source(student_source, harness, cpp=False):
+    """Programme DIRECT C/C++ : code soumis (main renommé, comme au serveur), en-têtes du
+    harnais APRÈS lui (un en-tête que l'étudiant n'inclut pas ne lui donne rien de plus que
+    seul), harnais, point d'entrée. PURE (testée)."""
+    headers = "".join("#include <%s>\n" % h for h in c_harness_headers(cpp))
+    call = ("int moodit_r = 0;\n    try { moodit_r = moodit_harnais_direct(); } catch (...) "
+            "{ moodit_r = 0; }" if cpp else "int moodit_r = moodit_harnais_direct();")
+    # Macros du code soumis retirées APRÈS lui : comme dans le noteur, le harnais et ses en-têtes
+    # ne les voient pas. Sans cela, `#define return return 1 ||` cassait <stdlib.h> et la
+    # contre-vérification n'aboutissait pas (relecture au lieu du 0 mérité).
+    undefs = "".join("#undef %s\n" % name for name in dict.fromkeys(
+        C_MACRO_DEFINE.findall(blank_code(student_source or ""))) if name != "main")
+    return ("#define main __moodit_student_main\n" + (student_source or "")
+            + "\n#undef main\n" + undefs + headers
+            + "\nstatic int moodit_harnais_direct(void) {\n" + indent_body(harness) + "\n}\n\n"
+            + "int main(int moodit_argc, char **moodit_argv) {\n    " + call + "\n"
+            + "    fflush(stdout);\n"
+            + '    printf("\\n' + DIRECT_MARK + '%s:%d\\n", moodit_argc > 1 ? moodit_argv[1] : "", '
+            + "moodit_r ? 1 : 0);\n    return 0;\n}\n")
+
+
+def direct_java_source(harness):
+    """Classe DIRECTE Java, compilée avec le fichier soumis. Aucun import, comme le noteur
+    (java_grader_source) : le harnais voit les mêmes noms. PURE (testée)."""
+    return ("final class MooditDirect {\n"
+            "    private static boolean mooditHarnais() throws java.lang.Throwable {\n"
+            + indent_body(harness, "        ") + "\n    }\n\n"
+            "    public static void main(java.lang.String[] a) {\n"
+            "        boolean r;\n"
+            "        try { r = mooditHarnais(); } catch (java.lang.Throwable t) { r = false; }\n"
+            "        java.lang.System.out.flush();\n"
+            '        java.lang.System.out.println();\n'
+            '        java.lang.System.out.println("' + DIRECT_MARK + '" + (a.length > 0 ? a[0] : "")'
+            ' + ":" + (r ? 1 : 0));\n'
+            "        java.lang.System.out.flush();\n"
+            "    }\n}\n")
+
+
+def direct_cs_source(student_source, harness, namespaces=()):
+    """Programme DIRECT C# : code soumis, puis la classe directe dans son espace de noms, qui
+    importe ceux du code soumis (comme le serveur, cs_server_source). PURE (testée)."""
+    usings = "".join("using %s;\n" % n for n in namespaces)
+    return ((student_source or "") + "\n\nnamespace MooditDirectNs {\nusing System;\n" + usings
+            + "\npublic static class MooditDirect {\n"
+            "    static bool MooditHarnais() {\n" + indent_body(harness, "        ") + "\n    }\n\n"
+            "    public static int Main(string[] a) {\n"
+            "        bool r;\n"
+            "        try { r = MooditHarnais(); } catch (global::System.Exception) { r = false; }\n"
+            "        global::System.Console.Out.Flush();\n"
+            "        global::System.Console.WriteLine();\n"
+            '        global::System.Console.WriteLine("' + DIRECT_MARK + '" + (a.Length > 0 ? a[0] : "")'
+            ' + ":" + (r ? 1 : 0));\n'
+            "        return 0;\n    }\n}\n}\n")
+
+
+def direct_go_source(harness):
+    """Fichier DIRECT Go, à côté du code soumis au `main` renommé (go_student_without_main).
+    Paquets du harnais importés sous leur nom (GO_HARNESS_PACKAGES), sortie sous alias. PURE
+    (testée)."""
+    return ('package main\n\nimport (\n    "fmt"\n    "math"\n    "strings"\n'
+            '    moodit_os "os"\n)\n\nvar _ = fmt.Sprint\nvar _ = math.Abs\nvar _ = strings.Contains\n\n'
+            "func mooditHarnaisDirect() (r bool) {\n"
+            "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
+            + indent_body(harness) + "\n}\n\n"
+            "func main() {\n    r := mooditHarnaisDirect()\n    tok := \"\"\n"
+            "    if len(moodit_os.Args) > 1 {\n        tok = moodit_os.Args[1]\n    }\n"
+            "    v := 0\n    if r {\n        v = 1\n    }\n"
+            '    fmt.Fprintf(moodit_os.Stdout, "\\n' + DIRECT_MARK + '%s:%d\\n", tok, v)\n}\n')
+
+
+def direct_rust_source(student_source, harness):
+    """Programme DIRECT Rust : code soumis au `main` de premier niveau renommé (rust_without_main),
+    harnais, point d'entrée. PURE (testée)."""
+    return (rust_without_main(student_source)
+            + "\n\n#[allow(dead_code)]\nfn moodit_harnais_direct() -> bool {\n" + indent_body(harness)
+            + "\n}\n\nfn main() {\n"
+            "    ::std::panic::set_hook(::std::boxed::Box::new(|_| {}));\n"
+            "    let moodit_r = ::std::panic::catch_unwind(moodit_harnais_direct).unwrap_or(false);\n"
+            "    let moodit_tok = ::std::env::args().nth(1).unwrap_or_default();\n"
+            "    use ::std::io::Write as _;\n"
+            "    let _ = ::std::io::stdout().flush();\n"
+            '    println!("\\n' + DIRECT_MARK + '{}:{}", moodit_tok, if moodit_r { 1 } else { 0 });\n'
+            "}\n")
+
+
+def direct_verdict(token, stdout_text):
+    """La DERNIÈRE ligne marquée de la sortie directe dit-elle « réussi » ? PURE (testée).
+    Le code soumis peut l'imprimer lui-même : il ne gagne qu'une relecture."""
+    prefix = DIRECT_MARK + token + ":"
+    marked = [l.strip() for l in (stdout_text or "").splitlines() if l.strip().startswith(prefix)]
+    return bool(marked) and marked[-1] == prefix + "1"
+
+
+def submitted_source(language, case_dir):
+    """(nom de fichier, texte) du code soumis d'un cas, tel que le runner RPC le lit."""
+    src = os.path.join(case_dir, "src")
+    found = (None, "")
+    for ident in sorted(os.listdir(src)):
+        fpath = os.path.join(src, ident)
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        if "__MOODIT_HARNAIS__" in text:
+            continue
+        if language in ("c", "cpp") and ident.startswith("solution."):
+            found = (ident, text)
+        elif language == "csharp" and ident == "solution.cs":
+            found = (ident, text)
+        elif language == "rust" and ident == "solution.rs":
+            found = (ident, text)
+        elif language == "go" and ident.endswith(".go") and "_test.go" not in ident:
+            found = (ident, text)
+        elif language == "java" and ident.endswith(".java") and not ident.startswith("Moodit"):
+            found = (ident, text)
+    return found
+
+
+def direct_plan(language, area, student_name, student_source, harness):
+    """Fichiers à écrire et commandes (compilation, exécution) du chemin direct. PURE (testée).
+    → (fichiers {chemin: texte}, cmd de compilation, cwd de compilation, artefact, cmd d'exécution
+    sans le jeton)."""
+    if language in ("c", "cpp"):
+        ext = "cpp" if language == "cpp" else "c"
+        source = os.path.join(area, "direct." + ext)
+        binary = os.path.join(area, "direct_bin")
+        compiler, std = ("g++", "-std=c++20") if language == "cpp" else ("gcc", "-std=gnu17")
+        return ({source: direct_c_source(student_source, harness, language == "cpp")},
+                [compiler, std, "-O1", "-fno-builtin", source, "-o", binary, "-lm"], area, binary,
+                [binary])
+    if language == "rust":
+        source = os.path.join(area, "direct.rs")
+        binary = os.path.join(area, "direct_bin")
+        return ({source: direct_rust_source(student_source, harness)},
+                ["rustc", "-O", "--edition", "2021", source, "-o", binary], area, binary, [binary])
+    if language == "csharp":
+        source = os.path.join(area, "direct.cs")
+        binary = os.path.join(area, "direct.exe")
+        return ({source: direct_cs_source(student_source, harness,
+                                          cs_namespaces(cs_strip_comments(student_source)))},
+                ["mcs", "-main:MooditDirectNs.MooditDirect", "-out:" + binary, source], area,
+                binary, ["mono", binary])
+    if language == "go":
+        return ({os.path.join(area, "go.mod"): "module moodit_direct\n\ngo 1.23\n",
+                 os.path.join(area, "solution.go"): go_student_without_main(student_source),
+                 os.path.join(area, "zz_moodit_direct.go"): direct_go_source(harness)},
+                ["go", "build", "-o", os.path.join(area, "direct_bin"), "."], area,
+                os.path.join(area, "direct_bin"), [os.path.join(area, "direct_bin")])
+    if language == "java":
+        classes = os.path.join(area, "classes")
+        student_file = os.path.join(area, student_name or "Solution.java")
+        direct_file = os.path.join(area, "MooditDirect.java")
+        return ({student_file: student_source, direct_file: direct_java_source(harness)},
+                ["javac", "-encoding", "UTF-8", "-d", classes, student_file, direct_file], area,
+                classes, ["java", "-XX:MaxRAMPercentage=35", "--illegal-native-access=deny",
+                          "--sun-misc-unsafe-memory-access=deny", "-cp", classes, "MooditDirect"])
+    raise ValueError("langage sans contre-vérification : " + language)
+
+
+def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
+    """Chemin DIRECT d'un cas → DIRECT_PASS, DIRECT_FAIL ou (DIRECT_NOBUILD, diagnostic).
+
+    Sous l'UID étudiant, dans un dossier à lui ; état de capture À PART (EXIT_STATE) : une
+    expiration ou une perte ici ne doit pas se reporter sur le verdict RPC du cas."""
+    global EXIT_STATE
+    saved = EXIT_STATE
+    EXIT_STATE = ExitState(case_index)
+    try:
+        harness = harness_rpc_body(case_dir) or ""
+        name, student_source = submitted_source(language, case_dir)
+        area = student_dir(student_build_dir(case_dir), "direct")
+        if language == "java":
+            student_dir(area, "classes")
+        files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,
+                                                         harness)
+        for fpath, text in files.items():
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(text)
+            set_owner_mode(fpath, STUDENT_UID, STUDENT_GID, 0o600)
+        build_area = student_build_dir(case_dir)
+        code, expired = compile_student(cmd, cwd, student_build_env(build_area), case_dir,
+                                        sorted(files), os.path.join(case_dir, "direct_cc.out"),
+                                        os.path.join(case_dir, "direct_cc.err"), artifact)
+        if expired or code != 0:
+            diag = (read_capped(os.path.join(case_dir, "direct_cc.err"))
+                    or read_capped(os.path.join(case_dir, "direct_cc.out")))[:1500]
+            return DIRECT_NOBUILD, diag
+        if build_only:
+            return DIRECT_FAIL, None
+        work = os.path.join(case_dir, "work")
+        os.makedirs(work, exist_ok=True)
+        os.chmod(work, 0o755)
+        tmp = student_dir(work, "tmp")
+        token = TOKENS.get(case_index) or str(random.SystemRandom().randrange(10**12, 10**13))
+        out_path = os.path.join(case_dir, "direct.out")
+        run_proc(run_cmd + [token], work, dict(env, HOME=tmp, TMPDIR=tmp), timeout_s, out_path,
+                 os.path.join(case_dir, "direct.err"), demote_student)
+        event("contre_verification", case=case_index)
+        return (DIRECT_PASS if direct_verdict(token, read_capped(out_path)) else DIRECT_FAIL), None
+    finally:
+        EXIT_STATE = saved
+
+
+def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile_error):
+    """Applique la contre-vérification à l'issue RPC d'un cas RÉEL. → (outcome, compile_error).
+
+    Ne touche qu'aux deux issues qui valent 0 sur une preuve d'un seul chemin : le harnais a
+    tourné et rendu faux, ou le code soumis ne compile pas seul. Un cas interrompu (temps
+    limite, signal, sortie perdue) garde son traitement : rien à confirmer."""
+    if language not in DIRECT_LANGUAGES:
+        return outcome, compile_error
+    state = EXIT_STATE
+    if state.expired or state.killed_by_signal or state.lost or state.grader_lost:
+        return outcome, compile_error
+    if compile_error is not None:
+        if not compile_error.startswith(STUDENT_BUILD_ERROR):
+            return outcome, compile_error
+        verdict, _ = direct_check(language, case_dir, env, timeout_s, case_index, build_only=True)
+        if verdict != DIRECT_NOBUILD:
+            return None, DIRECT_BUILD_DISAGREES
+        return outcome, compile_error
+    if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
+            or outcome.timed_out or outcome.killed or outcome.cause):
+        return outcome, compile_error
+    verdict, diag = direct_check(language, case_dir, env, timeout_s, case_index)
+    if verdict == DIRECT_PASS:
+        return None, DIRECT_DISAGREES
+    if verdict == DIRECT_NOBUILD:
+        return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
+    return outcome, compile_error
+
+
 def execute_case(language, case, timeout_s):
     # État de capture NEUF pour ce cas (voir ExitState : une pompe retardataire du cas
     # précédent ne doit pas désarmer la détection ici).
@@ -10090,6 +10374,15 @@ def execute_case(language, case, timeout_s):
         # rendent les runners, et non l'erreur interne (502) que deviendrait l'exception. Un
         # outil expiré (ToolAborted) devient, lui, un cas interrompu (voir plus bas).
         outcome, compile_error = None, str(refusal)
+    if not case.get("canary"):
+        # Contre-vérification DIRECTE (cf. cross_check) : un 0 sur la preuve d'un seul chemin
+        # devient une relecture si l'autre chemin n'est pas d'accord. Jamais sur un canari : son
+        # harnais n'appelle pas le code soumis, il n'y a pas de pont à vérifier.
+        try:
+            outcome, compile_error = cross_check(language, case_dir, env, timeout_s,
+                                                 case["index"], outcome, compile_error)
+        except BoxExhausted:
+            pass        # /box rempli par le code soumis pendant la contre-vérification : le 0 reste
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if compile_error is not None:
         # Le préfixe est NOTRE texte (le message du compilateur ne vient qu'après) : le code

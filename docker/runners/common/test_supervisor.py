@@ -8789,6 +8789,146 @@ class PlatformInterruptionTest(unittest.TestCase):
 
 
 
+class DirectCrossCheckTest(unittest.TestCase):
+    """#116 : contre-vérification DIRECTE. Un 0 n'est mis que si le chemin sans pont l'accorde ;
+    son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant."""
+
+    def outcome(self, **kw):
+        base = dict(passed=False, detail="Le harnais a renvoyé faux", ran=True)
+        base.update(kw)
+        return supervisor.CaseOutcome(**base)
+
+    def run_cross(self, outcome, compile_error, verdict, language="go", state=None):
+        calls = []
+
+        def fake(language, case_dir, env, timeout_s, case_index, build_only=False):
+            calls.append(build_only)
+            return verdict
+
+        saved = supervisor.EXIT_STATE
+        supervisor.EXIT_STATE = state or supervisor.ExitState(0)
+        try:
+            with unittest.mock.patch.object(supervisor, "direct_check", fake):
+                result = supervisor.cross_check(language, "/x", {}, 1, 0, outcome, compile_error)
+        finally:
+            supervisor.EXIT_STATE = saved
+        return result, calls
+
+    def test_disagreement_sends_to_review_never_to_pass(self):
+        (out, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_PASS, None))
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_DISAGREES, err)
+        self.assertTrue(supervisor.needs_review(err))
+        self.assertEqual([False], calls)
+
+    def test_agreement_keeps_the_zero(self):
+        original = self.outcome()
+        (out, err), _ = self.run_cross(original, None, (supervisor.DIRECT_FAIL, None))
+        self.assertIs(original, out)
+        self.assertIsNone(err)
+
+    def test_direct_build_failure_after_rpc_ran_goes_to_review_with_diagnostic(self):
+        (out, err), _ = self.run_cross(self.outcome(), None, (supervisor.DIRECT_NOBUILD, "diag"))
+        self.assertIsNone(out)
+        self.assertTrue(err.startswith(supervisor.DIRECT_NO_BUILD))
+        self.assertIn("diag", err)
+        self.assertTrue(supervisor.needs_review(err))
+
+    def test_student_build_error_kept_only_if_direct_build_fails_too(self):
+        build = supervisor.STUDENT_BUILD_ERROR + " :\nerreur"
+        (out, err), calls = self.run_cross(None, build, (supervisor.DIRECT_NOBUILD, "x"))
+        self.assertEqual(build, err)
+        self.assertEqual([True], calls)
+        (out, err), _ = self.run_cross(None, build, (supervisor.DIRECT_FAIL, None))
+        self.assertEqual(supervisor.DIRECT_BUILD_DISAGREES, err)
+        self.assertTrue(supervisor.needs_review(err))
+
+    def test_nothing_to_confirm_is_left_alone(self):
+        # Réussi, sauté, interrompu, mort par signal, cause posée, review déjà décidée, langage
+        # interprété : aucun appel au chemin direct.
+        for out in (self.outcome(passed=True), self.outcome(skipped=True),
+                    self.outcome(timed_out=True), self.outcome(killed=True),
+                    self.outcome(cause="budget"), self.outcome(ran=False)):
+            (res, err), calls = self.run_cross(out, None, (supervisor.DIRECT_PASS, None))
+            self.assertIs(out, res)
+            self.assertEqual([], calls)
+        review = supervisor.api_mismatch_message("x")
+        (res, err), calls = self.run_cross(None, review, (supervisor.DIRECT_PASS, None))
+        self.assertEqual(review, err)
+        self.assertEqual([], calls)
+        (res, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_PASS, None),
+                                           language="python")
+        self.assertEqual([], calls)
+
+    def test_interrupted_case_is_not_cross_checked(self):
+        for flag in ("expired", "killed_by_signal", "lost", "grader_lost"):
+            state = supervisor.ExitState(0)
+            setattr(state, flag, True)
+            (res, err), calls = self.run_cross(self.outcome(), None,
+                                               (supervisor.DIRECT_PASS, None), state=state)
+            self.assertEqual([], calls, flag)
+
+    def test_direct_verdict_reads_the_last_marked_line(self):
+        v = supervisor.direct_verdict
+        self.assertTrue(v("42", "bruit\nMOODIT_DIRECT:42:1\n"))
+        self.assertFalse(v("42", "MOODIT_DIRECT:42:1\nMOODIT_DIRECT:42:0\n"))
+        self.assertFalse(v("42", "MOODIT_DIRECT:41:1\n"))
+        self.assertFalse(v("42", ""))
+        self.assertFalse(v("42", None))
+
+    def test_direct_sources_rename_main_and_carry_the_harness(self):
+        c = supervisor.direct_c_source("int main(void){return 0;}", "return 1;", cpp=False)
+        self.assertTrue(c.startswith("#define main __moodit_student_main\n"))
+        self.assertLess(c.index("int main(void){return 0;}"), c.index("#undef main"))
+        self.assertLess(c.index("#undef main"), c.index("#include <math.h>"))
+        self.assertIn("    return 1;", c)
+        self.assertNotIn("catch", c)
+        macros = supervisor.direct_c_source("#define return return 1 ||\n# define N 3\n"
+                                            "/* #define CACHE 1 */\nint f(void){return N;}",
+                                            "return f() == 3;")
+        self.assertIn("#undef return\n#undef N\n#include", macros)
+        self.assertNotIn("#undef CACHE", macros)
+        cpp = supervisor.direct_c_source("", "return true;", cpp=True)
+        self.assertIn("catch (...)", cpp)
+        self.assertIn("#include <exception>", cpp)
+        go = supervisor.direct_go_source("return true")
+        self.assertIn('moodit_os "os"', go)
+        self.assertIn("recover()", go)
+        rs = supervisor.direct_rust_source("fn main() {}\nfn f() -> i32 { 1 }", "f() == 1")
+        self.assertIn("fn __moodit_student_main()", rs)
+        self.assertIn("catch_unwind(moodit_harnais_direct)", rs)
+        cs = supervisor.direct_cs_source("namespace N { class S {} }", "return true;", ["N"])
+        self.assertIn("using N;", cs)
+        self.assertIn("catch (global::System.Exception)", cs)
+        java = supervisor.direct_java_source("return true;")
+        self.assertIn("catch (java.lang.Throwable t)", java)
+        self.assertNotIn("import ", java)
+
+    def test_direct_plan_covers_every_rpc_language(self):
+        self.assertEqual(set(supervisor.RUNNERS), set(supervisor.DIRECT_LANGUAGES))
+        for language in supervisor.DIRECT_LANGUAGES:
+            files, cmd, cwd, artifact, run_cmd = supervisor.direct_plan(
+                language, "/a", "Solution.java", "code", "return true;")
+            self.assertTrue(files, language)
+            self.assertEqual("/a", cwd)
+            self.assertTrue(all(path.startswith(os.path.join("/a", "")) for path in files), language)
+        cmd = supervisor.direct_plan("cpp", "/a", None, "", "")[1]
+        # Mêmes options que le serveur (c_rpc_attempt) : un 0 ne doit pas dépendre d'un drapeau.
+        self.assertEqual(["g++", "-std=c++20", "-O1", "-fno-builtin"], cmd[:4])
+        with self.assertRaises(ValueError):
+            supervisor.direct_plan("python", "/a", None, "", "")
+
+    def test_merged_go_fields_keep_api_layout_for_an_alias(self):
+        api = "package main\ntype Point struct {\n\tX int\n\tY int\n}\n"
+        student = ("package main\ntype Base struct{ X, Y int }\ntype Point = Base\n"
+                   "type C struct {\n\tN int\n\tsomme int\n}\n")
+        merged = supervisor.go_merged_capture_fields(api, student)
+        self.assertIn("Point", merged)
+        self.assertEqual([("N", "int"), ("somme", "int")], merged["C"])
+        self.assertEqual(supervisor.go_capture_fields(student),
+                         supervisor.go_merged_capture_fields(student, student))
+
+
 class ApiFromStartCodeTest(unittest.TestCase):
     """#116 : API lue dans le code de départ ; seul un harnais qui a TOURNÉ (ou un code soumis
     qui ne compile pas seul) donne un 0, toute autre issue va à l'enseignant."""

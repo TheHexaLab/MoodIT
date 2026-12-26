@@ -192,7 +192,10 @@ public class ExecutionClient {
             long serverWall = Math.min(EVAL_BASE_MS + (cTools ? C_PREPROCESS_SLACK_MS : 0)
                     + (javaRunner ? 0 : COMPILE_SLACK_MS)
                     + cases * (EVAL_CASE_MARGIN_MS + attempts * (perRun + compiles * COMPILE_SLACK_MS
-                    + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))), EVAL_MAX_WALL_MS);
+                    + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))
+                    // Contre-vérification directe d'un cas en échec : une compilation et un run
+                    // de plus (miroir de crossCheckMs).
+                    + perRun + COMPILE_SLACK_MS), EVAL_MAX_WALL_MS);
             return httpReadTimeout(add(add(baseReadTimeoutMs, internalQueueWaitMs),
                     serverWall + RUN_MARGIN_MS + CONTAINER_LIFECYCLE_MS));
         }

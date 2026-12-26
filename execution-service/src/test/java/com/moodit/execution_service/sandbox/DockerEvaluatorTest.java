@@ -611,6 +611,8 @@ class DockerEvaluatorTest {
 
     @Test
     void wall_covers_real_compilations_of_every_language() {
+        // Contre-vérification directe (#116) : une compilation et un run par cas, partout.
+        assertThat(DockerEvaluator.crossCheckMs(10_000)).isEqualTo(10_000 + 90_000);
         // Le chemin non falsifiable compile DEUX programmes par cas — le noteur et le code
         // soumis — et TROIS en Java, où les signatures sont lues sur les classes compilées. Le
         // mur n'en budgétait qu'une : un cas lancé juste avant l'échéance du budget se faisait
@@ -643,7 +645,8 @@ class DockerEvaluatorTest {
         // Un cas : le pire cas compte DEUX tentatives (outils compris, leur budget repart à
         // zéro au repli), le mur est plafonné, et l'invariant « budget + pireCas + marge de
         // clôture ≤ mur » exact.
-        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000);
+        // + la contre-vérification directe d'un cas en échec : une compilation et un run.
+        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 90_000;
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
         assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
         assertThat(cpp.budgetMs()).isEqualTo(cpp.wallMs() - worstCaseCpp - 20_000);
@@ -1018,20 +1021,21 @@ class DockerEvaluatorTest {
         // la tentative d'une suppression au mur (#216).
         DockerEvaluator.Walls java = DockerEvaluator.walls("java", 3, 10_000, Long.MAX_VALUE);
         assertThat(java.wallMs()).isEqualTo(15 * 60_000);
-        assertThat(java.budgetMs()).isEqualTo(585_000);
-        long worstCaseJava = 10_000 + 10_000 + 3 * 90_000 + 5_000;
+        // Pire cas Java : 10 s + (10 s + 3 × 90 s + 5 s) + contre-vérification (10 s + 90 s).
+        long worstCaseJava = 10_000 + 10_000 + 3 * 90_000 + 5_000 + 10_000 + 90_000;
+        assertThat(java.budgetMs()).isEqualTo(15 * 60_000 - worstCaseJava - 20_000);
         assertThat(java.budgetMs() + worstCaseJava + 20_000).isLessThanOrEqualTo(java.wallMs());
         // Au temps limite MAXIMAL (60 s, Java, 3 compilations) : le plancher proportionnel
         // l'emportait dès 56 s sous le plafond interne et rompait l'invariant de quelques
         // secondes. Il est réservé au chemin public : ici la formule stricte, l'invariant exact.
         DockerEvaluator.Walls javaLong = DockerEvaluator.walls("java", 3, 60_000, Long.MAX_VALUE);
-        long worstCaseJavaLong = 60_000 + 10_000 + 3 * 90_000 + 5_000;
+        long worstCaseJavaLong = 60_000 + 10_000 + 3 * 90_000 + 5_000 + 60_000 + 90_000;
         assertThat(javaLong.budgetMs() + worstCaseJavaLong + 20_000)
                 .isLessThanOrEqualTo(javaLong.wallMs());
         // Le plus petit job possible (un cas) : budget = mur − pireCas − marge de clôture,
         // exactement — sans plancher proportionnel. Pire cas hors Java : DEUX tentatives.
         DockerEvaluator.Walls go = DockerEvaluator.walls("go", 1, 10_000, Long.MAX_VALUE);
-        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000);
+        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000) + 10_000 + 90_000;
         assertThat(go.budgetMs() + worstCaseGo).isLessThanOrEqualTo(go.wallMs());
         assertThat(go.budgetMs()).isEqualTo(go.wallMs() - worstCaseGo - 20_000);
     }

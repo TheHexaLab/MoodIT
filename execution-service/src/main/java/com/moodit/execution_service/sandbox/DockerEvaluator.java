@@ -278,6 +278,16 @@ public class DockerEvaluator {
     }
 
     /**
+     * Contre-vérification DIRECTE d'un cas en échec (#116, {@code cross_check} du superviseur) :
+     * le harnais recompilé avec le code soumis, puis une exécution — une compilation et un temps
+     * limite de plus, dans les six langages compilés. Le code soumis la déclenche à volonté (il
+     * n'a qu'à échouer) : le mur la compte pour chaque cas.
+     */
+    static long crossCheckMs(long perRunMs) {
+        return perRunMs + COMPILE_BUDGET_MS;
+    }
+
+    /**
      * Délais des OUTILS que le superviseur lance pour UN cas, hors compilations : l'inventaire
      * {@code javap} ({@link #LIST_BUDGET_MS}, compté pour tous les langages — surestimer est sans
      * danger), plus en C/C++ les sondes des noms réservés et {@code nm} ({@link #C_TOOLS_BUDGET_MS}).
@@ -413,7 +423,8 @@ public class DockerEvaluator {
     static Walls walls(String runnerLanguage, int caseCount, long perRunMs, long maxWallMs) {
         long perCase = PER_CASE_OVERHEAD_MS + attemptsPerCase(runnerLanguage)
                 * (perRunMs + compilesPerCase(runnerLanguage) * COMPILE_BUDGET_MS
-                + toolsPerCaseMs(runnerLanguage));
+                + toolsPerCaseMs(runnerLanguage))
+                + crossCheckMs(perRunMs);
         // Le préprocesseur du job tourne au PREMIER cas, pas à l'échéance : il entre dans le mur
         // (travail total), pas dans le pire cas d'un cas lancé juste avant l'échéance.
         long wallCandidate = BASE_OVERHEAD_MS + toolsPerJobMs(runnerLanguage)

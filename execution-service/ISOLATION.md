@@ -153,6 +153,21 @@ deux échouent, la tentative va à l'enseignant avec le message de l'énoncé. L
 forcer une relecture (en ne fournissant pas l'API, ou en C# en répondant « absent » au noteur) :
 il n'obtient jamais un « réussi » ni un nouvel essai.
 
+**Contre-vérification directe.** Le chemin RPC appelle le code soumis par un pont (bouchons,
+transport des valeurs, objets). Un défaut du pont fait tourner le harnais sur une valeur déformée :
+il rend faux, et le 0 a l'air légitime. Un 0 n'est donc mis que si un **second chemin, sans
+pont**, l'accorde : sur un cas réel en échec (jamais un canari, jamais un cas interrompu), le
+harnais est recompilé AVEC le code soumis, comme avant #116, et appelé directement, sous l'UID
+étudiant (`cross_check` du superviseur). S'il rend vrai, ou s'il ne compile pas alors que le chemin
+RPC a tourné, le cas va à l'enseignant. Même règle pour la frontière : un code qui ne compile pas
+seul n'est noté 0 que s'il ne compile pas non plus avec le harnais. Ce chemin est falsifiable — le
+harnais y est dans le processus étudiant — et ne sert qu'à **douter** : son « vrai » envoie en
+relecture, jamais en réussite (`forged_direct_verdict_only_buys_a_review`). Le code soumis y voit
+le harnais du cas, APRÈS son verdict RPC ; aucune sortie de ce chemin ne remonte à l'étudiant, et le
+seul canal restant est le choix relecture / 0, visible par l'enseignant. Un corpus différentiel
+(`differential_corpus_agrees_on_both_paths`) fait échouer la CI au premier désaccord entre les deux
+chemins sur des formes connues.
+
 ## Limites du bac à sable (#24)
 
 - **Par exécution** : temps limite par cas (défaut 3 s en « exec » — plancher 10 s pour Java,
