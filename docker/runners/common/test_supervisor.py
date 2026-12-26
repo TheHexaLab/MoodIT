@@ -3605,6 +3605,62 @@ class CoverageCppRound62Test(unittest.TestCase):
         self.assertIn(("f", ["int"]), relayed)
         self.assertIn(("g", []), relayed)
 
+    @staticmethod
+    def _chain(prefix, count):
+        # `count` classes à base, en chaîne : X0, X1 : X0, …
+        return "struct %s0 { int a() { return 1; } };\n" % prefix + "".join(
+            "struct %s%d : %s%d {};\n" % (prefix, i, prefix, i - 1) for i in range(1, count + 1))
+
+    def test_extraction_shares_one_budget(self):
+        # Revue #246 (65e tour) : 40 classes à base au premier niveau et 40 dans un espace de
+        # noms importé dépassent ensemble MAX_BASED_CLASSES, chacun seul non.
+        top, inner = self._chain("T", 40), self._chain("N", 40)
+        ex = supervisor.blank_code(top + "namespace geo {\n" + inner + "}\nusing namespace geo;\n")
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.c_extract_api(ex, True)
+        self.assertIn("80 classes avec des bases", str(refused.exception))
+        for alone in (top, "namespace geo {\n" + inner + "}\nusing namespace geo;\n"):
+            supervisor.c_extract_api(supervisor.blank_code(alone), True)
+        # Deux blocs importés partagent aussi le budget sans appelant qui le fournit.
+        two = ("namespace a {\n" + self._chain("A", 40) + "}\nnamespace b {\n"
+               + self._chain("B", 40) + "}\nusing namespace a;\nusing namespace b;\n")
+        with self.assertRaises(supervisor.SubmissionRefused):
+            supervisor.cpp_namespace_imports(supervisor.blank_code(two))
+        # Les jeux de déclarants se cumulent d'une extraction à l'autre.
+        pair = ("struct P { int f() { return 1; } };\nstruct Q { int f() { return 2; } };\n"
+                "struct R : P, Q { int k() { return 3; } };\n")
+        src = pair + "namespace geo {\n" + pair + "}\nusing namespace geo;\n"
+        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 1):
+            supervisor.c_extract_api(supervisor.blank_code(pair), True)
+            seen = []
+            real = supervisor.cpp_subobjects
+            def spy(klass, declarers, all_bases, state):
+                result = real(klass, declarers, all_bases, state)
+                seen.append(state["budget"].get("sets", 0))
+                return result
+            with unittest.mock.patch.object(supervisor, "cpp_subobjects", spy):
+                supervisor.c_extract_api(supervisor.blank_code(src), True)
+        self.assertGreaterEqual(max(seen), 2)
+
+    def test_nested_namespace_rereads_are_bounded(self):
+        # 120 espaces de noms imbriqués, tous importés : le corps de chacun contient les autres,
+        # et le même texte était réanalysé 120 fois (4 s par cas).
+        names = ["n%d" % i for i in range(120)]
+        body = "".join("int f%d(int x) { return x; }\n" % i for i in range(2000))
+        src = ("".join("namespace %s{" % n for n in names) + "\n" + body + "}" * 120 + "\n"
+               + "".join("using namespace %s;\n" % "::".join(names[:i]) for i in range(1, 121)))
+        begin = time.perf_counter()
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.c_extract_api(supervisor.blank_code(src), True)
+        self.assertLess(time.perf_counter() - begin, 2)
+        self.assertIn("Espaces de noms imbriqués", str(refused.exception))
+        # Trois niveaux importés restent notés.
+        three = ("namespace a { namespace b { namespace c {\n" + body + "} } }\n"
+                 "using namespace a;\nusing namespace a::b;\nusing namespace a::b::c;\n")
+        methods, _, scopes = supervisor.c_extract_api(supervisor.blank_code(three), True)
+        self.assertEqual(2000, len(methods))
+        self.assertEqual("a::b::c", scopes[("f0", ("int",))])
+
 class Review24Test(unittest.TestCase):
     """Champs lus sur la source nettoyee, `pub` Rust, import serveur aliase, classe Java de
     premier niveau, zombies. Chaque test garde aussi la forme qui marchait deja."""

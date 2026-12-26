@@ -5787,6 +5787,31 @@ def cpp_namespace_blocks(source, wanted=None):
     return [(names[node], begin, finish) for node, begin, finish in placed if node in names]
 
 
+def c_extract_api(extraction, cpp):
+    """API relayable d'un code C ou C++ (source blanchie) → (fonctions, classes, portées).
+    FONCTION PURE (testée) ; c'est l'extraction de run_c_rpc.
+
+    Bornes de la hiérarchie et des recherches de nom : UN budget pour toute la soumission,
+    premier niveau et espaces de noms importés (cf. cpp_check_hierarchy) — chaque extraction à
+    part repartait de zéro (revue #246, 64e tour)."""
+    budget = {}
+    obj_list = cpp_object_api(extraction, budget) if cpp else []
+    method_list = c_signatures(extraction, cpp=cpp)
+    scopes = {}
+    if cpp:
+        # Fonctions et classes d'un espace de noms amenées au premier niveau par `using` (cf.
+        # cpp_namespace_imports) : relayées sous le nom que le harnais écrit.
+        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list,
+                                                             budget)
+        method_list = method_list + ns_methods
+        obj_list = obj_list + ns_objects
+    return method_list, obj_list, scopes
+
+
+# Texte des blocs d'espaces de noms extraits, en multiples de la source (cpp_namespace_imports).
+MAX_NAMESPACE_REREAD = 4
+
+
 def cpp_namespace_imports(source, method_list=(), obj_list=(), budget=None):
     """Fonctions et classes d'un espace de noms NOMMÉ amenées au premier niveau par `using`.
     FONCTION PURE (testée). Rend (fonctions, classes, portées) à ajouter à l'API.
@@ -5822,9 +5847,22 @@ def cpp_namespace_imports(source, method_list=(), obj_list=(), budget=None):
     seen_classes = {o[0] for o in obj_list}
     methods, objects, scopes = [], [], {}
     extracted = {}
+    # Un budget pour tous les blocs, même sans appelant qui le fournit (cf. cpp_check_hierarchy).
+    budget = {} if budget is None else budget
+    # Le corps d'un espace de noms contient ceux qu'il imbrique : importer n0, n0::n1, …,
+    # n0::…::n119 réanalysait 120 fois le même texte (4 s par cas, revue #246, 65e tour). Le
+    # texte extrait en tout est borné à MAX_NAMESPACE_REREAD fois la source.
+    reread = 0
     for space, name in imports:
         for begin, finish in blocks.get(space, ()):
             if (begin, finish) not in extracted:
+                reread += finish - begin
+                if reread > MAX_NAMESPACE_REREAD * max(len(src_text), 1000):
+                    raise SubmissionRefused(
+                        "Espaces de noms imbriqués trop nombreux pour la notation : les blocs "
+                        "importés par `using` reprennent plus de %d fois la taille du code. "
+                        "Importez moins d'espaces de noms imbriqués, ou écrivez les fonctions "
+                        "notées au premier niveau." % MAX_NAMESPACE_REREAD)
                 # Extraites UNE fois par bloc, et rangées par nom : une déclaration `using
                 # util::f;` ne parcourt que les `f` du bloc, pas toutes ses fonctions.
                 body = src_text[begin + 1:finish]
@@ -9415,19 +9453,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     # une réponse juste.
     directives_done = c_directives_only_source(student_source, compiler, std, case_dir, ext)
     extraction = blank_code(directives_done if directives_done is not None else student_source)
-    # Bornes de la hiérarchie et des recherches de nom : UN budget pour toute la soumission,
-    # premier niveau et espaces de noms importés (cf. cpp_check_hierarchy).
-    budget = {}
-    obj_list = cpp_object_api(extraction, budget) if ext == "cpp" else []
-    method_list = c_signatures(extraction, cpp=(ext == "cpp"))
-    scopes = {}
-    if ext == "cpp":
-        # Fonctions et classes d'un espace de noms amenées au premier niveau par `using` (cf.
-        # cpp_namespace_imports) : relayées sous le nom que le harnais écrit.
-        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list,
-                                                             budget)
-        method_list = method_list + ns_methods
-        obj_list = obj_list + ns_objects
+    method_list, obj_list, scopes = c_extract_api(extraction, ext == "cpp")
     check_relayed_params(method_list, obj_list)
     harness = harness_rpc_body(case_dir) or ""
     # Retour DÉDUIT (`auto f(int n) {`) d'une fonction que le harnais appelle : refus qui nomme
