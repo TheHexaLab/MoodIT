@@ -214,7 +214,7 @@ class QuizControllerTest {
     void review_list() throws Exception {
         when(quizService.getAttemptsToReview(4)).thenReturn(List.of(new ReviewAttemptDTO(
                 81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3, "cas : API absente",
-                List.of(new ReviewCodeQuestionDTO(11, "Écrire f", "python", "print(1)",
+                List.of(new ReviewCodeQuestionDTO(11, 2, "Écrire f", "python", "print(1)",
                         List.of(new ReviewCodeQuestionDTO.TestCase(90, "cas", 2)))))));
 
         mockMvc.perform(get("/api/quizzes/4/review-attempts"))

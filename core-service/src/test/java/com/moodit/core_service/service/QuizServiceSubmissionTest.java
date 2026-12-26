@@ -1142,6 +1142,12 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
                     SubmittedAnswerDTO.builder().questionId(24).code("package main").build());
             attempt.getSubmissions().add(otherSub);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            // La base relit la collection dans la transaction suivante : le mock le simule.
+            when(submissionTestCaseRepository.save(any(SubmissionTestCase.class))).thenAnswer(inv -> {
+                SubmissionTestCase v = inv.getArgument(0);
+                v.getSubmission().getTestCaseResults().add(v);
+                return v;
+            });
             when(executionClient.evaluate(eq("python"), any(), any(), any(), any()))
                     .thenReturn(List.of(true, false));
             when(executionClient.evaluate(eq("go"), any(), any(), any(), any()))
@@ -1181,6 +1187,12 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void needsReview_withoutManualReview_scoresZero() {
             quiz.setManualReview(false);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
+            // La base relit la collection dans la transaction suivante : le mock le simule.
+            when(submissionTestCaseRepository.save(any(SubmissionTestCase.class))).thenAnswer(inv -> {
+                SubmissionTestCase v = inv.getArgument(0);
+                v.getSubmission().getTestCaseResults().add(v);
+                return v;
+            });
             when(executionClient.evaluate(any(), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNeedsReviewException("cas A : API absente"));
 
@@ -1396,10 +1408,10 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             assertThat(service.getAttemptsToReview(4)).containsExactly(
                     new ReviewAttemptDTO(81, 2, "Éva Test", Instant.parse("2026-09-02T08:30:00Z"), 3,
                             "cas : API absente",
-                            List.of(new ReviewCodeQuestionDTO(11, codeQ.getPrompt(), "python", "print(1)", cases))),
+                            List.of(new ReviewCodeQuestionDTO(11, 2, codeQ.getPrompt(), "python", "print(1)", cases))),
                     // Question Code sans réponse : elle se note quand même (code absent).
                     new ReviewAttemptDTO(82, 1, "Bob Martin", null, 0, null,
-                            List.of(new ReviewCodeQuestionDTO(11, codeQ.getPrompt(), "python", null, cases))));
+                            List.of(new ReviewCodeQuestionDTO(11, 2, codeQ.getPrompt(), "python", null, cases))));
         }
 
         @Test

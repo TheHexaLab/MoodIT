@@ -1,0 +1,255 @@
+package com.moodit.core_service.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import com.moodit.core_service.dto.SubmittedAnswerDTO;
+import com.moodit.core_service.exception.CodeVerificationNeedsReviewException;
+import com.moodit.core_service.model.Attempt;
+import com.moodit.core_service.model.Course;
+import com.moodit.core_service.model.Language;
+import com.moodit.core_service.model.QType;
+import com.moodit.core_service.model.Question;
+import com.moodit.core_service.model.Quiz;
+import com.moodit.core_service.model.Submission;
+import com.moodit.core_service.model.SubmissionTestCase;
+import com.moodit.core_service.model.TestCase;
+import com.moodit.core_service.model.User;
+import com.moodit.core_service.realtime.RealtimeEventPublisher;
+import com.moodit.core_service.repository.AttemptRepository;
+import com.moodit.core_service.repository.CourseRepository;
+import com.moodit.core_service.repository.LanguageRepository;
+import com.moodit.core_service.repository.QTypeRepository;
+import com.moodit.core_service.repository.QuizRepository;
+import com.moodit.core_service.repository.SubmissionRepository;
+import com.moodit.core_service.repository.SubmissionTestCaseRepository;
+import com.moodit.core_service.repository.UserRepository;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;
+import org.springframework.context.ApplicationEventPublisher;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+/**
+ * Verdicts de code ({@code Submission_Test_Case}) écrits par un VRAI JPA (#116) : les tests
+ * unitaires mockent les dépôts, et un double enregistrement du même verdict (save puis ajout à la
+ * collection en cascade) n'y était pas visible — au flush, EntityExistsException, et plus aucune
+ * tentative de code n'était notée. Le test n'est PAS transactionnel : la correction ouvre ses
+ * propres transactions (REQUIRES_NEW dans failGrading), qui ne verraient pas des données non
+ * validées — chaque étape est donc vraiment validée, comme en production.
+ */
+@DataJpaTest
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
+class QuizServiceVerdictPersistenceTest {
+
+  @Autowired private AttemptRepository attemptRepository;
+  @Autowired private SubmissionRepository submissionRepository;
+  @Autowired private SubmissionTestCaseRepository submissionTestCaseRepository;
+  @Autowired private UserRepository userRepository;
+  @Autowired private PlatformTransactionManager transactionManager;
+  @Autowired private TestEntityManager em;
+
+  private final ObjectMapper objectMapper = new ObjectMapper();
+  private final ExecutionClient executionClient = mock(ExecutionClient.class);
+  private QuizService quizService;
+
+  private Integer quizId;
+  private Integer attemptId;
+  private Integer graded1;
+  private Integer graded2;
+  private Integer blocked;
+
+  private void inTx(Runnable work) {
+    new TransactionTemplate(transactionManager).executeWithoutResult(status -> work.run());
+  }
+
+  @AfterEach
+  void cleanUp() {
+    inTx(() -> {
+      for (String entity : List.of("SubmissionTestCase", "Submission", "Attempt", "TestCase",
+          "Question", "Quiz", "Course", "User", "Language", "QType")) {
+        em.getEntityManager().createQuery("delete from " + entity).executeUpdate();
+      }
+    });
+  }
+
+  @BeforeEach
+  void setUp() {
+    quizService =
+        new QuizService(
+            mock(QuizRepository.class),
+            mock(CourseRepository.class),
+            mock(QTypeRepository.class),
+            mock(LanguageRepository.class),
+            submissionRepository,
+            submissionTestCaseRepository,
+            attemptRepository,
+            userRepository,
+            objectMapper,
+            mock(RealtimeEventPublisher.class),
+            executionClient,
+            transactionManager,
+            mock(ApplicationEventPublisher.class),
+            mock(AuditLogService.class),
+            mock(QuizItemObfuscator.class),
+            mock(com.moodit.core_service.repository.GradingFailureRepository.class));
+
+    inTx(this::seed);
+    when(executionClient.evaluate(eq("Python"), any(), any(), any(), any()))
+        .thenReturn(List.of(true, false));
+    when(executionClient.evaluate(eq("Go"), any(), any(), any(), any()))
+        .thenThrow(new CodeVerificationNeedsReviewException("cas c : API absente"));
+  }
+
+  private void seed() {
+    QType code = new QType();
+    code.setName("Code");
+    em.persist(code);
+    Language python = language("Python");
+    Language go = language("Go");
+
+    Course course = new Course();
+    course.setTitle("Cours");
+    course.setCode("V1");
+    em.persist(course);
+    Quiz quiz = new Quiz();
+    quiz.setTitle("Quiz");
+    quiz.setIsDaily(false);
+    quiz.setIsPublished(true);
+    quiz.setAllowRetry(false);
+    quiz.setPosition(0);
+    quiz.setCreatedAt(LocalDateTime.of(2026, 9, 1, 10, 0));
+    quiz.setCourse(course);
+    // manual_review NON posé : la colonne est NOT NULL, la valeur par défaut de l'entité
+    // (relecture) doit suffire.
+    em.persist(quiz);
+    quizId = quiz.getId();
+
+    Question first = codeQuestion(quiz, code, python, 0);
+    graded1 = testCase(first, "a").getId();
+    graded2 = testCase(first, "b").getId();
+    Question second = codeQuestion(quiz, code, go, 1);
+    blocked = testCase(second, "c").getId();
+
+    User student = new User();
+    student.setUsername("etu");
+    student.setFirstName("Eva");
+    student.setLastName("Test");
+    student.setEmail("etu@test.ca");
+    student.setPasswordHash("hash");
+    em.persist(student);
+    Attempt attempt = new Attempt();
+    attempt.setQuiz(quiz);
+    attempt.setUser(student);
+    attempt.setAttemptNo(1);
+    attempt.setStatus("pending");
+    em.persist(attempt);
+    attemptId = attempt.getId();
+    submission(attempt, student, first, "print(1)");
+    submission(attempt, student, second, "package main");
+  }
+
+  @Test
+  @DisplayName("Question bloquée : verdicts des autres gardés en base, puis notation manuelle et relance")
+  void keptVerdicts_manualGrade_thenRegrade_survive_a_real_flush() {
+    quizService.gradeAttempt(attemptId);
+
+    Attempt review = attemptRepository.findById(attemptId).orElseThrow();
+    assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
+    assertThat(review.getReviewReason()).isEqualTo("Question 2 — cas c : API absente");
+    assertThat(verdicts()).containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false));
+
+    // L'enseignant note la seule question bloquée : les verdicts gardés ne sont pas réécrits.
+    quizService.gradeAttemptManually(quizId, attemptId, Map.of(blocked, true));
+    assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
+    assertThat(verdicts())
+        .containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false, blocked, true));
+  }
+
+  @Test
+  @DisplayName("Relance d'une tentative à revoir : les verdicts gardés sont supprimés en base")
+  void regrade_deletes_kept_verdicts() {
+    quizService.gradeAttempt(attemptId);
+    assertThat(verdicts()).hasSize(2);
+
+    quizService.regradeAttempt(quizId, attemptId);
+    assertThat(verdicts()).isEmpty();
+    assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("pending");
+  }
+
+  @Test
+  @DisplayName("Quiz formatif : la question bloquée vaut 0 en base, la tentative est notée")
+  void formative_quiz_scores_zero_in_the_database() {
+    inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));
+
+    quizService.gradeAttempt(attemptId);
+    assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
+    assertThat(verdicts())
+        .containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false, blocked, false));
+  }
+
+  private Map<Integer, Boolean> verdicts() {
+    Map<Integer, Boolean> out = new java.util.HashMap<>();
+    for (SubmissionTestCase v : submissionTestCaseRepository.findAll()) {
+      out.put(v.getTestCase().getId(), v.getPassed());
+    }
+    return out;
+  }
+
+  private Language language(String name) {
+    Language l = new Language();
+    l.setName(name);
+    em.persist(l);
+    return l;
+  }
+
+  private Question codeQuestion(Quiz quiz, QType type, Language language, int order) {
+    Question q = new Question();
+    q.setPrompt("Question " + order);
+    q.setQType(type);
+    q.setTotalScore(4.0);
+    q.setOrderIndex(order);
+    q.setLanguage(language);
+    q.setQuiz(quiz);
+    em.persist(q);
+    return q;
+  }
+
+  private TestCase testCase(Question q, String name) {
+    TestCase tc = new TestCase();
+    tc.setName(name);
+    tc.setHarnessCode("return true");
+    tc.setWeight(1);
+    tc.setQuestion(q);
+    em.persist(tc);
+    return tc;
+  }
+
+  private void submission(Attempt attempt, User user, Question q, String code) {
+    Submission s = new Submission();
+    s.setAttempt(attempt);
+    s.setUser(user);
+    s.setQuestion(q);
+    try {
+      s.setContent(objectMapper.writeValueAsString(
+          SubmittedAnswerDTO.builder().questionId(q.getId()).code(code).build()));
+    } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+      throw new IllegalStateException(e);
+    }
+    em.persist(s);
+  }
+}

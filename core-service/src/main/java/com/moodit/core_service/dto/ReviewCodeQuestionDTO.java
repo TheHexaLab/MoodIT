@@ -8,6 +8,8 @@ import java.util.List;
  */
 public record ReviewCodeQuestionDTO(
         Integer questionId,
+        /** Position dans le quiz (1, 2…) : la même que « Question N » du diagnostic. */
+        Integer position,
         String prompt,
         String language,
         String code,

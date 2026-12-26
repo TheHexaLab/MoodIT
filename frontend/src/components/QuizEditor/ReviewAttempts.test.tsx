@@ -506,6 +506,7 @@ describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => 
     codeQuestions: [
       {
         questionId: 11,
+        position: 3,
         prompt: 'Écrire Double',
         language: 'C#',
         code: 'class S {}',
@@ -551,6 +552,9 @@ describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => 
     fireEvent.click(screen.getByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
     expect(screen.getByText('class S {}')).toBeTruthy();
     expect(screen.getByText(reviewT.noCode)).toBeTruthy();
+    // Numérotées comme le diagnostic (position dans le quiz), énoncé à la suite ; sans position
+    // reçue, rang dans la liste.
+    expect(screen.getByText(`${reviewT.questionFallback(3)} — Écrire Double · C#`)).toBeTruthy();
     expect(screen.getByText(reviewT.questionFallback(2))).toBeTruthy();
     fireEvent.click(screen.getByLabelText(reviewT.testCaseLabel('cas 1', 2)));
     fireEvent.click(screen.getByText(reviewT.manualSave));

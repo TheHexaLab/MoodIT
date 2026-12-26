@@ -48,7 +48,7 @@ export const defaultQuizFormLabels: QuizFormLabels = {
   allowRetry: 'Autoriser les reprises',
   manualReview: 'Relecture manuelle',
   manualReviewHint:
-    "Si le code d'un étudiant ne peut pas être corrigé automatiquement, la tentative vous est envoyée pour relecture. Désactivé (quiz formatif) : la question vaut 0.",
+    "Si le code d'un étudiant ne peut pas être corrigé automatiquement, la tentative vous est envoyée pour relecture. Désactivé (quiz formatif) : la question vaut 0, y compris si votre harnais ne compile pas — vérifiez-le avec « Tester ».",
   questionsSection: 'Questions',
   points: (value) => `${formatScore(value)} pts`,
   addQuestion: 'Ajouter',

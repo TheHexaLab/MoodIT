@@ -108,6 +108,8 @@ export interface ReviewAttempt {
 /** Question Code d'une tentative à revoir : code soumis et cas de test à cocher. */
 export interface ReviewCodeQuestion {
   questionId: number;
+  /** Position dans le quiz (1, 2…), celle que nomme le diagnostic (« Question N »). */
+  position?: number;
   prompt?: string | null;
   language?: string | null;
   code?: string | null;

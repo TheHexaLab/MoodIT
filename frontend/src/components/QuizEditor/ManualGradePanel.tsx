@@ -36,7 +36,9 @@ export function ManualGradePanel({
       {questions.map((question, index) => (
         <fieldset key={question.questionId} className={styles.manualQuestion}>
           <legend className={styles.fieldLabel}>
-            {question.prompt?.trim() || t.questionFallback(index + 1)}
+            {/* « Question N » d'après la position dans le quiz : le diagnostic la nomme ainsi. */}
+            {t.questionFallback(question.position ?? index + 1)}
+            {question.prompt?.trim() ? ` — ${question.prompt.trim()}` : ''}
             {question.language ? ` · ${question.language}` : ''}
           </legend>
           {question.code?.trim() ? (

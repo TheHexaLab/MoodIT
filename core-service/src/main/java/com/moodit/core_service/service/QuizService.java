@@ -873,7 +873,9 @@ public class QuizService {
         Map<Integer, SubmittedAnswerDTO> answers = submittedAnswers(attempt);
         java.util.Set<Integer> alreadyGraded = gradedQuestionIds(attempt);
         List<ReviewCodeQuestionDTO> questions = new ArrayList<>();
+        int position = 0;
         for (Question question : sortedQuestions(attempt.getQuiz())) {
+            position++;
             // Question déjà corrigée automatiquement (gardée lors de la mise à revoir) : rien à noter.
             if (!"coding".equals(slugFor(question)) || alreadyGraded.contains(question.getId())) continue;
             List<TestCase> harnesses = orderedTestCases(question);
@@ -881,6 +883,7 @@ public class QuizService {
             SubmittedAnswerDTO answer = answers.get(question.getId());
             questions.add(new ReviewCodeQuestionDTO(
                     question.getId(),
+                    position,
                     question.getPrompt(),
                     question.getLanguage() != null ? question.getLanguage().getName() : null,
                     answer != null ? answer.getCode() : null,
@@ -1068,7 +1071,8 @@ public class QuizService {
             } catch (CodeVerificationNeedsReviewException review) {
                 if (!manualReview) {
                     // Quiz formatif, sans relecture : la question vaut 0 (aucun cas réussi) et la
-                    // tentative est notée. Le diagnostic reste dans les journaux pour le prof.
+                    // tentative est notée. Le diagnostic ne va qu'aux journaux du serveur : rien
+                    // n'en avertit l'enseignant, d'où l'infobulle qui l'invite à « Tester ».
                     log.info("Question {} non corrigeable, notée 0 (quiz sans relecture) : {}",
                             task.questionId(), review.getReason());
                     Map<Integer, Boolean> failed = new HashMap<>();
@@ -1143,8 +1147,11 @@ public class QuizService {
                 verdict.setSubmission(s);
                 verdict.setTestCase(testCase);
                 verdict.setPassed(passed);
+                // save SEUL : l'ajouter AUSSI à testCaseResults (cascade ALL, clé composite
+                // assignée) faisait persister une seconde instance de la même clé au flush —
+                // EntityExistsException, et plus aucune tentative de code n'était notée. Une
+                // transaction suivante relit la collection depuis la base.
                 submissionTestCaseRepository.save(verdict);
-                if (s.getTestCaseResults() != null) s.getTestCaseResults().add(verdict);
             }
         }
     }

@@ -423,11 +423,11 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 >   ```bash
 >   git switch -c fix/116-retour-arriere origin/main
 >   git revert -m 1 --no-commit <commit de fusion>   # après un squash : sans -m 1
->   git checkout HEAD -- db     # migrations (V4 à V7) et démo telles que sur main
+>   git checkout HEAD -- db     # migrations (V4 à V9) et démo telles que sur main
 >   git commit                   # titre conventionnel, ex. « revert(execution): … (#116) »
 >   ```
 >
->   Un `git revert` simple supprimerait `V4` à `V7` : le job CI `schema` refuse une migration
+>   Un `git revert` simple supprimerait `V4` à `V9` : le job CI `schema` refuse une migration
 >   supprimée ou modifiée, et CLAUDE.md l'interdit. La prod les a déjà appliquées : sans leurs
 >   fichiers, Flyway les tiendrait pour des versions « futures » et les ignorerait, mais une
 >   migration suivante pourrait reprendre leur numéro, et les bases neuves n'auraient plus le
@@ -504,11 +504,13 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 >
 > Tant que la purge ci-dessous n'est pas faite, l'ancienne version retrouve Piston tel quel : son
 > image et son volume (qui porte ses paquets) sont encore là, et le compose recrée ses conteneurs.
-> `V4`, `V6` et `V7` sont additives (colonne nullable, nouvelle table, colonne à valeur par
-> défaut) : l'ancien core, en `ddl-auto=validate`, démarre avec elles — la validation
+> `V4`, `V6`, `V7`, `V8` et `V9` sont additives (colonnes nullables, nouvelle table, colonnes à
+> valeur par défaut) : l'ancien core, en `ddl-auto=validate`, démarre avec elles — la validation
 > d'Hibernate vérifie que les tables et colonnes de SES entités existent, et ignore celles en
-> plus (`Question.exec_timeout_ms`, `Attempt.regrade`, `Grading_Failure`). Ses écritures ne les
-> nomment pas : `exec_timeout_ms` reste NULL, `regrade` prend son défaut `FALSE`, et
+> plus (`Question.exec_timeout_ms`, `Attempt.regrade`, `Attempt.review_reason`,
+> `Quiz.manual_review`, `Grading_Failure`). Ses écritures ne les nomment pas : `exec_timeout_ms`
+> et `review_reason` restent NULL, `regrade` prend son défaut `FALSE`, `manual_review` son
+> défaut `TRUE` (relecture, le comportement d'avant pour un quiz créé par l'ancienne version), et
 > `Grading_Failure` suit la suppression d'un quiz ou d'un compte par `ON DELETE CASCADE`. `V5`, elle, **n'est pas
 > réversible** : elle a réécrit les six gabarits de harnais compilés au format booléen, et
 > l'ancienne version les lirait tels quels — après un retour arrière, restaurer ces gabarits depuis
