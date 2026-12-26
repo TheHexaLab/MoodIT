@@ -2661,7 +2661,7 @@ MAX_ANCESTORS = 64
 MAX_INHERITED_METHODS = 10_000
 
 
-def inherit_instance_methods(apis, parents, hiding=None):
+def inherit_instance_methods(apis, parents, hiding=None, inherited=0):
     """Ajoute à chaque classe les méthodes d'instance HÉRITÉES d'une classe du code soumis.
     FONCTION PURE (testée).
 
@@ -2686,7 +2686,10 @@ def inherit_instance_methods(apis, parents, hiding=None):
     faisaient 2 millions de méthodes et un serveur de près d'un Go, construits dans le
     superviseur avant toute compilation (502 sans verdict). Le parcours s'arrête dès qu'une
     borne est franchie, avant d'avoir construit le reste. Elles ne dépendent que des classes
-    soumises : canaris et cas réels sont refusés ensemble."""
+    soumises : canaris et cas réels sont refusés ensemble.
+
+    `inherited` : méthodes déjà ajoutées par ailleurs et imputées au même budget (C++ : celles
+    qu'amènent les `using Base::nom;`, cf. cpp_resolve_usings)."""
     # Parents normalisés UNE fois, sans doublon : relus à chaque visite, des parents répétés
     # (un type embarqué 19 000 fois) étaient reparcourus pour chaque classe qui en hérite.
     unique_parents = {}
@@ -2699,7 +2702,6 @@ def inherit_instance_methods(apis, parents, hiding=None):
         return unique_parents.get(name, [])
 
     merged = {}
-    inherited = 0
     for name, (_ctors, own) in apis.items():
         methods = list(own)
         seen = {(m[1], tuple(m[2])) for m in methods}
@@ -5122,7 +5124,13 @@ def cpp_object_api(source):
                     # 'id' » sur une réponse juste (revue #246). Public, il relaie les `id` de A
                     # (cpp_resolve_usings) ; privé, il les masque sans rien relayer.
                     declared_names.add(using.group(2))
-                    if public:
+                    # Base désignée par un nom QUALIFIÉ (`using geo::A::id;`) : son dernier mot
+                    # nommait le `A` de premier niveau homonyme, dont les `id` étaient relayés à
+                    # tort — serveur refusé sur une réponse juste (revue #246). Comme une base
+                    # inconnue, elle n'amène rien (`id` reste masqué) ; `::A` est bien le `A` de
+                    # premier niveau.
+                    qualified = "::" in using.group(1).lstrip(":")
+                    if public and not qualified:
                         class_usings.append((designated, using.group(2)))
             else:
                 declared = CPP_DECLARED_NAME.search(head)
@@ -5197,8 +5205,9 @@ def cpp_object_api(source):
     all_bases = {klass: [(b, virtual) for b, virtual in found if b in apis]
                  for klass, found in all_bases.items()}
     lookups = {}
-    cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
-    merged = inherit_instance_methods(apis, parents, hiding)
+    # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS.
+    brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups)
+    merged = inherit_instance_methods(apis, parents, hiding, inherited=brought)
     # Héritage MULTIPLE : un nom hérité de deux bases (`A::id` et `B::id`) est ambigu pour le
     # compilateur — l'appel `->id()` du serveur faisait refuser tout le programme, même si le
     # harnais ne s'en sert pas. Il n'est pas proxifié.
@@ -5312,7 +5321,8 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
     `D : B, C` appelle `B::f`).
 
     `lookups` : mémo (classe, nom) → résultat, partagé entre les appels d'une même extraction ;
-    chaque classe n'est ainsi résolue qu'une fois par nom, sur ses bases une seule fois chacune.
+    chaque classe n'est ainsi résolue qu'une fois par nom, sur ses bases une seule fois chacune
+    (et ses bases virtuelles calculées une fois).
     Bornes : au plus MAX_ANCESTORS niveaux et MAX_ANCESTORS bases directes par classe, au plus
     MAX_LOOKUP_SOURCES sous-objets ; au-delà (ou sur un cycle, impossible en C++ compilé), le
     nom est tenu pour ambigu — deux entrées rendues — et n'est pas relayé."""
@@ -5320,18 +5330,25 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
     on_path = set()
     ambiguous = [(klass, None), (klass, None)]
 
+    # Bases VIRTUELLES de chaque classe (à toute profondeur), calculées UNE fois par classe et
+    # gardées dans le mémo partagé (clé None, distincte des clés (classe, nom)) : le parcours
+    # était refait pour chaque paire de déclarations comparées par la domination (revue #246).
+    virtual_bases = memo.setdefault(None, {})
+
     def has_virtual_base(holder, virtual_base):
         # `virtual_base` est-elle une base VIRTUELLE de `holder` (à toute profondeur) ? Parcours
         # borné à MAX_ANCESTORS classes.
-        seen, queue = {holder}, collections.deque([holder])
-        while queue:
-            for b, virtual in all_bases.get(queue.popleft(), ()):
-                if virtual and b == virtual_base:
-                    return True
-                if b not in seen and len(seen) <= MAX_ANCESTORS:
-                    seen.add(b)
-                    queue.append(b)
-        return False
+        if holder not in virtual_bases:
+            found, seen, queue = set(), {holder}, collections.deque([holder])
+            while queue:
+                for b, virtual in all_bases.get(queue.popleft(), ()):
+                    if virtual:
+                        found.add(b)
+                    if b not in seen and len(seen) <= MAX_ANCESTORS:
+                        seen.add(b)
+                        queue.append(b)
+            virtual_bases[holder] = frozenset(found)
+        return virtual_base in virtual_bases[holder]
 
     def merge(bases, depth):
         if len(bases) > MAX_ANCESTORS:
@@ -5350,6 +5367,13 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
                 # sous-objet est le même.
                 sources[key] = (min(2, sources.get(key, 0) + count) if shared is None
                                 else max(sources.get(key, 0), count))
+                # Borne vérifiée PENDANT l'accumulation : vérifiée après la domination, qui
+                # compare les déclarations deux à deux, elle laissait passer des centaines de
+                # sous-objets (63 bases virtuelles à 8 déclarations chacune) — 297 s par cas
+                # pour 91 Ko (revue #246). Au-delà, le nom est tenu pour ambigu, même si la
+                # domination l'aurait réduit : il n'est pas relayé, jamais faussement.
+                if len(sources) > MAX_LOOKUP_SOURCES:
+                    return None
         if len(sources) > 1:
             for key in [k for k in sources if k[1] is not None]:
                 if any(other != key and has_virtual_base(other[0], key[1]) for other in sources):
@@ -5370,8 +5394,13 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
         memo[(name, ident)] = found
         return found
 
-    on_path.add(klass)
-    sources = merge(all_bases.get(klass, ()), 0)
+    # La recherche DEPUIS les bases de `klass` est mémoïsée aussi (clé à trois éléments : elle
+    # ignore la déclaration de `klass` elle-même, contrairement à lookup).
+    top = (klass, ident, "bases")
+    if top not in memo:
+        on_path.add(klass)
+        memo[top] = merge(all_bases.get(klass, ()), 0)
+    sources = memo[top]
     if sources is None:
         return ambiguous
     return sorted(((owner, shared) for (owner, shared), count in sources.items()
@@ -5380,19 +5409,28 @@ def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
 
 def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
     """Ajoute (EN PLACE) aux méthodes de chaque classe celles qu'un `using Base::nom;` PUBLIC y
-    amène. PURE quant au reste (testée).
+    amène, et rend leur nombre. PURE quant au reste (testée).
 
     `using A::id;` déclare `id` dans la classe : `c.id()` appelle les `id` publics de A (les siens
     ou ceux que la recherche trouve depuis A), même si A est une base privée, et une autre base
     qui déclare `id` ne rend plus l'appel ambigu (revue #246). Les surcharges que la classe
     déclare elle-même l'emportent (même nom, mêmes types). Chaque classe est résolue une fois,
     ses bases désignées d'abord ; un nom ambigu depuis la base désignée (le `using` ne compile
-    pas) ou une base inconnue n'amènent rien."""
+    pas) ou une base inconnue n'amènent rien.
+
+    Bornes (SubmissionRefused), celles de inherit_instance_methods : au plus MAX_ANCESTORS
+    classes résolues en chaîne (une base désignée qui en désigne une autre…), et au plus
+    MAX_INHERITED_METHODS méthodes amenées en tout — budget que inherit_instance_methods
+    poursuit. Une base à 972 surcharges reprise par cent dérivées `using A::f;` en amenait
+    98 000, et un serveur de 89 Mo construit avant toute compilation (revue #246). La chaîne est
+    résolue ITÉRATIVEMENT : récursive, une chaîne de 1 200 classes écrite de la dérivée vers la
+    base levait RecursionError — 502 sans verdict."""
     if not any(usings.values()):
-        return
+        return 0
     memo = {} if lookups is None else lookups
     done, in_progress = set(), set()
     by_name = {}          # classe résolue -> nom -> ses méthodes : un `using` ne lit que les siennes
+    brought = 0
 
     def methods_named(owner, ident):
         if owner not in by_name:
@@ -5401,34 +5439,63 @@ def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None):
                 index.setdefault(method[1], []).append(method)
         return by_name[owner].get(ident, ())
 
-    def resolve(klass):
-        if klass in done or klass in in_progress or klass not in apis:
-            return
-        in_progress.add(klass)
+    def owner_of(designated, ident):
+        # Classe unique qui déclare `ident` pour `using designated::ident;`, ou None.
+        if designated not in apis:
+            return None
+        if ident in hiding.get(designated, ()):
+            return designated
+        owners = cpp_name_origins(designated, ident, all_bases, hiding, memo)
+        return owners[0][0] if len(owners) == 1 else None
+
+    def finish(klass):
+        # Toutes les classes désignées par `klass` sont résolues (ou sur la chaîne en cours,
+        # cycle impossible en C++ compilé : elles n'amènent rien).
+        nonlocal brought
         own = apis[klass][1]
         present = {(m[1], tuple(m[2])) for m in own}
         for designated, ident in usings.get(klass, ()):
-            if designated not in apis:
+            owner = owner_of(designated, ident)
+            if owner is None or owner in in_progress:
                 continue
-            if ident in hiding.get(designated, ()):
-                owners = [(designated, None)]
-            else:
-                owners = cpp_name_origins(designated, ident, all_bases, hiding, memo)
-            if len(owners) != 1:
-                continue
-            resolve(owners[0][0])
-            if owners[0][0] in in_progress:
-                continue
-            for method in methods_named(owners[0][0], ident):
+            for method in methods_named(owner, ident):
                 key = (method[1], tuple(method[2]))
                 if key not in present:
                     present.add(key)
                     own.append(method)
+                    brought += 1
+                    if brought > MAX_INHERITED_METHODS:
+                        raise SubmissionRefused(
+                            "Hiérarchie trop étendue pour la notation : les méthodes amenées par "
+                            "`using Base::nom;` dépassent %d, toutes classes confondues. Réduisez "
+                            "le nombre de surcharges ou de classes dérivées qui les reprennent."
+                            % MAX_INHERITED_METHODS)
         in_progress.discard(klass)
         done.add(klass)
 
-    for klass in list(apis):
-        resolve(klass)
+    for start in list(apis):
+        if start in done:
+            continue
+        # Pile explicite : (classe, classes désignées qu'il reste à résoudre avant elle).
+        in_progress.add(start)
+        stack = [(start, iter(usings.get(start, ())))]
+        while stack:
+            klass, pending = stack[-1]
+            for designated, ident in pending:
+                owner = owner_of(designated, ident)
+                if owner is not None and owner not in done and owner not in in_progress:
+                    if len(stack) > MAX_ANCESTORS:
+                        raise SubmissionRefused(
+                            "Hiérarchie trop profonde pour la notation : « %s » reprend par "
+                            "`using Base::nom;` des méthodes à travers plus de %d classes du "
+                            "code soumis. Réduisez la profondeur d'héritage." % (start, MAX_ANCESTORS))
+                    in_progress.add(owner)
+                    stack.append((owner, iter(usings.get(owner, ()))))
+                    break
+            else:
+                stack.pop()
+                finish(klass)
+    return brought
 
 
 def cpp_drop_ambiguous(merged, apis, all_bases, hiding, lookups=None):
@@ -6569,12 +6636,19 @@ def _rust_impl_entries(source):
     return blocks
 
 
+MAX_RUST_MODULE_DEPTH = 32
+
+
 def _rust_module_paths(src_text, depths, positions):
     """Chemin des modules (`mod a { mod b {` → ("a", "b")) qui contiennent chaque position, si
     elle est DIRECTEMENT dans ces modules (pas dans un corps de fonction) ; None sinon. PURE.
 
     Un seul balayage dans l'ordre du texte, avec une pile de modules ouverts : chercher les
-    modules englobants de chaque position serait quadratique sur des milliers de `mod`."""
+    modules englobants de chaque position serait quadratique sur des milliers de `mod`.
+    Au-delà de MAX_RUST_MODULE_DEPTH modules imbriqués, le chemin vaut None (trait non
+    importable, donc non relayé) : recopier une pile de n modules à chaque position coûterait
+    n²/2 en temps et en mémoire (revue #246 : 14 000 `mod a{` imbriqués → 17 s et 800 Mo par
+    cas). Aucun exercice n'imbrique autant de modules."""
     events = [(m.end() - 1, 0, m) for m in RUST_MOD.finditer(src_text)]
     events += [(pos, 1, None) for pos in positions]
     events.sort(key=lambda e: (e[0], e[1]))
@@ -6586,8 +6660,10 @@ def _rust_module_paths(src_text, depths, positions):
         if kind == 0:
             stack.append((block_end(src_text, pos), mod.group(1)))
         else:
-            path = tuple(name for _, name in stack)
-            paths[pos] = path if depths[pos] == len(path) else None
+            if depths[pos] != len(stack) or len(stack) > MAX_RUST_MODULE_DEPTH:
+                paths[pos] = None
+            else:
+                paths[pos] = tuple(name for _, name in stack)
     return paths
 
 

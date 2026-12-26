@@ -961,6 +961,21 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void cpp_round_60_using_forms() {
+        // `using geo::A::id;` : la base désignée est `geo::A`, pas le `A` de premier niveau
+        // homonyme, dont le `id(int)` était relayé — serveur refusé sur une réponse juste
+        // (revue #246). Rien n'est relayé, et le harnais qui n'appelle que `k` est noté.
+        gradedThenWrong("C++", "C c; return c.k() == 4;", """
+                struct A { int id(int x) { return x; } };
+                namespace geo { struct A { int id() { return 1; } }; }
+                struct C : geo::A {
+                    using geo::A::id;
+                    int k() { return 4; }
+                };
+                """, "return 4;", "return 5;");
+    }
+
+    @Test
     void cpp_explicit_and_virtual() {
         String h = "return Carre(3).aire() == 9;";
         String code = """

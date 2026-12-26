@@ -2626,6 +2626,36 @@ class CoverageRound59Test(unittest.TestCase):
             supervisor.rust_implemented_traits(chunk * 5000)
             self.assertLess(time.perf_counter() - begin, 10.0, chunk)
 
+    def test_rust_nested_modules_stay_linear(self):
+        # Revue #246 : `RUST_MOD` est ancré en début de ligne, donc l'imbrication se provoque
+        # avec un `mod` par ligne. 14 000 modules imbriqués coûtaient 17 s et 800 Mo par cas.
+        def analyse(src):
+            supervisor.rust_object_api(src)
+            supervisor.rust_implemented_traits(src)
+        def prepare(n):
+            return ("pub fn f(a: i32) -> i32 { a }\n"
+                    + "pub mod a{\npub trait T { fn t(&self); }\nimpl T for u8 { fn t(&self) {} }\n" * n,)
+        self.assertLess(growth_ratio(analyse, prepare, 500, 8000), 3.0)
+        tracemalloc.start()
+        try:
+            analyse(*prepare(2000))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 60_000_000)
+
+    def test_rust_module_path_is_bounded(self):
+        # Au-delà de la borne, le chemin vaut None : le trait n'est pas importable, donc ses
+        # méthodes ne sont pas relayées (le serveur compile) ; en deçà, il est résolu.
+        def path_of_trait(depth):
+            src = "pub mod m {\n" * depth + "pub trait N { fn n(&self); }\n" + "}\n" * depth
+            depths, _ = supervisor._closings(src)
+            pos = src.index("N {")
+            return supervisor._rust_module_paths(src, depths, [pos])[pos]
+        bound = supervisor.MAX_RUST_MODULE_DEPTH
+        self.assertEqual(("m",) * bound, path_of_trait(bound))
+        self.assertIsNone(path_of_trait(bound + 1))
+
     FROM = ("pub struct P { x: i32 }\n"
             "impl P {\n    pub fn new(x: i32) -> Self { P { x } }\n"
             "    pub fn get(&self) -> i32 { self.x }\n}\n"
@@ -3087,6 +3117,111 @@ class CoverageCppRound59Test(unittest.TestCase):
         self.assertEqual([b[0] for b in supervisor.cpp_namespace_blocks(src, {"a::b", "z"})],
                          ["a::b", "a::b"])
         self.assertEqual(supervisor.cpp_namespace_blocks(src, {"b"}), [])
+
+
+class CoverageCppRound60Test(unittest.TestCase):
+    """Héritage C++ (revue #246, 60e tour) : coût de la recherche de nom à bases virtuelles
+    nombreuses, budget et profondeur des `using Base::nom;`, base désignée par un nom qualifié."""
+
+    NL = chr(10)
+
+    def _api(self, src):
+        return {name: [(m[1], m[2]) for m in methods]
+                for name, _ctors, methods in supervisor.cpp_object_api(src)}
+
+    @staticmethod
+    def _virtual_fan(virtuals, classes=1):
+        # Z0..Z59 ; O0..O7 : Z0..Z59 avec f ; V0..Vn : O0..O7 ; P avec f ; Yk : P, virtual V…
+        # avec g. C++ valide : `f` est ambigu sur Yk (P::f et les Oi::f), `g` seul est relayé.
+        zs = ", ".join("Z%d" % z for z in range(60))
+        os_ = ", ".join("O%d" % o for o in range(8))
+        parts = ["struct Z%d {};" % z for z in range(60)]
+        parts += ["struct O%d : %s { int f(); };" % (o, zs) for o in range(8)]
+        parts += ["class V%d : %s { };" % (v, os_) for v in range(virtuals)]
+        parts.append("struct P { int f(); };")
+        vs = ", ".join("virtual V%d" % v for v in range(virtuals))
+        parts += ["struct Y%d : P, %s { int g(); };" % (y, vs) for y in range(classes)]
+        return chr(10).join(parts) + chr(10)
+
+    # 1. Bornes de la recherche de nom vérifiées pendant l'accumulation, bases virtuelles une
+    #    fois par classe : 297 s par cas pour 91 Ko avant.
+    def test_many_virtual_bases_lookup_is_bounded(self):
+        def prepare(size):
+            return (supervisor.blank_code(self._virtual_fan(size)),)
+        # Mesuré : environ 1 ; plus de 100 avant (domination quadratique dans les sous-objets,
+        # chaque comparaison refaisant un parcours des bases).
+        ratio = growth_ratio(supervisor.cpp_object_api, prepare, 7, 63)
+        self.assertLess(ratio, 4, "recherche de nom quadratique (rapport %.1f)" % ratio)
+        started = time.perf_counter()
+        api = self._api(supervisor.blank_code(self._virtual_fan(63, 100)))
+        self.assertLess(time.perf_counter() - started, 10)
+        self.assertEqual(api["Y0"], [("g", [])])
+        self.assertEqual(api["Y99"], [("g", [])])
+        # La domination reste juste, bases virtuelles mémoïsées comprises : B::f domine A::f.
+        bases = {"D": [("B", False), ("C", False)], "B": [("A", True)], "C": [("A", True)]}
+        memo = {}
+        for _ in range(2):
+            self.assertEqual(supervisor.cpp_name_origins("D", "f", bases, {"A": {"f"}, "B": {"f"}},
+                                                         memo), [("B", None)])
+
+    # 2. Méthodes amenées par `using` : même budget que les méthodes héritées.
+    def test_using_methods_count_in_inherited_budget(self):
+        import itertools
+        sigs = [t for n in (5, 6) for t in itertools.product(["int", "long", "double"], repeat=n)]
+        src = ("struct A {" + self.NL
+               + "".join("int f(%s){return 0;}" % ",".join(t) + self.NL for t in sigs) + "};"
+               + self.NL + "".join("struct C%d:A{using A::f;};" % k + self.NL for k in range(100)))
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.cpp_object_api(supervisor.blank_code(src))
+        self.assertIn("trop étendue", str(refused.exception))
+        self.assertIn("using Base::nom;", str(refused.exception))
+        # Le nombre amené est rendu, et inherit_instance_methods le reprend dans son budget.
+        apis = {"A": ([[]], [("int", "f", []), ("int", "f", ["int"])]), "C": ([[]], [])}
+        self.assertEqual(supervisor.cpp_resolve_usings(apis, {"C": [("A", False)]}, {"A": {"f"}},
+                                                       {"C": [("A", "f")]}), 2)
+        self.assertEqual(supervisor.cpp_resolve_usings(apis, {}, {}, {}), 0)
+        plain = {"A": ([[]], [("int", "f", [])]), "C": ([[]], [])}
+        self.assertEqual(len(supervisor.inherit_instance_methods(
+            plain, {"C": "A"}, {}, inherited=supervisor.MAX_INHERITED_METHODS - 1)["C"]), 1)
+        with self.assertRaises(supervisor.SubmissionRefused):
+            supervisor.inherit_instance_methods(plain, {"C": "A"}, {},
+                                                inherited=supervisor.MAX_INHERITED_METHODS)
+
+    # 3. Chaîne de `using` résolue itérativement et bornée : RecursionError (502) avant.
+    def test_using_chain_is_iterative_and_bounded(self):
+        def chain(size):
+            lines = ["struct C%d : C%d { using C%d::f; };" % (k, k - 1, k - 1)
+                     for k in range(size, 0, -1)]
+            return self.NL.join(lines + ["struct C0 { int f() { return 1; } };", ""])
+        with self.assertRaises(supervisor.SubmissionRefused) as refused:
+            supervisor.cpp_object_api(supervisor.blank_code(chain(1200)))
+        self.assertIn("trop profonde", str(refused.exception))
+        # Chaîne courte écrite à l'envers : `f` remonte jusqu'à la dernière dérivée.
+        api = self._api(supervisor.blank_code(chain(30)))
+        self.assertEqual(api["C30"], [("f", [])])
+        # Directement, sans inherit_instance_methods : refus au-delà de MAX_ANCESTORS maillons.
+        depth = supervisor.MAX_ANCESTORS + 2
+        apis = {"C%d" % k: ([[]], [] if k else [("int", "f", [])]) for k in range(depth)}
+        usings = {"C%d" % k: [("C%d" % (k - 1), "f")] for k in range(1, depth)}
+        hiding = {"C%d" % k: {"f"} for k in range(depth)}
+        bases = {"C%d" % k: [("C%d" % (k - 1), False)] for k in range(1, depth)}
+        reversed_apis = dict(reversed(list(apis.items())))
+        with self.assertRaises(supervisor.SubmissionRefused):
+            supervisor.cpp_resolve_usings(reversed_apis, bases, hiding, usings)
+
+    # 4. `using geo::A::id;` : le `A` de premier niveau homonyme n'est pas la base désignée.
+    def test_qualified_using_base_relays_nothing(self):
+        src = self.NL.join(["struct A { int id(int x) { return x; } };",
+                            "namespace geo { struct A { int id() { return 1; } }; }",
+                            "struct C : geo::A {", "    using geo::A::id;",
+                            "    int k() { return 4; }", "};", ""])
+        # Relayé, `id(int)` du `A` de premier niveau faisait refuser le serveur.
+        self.assertEqual(self._api(src)["C"], [("k", [])])
+        # `::A` est le `A` de premier niveau : relayé.
+        top = self.NL.join(["struct A { int id(int x) { return x; } };",
+                            "struct C : A {", "    using ::A::id;",
+                            "    int k() { return 4; }", "};", ""])
+        self.assertEqual(self._api(top)["C"], [("k", []), ("id", ["int"])])
 
 
 class Review24Test(unittest.TestCase):
