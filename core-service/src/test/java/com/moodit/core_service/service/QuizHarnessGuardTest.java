@@ -313,11 +313,15 @@ class QuizHarnessGuardTest {
         var h = List.of(harness("a"));
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "ab", 1, h)))
                 .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "Ca", "b", 1, h)));
-        // Préfixe de longueur : sans lui, "1:" + "a" et "1" + ":a" se confondraient.
+        // Frontières des champs (longueur puis « : » en tête de chacun) : "1:" + "a" et "1" + ":a"
+        // ne se confondent pas.
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "1:a", 1, h)))
                 .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C1:", "a", 1, h)));
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
                 .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 2, h)));
+        // Langage seul différent (même code, mêmes harnais) : C et C++ ne partagent pas un verdict.
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C++", "x", 1, h)));
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
                 .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1,
                         List.of(new ExecutionClient.Harness("a", "return f(2) == 2;", 1)))));

@@ -46,12 +46,20 @@ class HarnessProbeClassifierTest {
     @Test
     @DisplayName("Réussi, harnais qui a tourné, langage non concerné → ne bloque pas")
     void sansPreuve_neBloquePas() {
-        assertThat(HarnessProbeClassifier.blockingDiagnostic("C", "", true, PREFIX + "x: error")).isNull();
-        assertThat(blocking("C", "", "Le harnais a renvoyé faux")).isNull();
-        assertThat(blocking("C", "", "Échec de compilation :\nsolution.c:1: error")).isNull();
-        assertThat(blocking("SQL", "", PREFIX + "x: error")).isNull();
-        assertThat(blocking(null, "", PREFIX + "x: error")).isNull();
-        assertThat(blocking("C", "", null)).isNull();
+        // Code de départ NON vide : chaque règle est exercée, pas le seul court-circuit du vide.
+        String start = "int f(int x) { return x; }";
+        assertThat(HarnessProbeClassifier.blockingDiagnostic("C", start, true, PREFIX + "x: error")).isNull();
+        assertThat(blocking("C", start, "Le harnais a renvoyé faux")).isNull();
+        // Le code de départ ne compile pas SEUL : rien n'est prouvé contre le harnais.
+        assertThat(blocking("C", start, "Échec de compilation :\nsolution.c:1: error")).isNull();
+        assertThat(blocking("C", start, "Échec de compilation : solution.c:1: error")).isNull();
+        // Langage sans règle de blocage (ni compilé ni proxifié) ou inconnu.
+        assertThat(blocking("SQL", start, PREFIX + "x: error")).isNull();
+        assertThat(blocking("Brainfuck", start, PREFIX + "x: error")).isNull();
+        assertThat(blocking(null, start, PREFIX + "x: error")).isNull();
+        assertThat(blocking("C", start, null)).isNull();
+        // Témoin : le même diagnostic, préfixé du harnais, bloque bien.
+        assertThat(blocking("C", start, PREFIX + "x: error")).isNotNull();
     }
 
     @Test

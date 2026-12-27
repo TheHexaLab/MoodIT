@@ -10182,8 +10182,9 @@ def direct_c_source(student_source, harness, cpp=False, renames=()):
     harnais APRÈS lui (un en-tête que l'étudiant n'inclut pas ne lui donne rien de plus que
     seul), harnais, point d'entrée. PURE (testée).
 
-    `renames` : fonctions soumises que le harnais ne nomme pas et qu'un en-tête du harnais
-    déclare déjà (`int pow(int, int)`, `int abs(int)` — direct_renames). Renommées le temps du
+    `renames` : noms soumis de premier niveau que le harnais ne nomme pas et qu'un en-tête du
+    harnais déclare déjà — les fonctions (`int pow(int, int)`, `int abs(int)`), puis, en second
+    repli, aussi les variables et les types (`int y1;` — direct_renames). Renommés le temps du
     code soumis, elles ne heurtent plus ces en-têtes ; le chemin RPC, où le harnais ne les voit
     pas, n'avait pas ce conflit, et la contre-vérification envoyait en relecture le 0 mérité."""
     headers = "".join("#include <%s>\n" % h for h in c_harness_headers(cpp))

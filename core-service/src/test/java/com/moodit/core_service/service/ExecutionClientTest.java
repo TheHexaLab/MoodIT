@@ -117,7 +117,7 @@ class ExecutionClientTest {
                         + "{\"name\":\"cas B\",\"weight\":1,\"passed\":false,\"detail\":\"x\"}]", 0);
 
         List<ExecutionClient.CaseVerdict> verdicts = client(url, 2_000, 2_000)
-                .probe("C", "int f(void);", TWO_HARNESSES, 3_000);
+                .probe("C", "int f(void);", TWO_HARNESSES, 3_000, Long.MAX_VALUE);
 
         assertThat(verdicts).containsExactly(new ExecutionClient.CaseVerdict("cas A", true, null),
                 new ExecutionClient.CaseVerdict("cas B", false, "x"));
@@ -130,12 +130,12 @@ class ExecutionClientTest {
     void probe_aRevoir_rendLeCasEnCause() throws Exception {
         String url = startStub(502, "{\"detail\":\"cas B : Le harnais ne compile pas\\nerreur\","
                 + "\"cause\":\"a_revoir\"}", 0);
-        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE))
                 .containsExactly(new ExecutionClient.CaseVerdict("cas B", false, "Le harnais ne compile pas\nerreur"));
 
         server.stop(0);
         url = startStub(502, "{\"detail\":\"inconnu : x\",\"cause\":\"a_revoir\"}", 0);
-        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE))
                 .containsExactly(new ExecutionClient.CaseVerdict(null, false, "inconnu : x"));
 
         // Chaque cas jugé (execution-service de cette version) : tous classés en une tâche.
@@ -143,7 +143,7 @@ class ExecutionClientTest {
         url = startStub(502, "{\"detail\":\"cas B : y\",\"cause\":\"a_revoir\",\"cases\":["
                 + "{\"name\":\"cas A\",\"review\":true,\"detail\":\"x\"},"
                 + "{\"name\":\"cas B\",\"review\":true,\"detail\":\"y\"}]}", 0);
-        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null)).containsExactly(
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE)).containsExactly(
                 new ExecutionClient.CaseVerdict("cas A", false, "x"), new ExecutionClient.CaseVerdict("cas B", false, "y"));
     }
 
@@ -151,20 +151,19 @@ class ExecutionClientTest {
     @DisplayName("Sonde : 502 « sans_verdict » → rien de prouvé (liste vide), pas une indisponibilité")
     void probe_sansVerdict_rienDeProuve() throws Exception {
         String url = startStub(502, "{\"cause\":\"sans_verdict\"}", 0);
-        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null)).isEmpty();
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE)).isEmpty();
     }
 
     @Test
-    @DisplayName("Sonde : délai de lecture borné (elle tourne pendant la requête d'enregistrement)")
+    @DisplayName("Sonde : délai de lecture borné par maxReadMs et par le budget du serveur")
     void probe_delaiBorne() throws Exception {
-        assertThat(ExecutionClient.PROBE_MAX_READ_MS).isLessThan(300_000);
         // maxReadMs : la sonde abandonne à son terme, sans attendre la réponse.
         String url = startStub(200, "[]", 3_000);
         long start = System.nanoTime();
         assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, 300))
                 .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
         assertThat(java.time.Duration.ofNanos(System.nanoTime() - start).toMillis()).isLessThan(2_500);
-        assertThat(client(url, 2_000, 2_000).probeServerBudgetMs("C", 2, null)).isGreaterThan(ExecutionClient.PROBE_MAX_READ_MS);
+        assertThat(client(url, 2_000, 2_000).probeServerBudgetMs("C", 2, null)).isGreaterThan(QuizHarnessGuard.PUBLISH_WAIT_MS);
     }
 
     @Test
@@ -174,14 +173,14 @@ class ExecutionClientTest {
         for (String[] reply : new String[][] {{"500", "{}"}, {"502", "{\"cause\":\"indisponible\"}"},
                 {"429", "{}"}, {"200", ""}}) {
             String url = startStub(Integer.parseInt(reply[0]), reply[1], 0);
-            assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+            assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE))
                     .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
             server.stop(0);
             last = url;
         }
         String url = last;
         server = null;
-        assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+        assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, Long.MAX_VALUE))
                 .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
     }
 

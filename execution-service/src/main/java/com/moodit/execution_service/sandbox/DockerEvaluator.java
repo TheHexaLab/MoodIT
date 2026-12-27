@@ -526,8 +526,9 @@ public class DockerEvaluator {
             for (JsonNode result : root.path("results")) {
                 boolean review = result.path("a_revoir").asBoolean(false);
                 String detail = result.path("detail").asString("");
-                // Verdict « réussi » jamais transmis ici : la tentative n'est pas notée, et la
-                // sonde de publication ne lit que les cas qui n'ont pas pu tourner.
+                // Chaque cas, avec son drapeau `review` et son détail — PAS son verdict « réussi » :
+                // la tentative n'est pas notée, et la sonde de publication ne bloque que sur un
+                // diagnostic « Le harnais ne compile pas » (le détail d'un cas réussi est vide).
                 reviewed.add(new NeedsReviewException.CaseReview(result.path("name").asString(""), review,
                         truncateReason(detail)));
                 if (review && reason == null) {

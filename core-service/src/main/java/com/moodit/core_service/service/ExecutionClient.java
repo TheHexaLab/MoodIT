@@ -553,29 +553,15 @@ public class ExecutionClient {
     public record CaseVerdict(String name, boolean passed, String detail) {}
 
     /**
-     * Durée maximale d'une sonde : elle tourne PENDANT la requête d'enregistrement, que le proxy
-     * du frontend coupe à 300 s (frontend/Dockerfile, location /api/). Au-delà, core abandonne
-     * AVANT lui — rien n'est écrit, l'enseignant réessaie —, au lieu d'un 504 suivi d'une
-     * écriture tardive (et d'un quiz en double au nouvel essai d'une création).
-     */
-    static final long PROBE_MAX_READ_MS = 240_000;
-
-    /**
      * Sonde d'une question (#116) : son CODE DE DÉPART joué contre ses harnais, par le chemin
-     * de la correction, UN essai, en {@link #PROBE_MAX_READ_MS} au plus. Rend les verdicts dans
+     * de la correction, UN essai, en {@code maxReadMs} au plus (≥ 1) — {@code Long.MAX_VALUE} :
+     * le budget du serveur seul (la sonde de fond de QuizHarnessGuard). Rend les verdicts dans
      * l'ordre des harnais. Un 502 {@code a_revoir} (un harnais n'a pas pu tourner) rend chaque
      * cas jugé ({@code cases}), ou, d'un execution-service antérieur, le seul cas en cause
      * rattaché par le préfixe « <nom> : » de la raison ({@code name} null s'il n'est pas
      * reconnu). Un 502 {@code sans_verdict} ne prouve rien : liste vide. Toute autre issue
      * (indisponible, saturé, injoignable, délai) lève {@link CodeVerificationUnavailableException}.
      */
-    public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
-            Integer timeoutMs) {
-        return probe(language, startCode, harnesses, timeoutMs, PROBE_MAX_READ_MS);
-    }
-
-    /** Comme {@link #probe(String, String, List, Integer)}, en {@code maxReadMs} au plus (≥ 1) —
-     *  {@code Long.MAX_VALUE} : le budget du serveur seul (sonde de fond, cf. QuizHarnessGuard). */
     public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
             Integer timeoutMs, long maxReadMs) {
         Integer timeout = boundedTimeout(timeoutMs);
@@ -608,10 +594,9 @@ public class ExecutionClient {
 
     /**
      * Pire durée, côté execution-service, de la sonde d'une question à {@code harnessCount}
-     * harnais (le budget de lecture de la correction) : une sonde que core abandonne continue
-     * d'y tourner jusque-là.
+     * harnais (le budget de lecture de la correction) : le délai de lecture de la sonde de fond.
      */
-    public long probeServerBudgetMs(String language, int harnessCount, Integer timeoutMs) {
+    long probeServerBudgetMs(String language, int harnessCount, Integer timeoutMs) {
         return readTimeoutMs(language, workUnits(language, harnessCount), boundedTimeout(timeoutMs));
     }
 

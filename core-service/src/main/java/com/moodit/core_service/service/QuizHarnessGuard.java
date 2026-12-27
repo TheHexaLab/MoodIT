@@ -36,7 +36,7 @@ import org.springframework.stereotype.Service;
  *
  * <p>Les sondes tournent dans une tâche de fond, UNE à la fois par enseignant (elles prennent
  * des places du sandbox partagées avec la correction des étudiants). La requête attend au plus
- * {@link ExecutionClient#PROBE_MAX_READ_MS} — elle répond avant le délai du proxy (300 s) — puis
+ * {@link #PUBLISH_WAIT_MS} — elle répond avant le délai du proxy (300 s) — puis
  * rend 503 « en cours » ; la tâche continue, et ses résultats sont gardés
  * ({@link #RESULT_TTL_MS}, par contenu de question) : le nouvel essai reprend où elle en est,
  * au lieu de tout resonder, ou d'attendre une fin estimée au pire.
@@ -45,6 +45,14 @@ import org.springframework.stereotype.Service;
 public class QuizHarnessGuard {
 
     private static final Logger log = LoggerFactory.getLogger(QuizHarnessGuard.class);
+
+    /**
+     * Attente maximale de la requête d'enregistrement : le proxy du frontend la coupe à 300 s
+     * (frontend/Dockerfile, location /api/). Core répond AVANT lui — 503 « en cours », rien
+     * d'écrit, la sonde continue en tâche de fond —, au lieu d'un 504 suivi d'une écriture
+     * tardive (et d'un quiz en double au nouvel essai d'une création).
+     */
+    static final long PUBLISH_WAIT_MS = 240_000;
 
     /** Diagnostic montré à l'enseignant : borné, comme celui du superviseur. */
     static final int MAX_DIAGNOSTIC = 1500;
@@ -78,7 +86,7 @@ public class QuizHarnessGuard {
     @Autowired
     public QuizHarnessGuard(QuizService quizService, ExecutionClient executionClient) {
         this(quizService, executionClient, Executors.newVirtualThreadPerTaskExecutor(),
-                ExecutionClient.PROBE_MAX_READ_MS, System::currentTimeMillis);
+                PUBLISH_WAIT_MS, System::currentTimeMillis);
     }
 
     QuizHarnessGuard(QuizService quizService, ExecutionClient executionClient, ExecutorService executor,

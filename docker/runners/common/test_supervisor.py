@@ -8959,10 +8959,19 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertTrue(supervisor.needs_review(err))
         # Le code soumis est mort AUSSI pendant l'appel RPC (message du noteur) : les deux chemins
         # l'accordent, le 0 de l'interruption reste.
-        died = self.outcome(detail="[MOODIT] processus etudiant termine")
-        (out, err), _ = self.run_cross(died, None, (supervisor.DIRECT_UNFINISHED, None))
-        self.assertIs(died, out)
-        self.assertIsNone(err)
+        # Les DEUX marqueurs des noteurs, avec ou sans le préfixe du superviseur.
+        for detail in ("[MOODIT] processus etudiant termine", "processus etudiant termine",
+                       "[MOODIT] appel refuse par le code soumis", "appel refuse par le code soumis"):
+            with self.subTest(detail=detail):
+                died = self.outcome(detail=detail)
+                (out, err), _ = self.run_cross(died, None, (supervisor.DIRECT_UNFINISHED, None))
+                self.assertIs(died, out)
+                self.assertIsNone(err)
+        # Détail ordinaire (sans marqueur) : toujours sans verdict, relecture.
+        (out, err), _ = self.run_cross(self.outcome(detail="Le harnais a renvoyé faux"), None,
+                                       (supervisor.DIRECT_UNFINISHED, None))
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_NO_VERDICT, err)
 
     def test_disagreement_sends_to_review_never_to_pass(self):
         (out, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_PASS, None))
