@@ -46,9 +46,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * Verdicts de code ({@code Submission_Test_Case}) écrits par un VRAI JPA (#116) : les tests
- * unitaires mockent les dépôts, et un double enregistrement du même verdict (save puis ajout à la
- * collection en cascade) n'y était pas visible — au flush, EntityExistsException, et plus aucune
- * tentative de code n'était notée. Le test n'est PAS transactionnel : la correction ouvre ses
+ * unitaires mockent les dépôts, et ne voient ni le mapping (clé composite, cascade, orphanRemoval)
+ * ni ce que relit une transaction suivante — verdicts gardés, notation manuelle, relance, quiz
+ * formatif, et le score recalculé à partir de ces lignes. Le test n'est PAS transactionnel : la correction ouvre ses
  * propres transactions (REQUIRES_NEW dans failGrading), qui ne verraient pas des données non
  * validées — chaque étape est donc vraiment validée, comme en production.
  */
@@ -170,6 +170,10 @@ class QuizServiceVerdictPersistenceTest {
 
     Attempt review = attemptRepository.findById(attemptId).orElseThrow();
     assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
+    // Pendant la revue, l'étudiant voit sa tentative sans note.
+    // (Service hors proxy Spring : la transaction de lecture est ouverte ici.)
+    inTx(() -> assertThat(quizService.getMyAttempts(quizId, "etu@test.ca"))
+        .singleElement().satisfies(a -> assertThat(a.getEarned()).isNull()));
     assertThat(review.getReviewReason()).isEqualTo("Question 2 — cas c : API absente");
     assertThat(verdicts()).containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false));
 
@@ -178,6 +182,9 @@ class QuizServiceVerdictPersistenceTest {
     assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
     assertThat(verdicts())
         .containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false, blocked, true));
+    // Score relu en base : 1 cas sur 2 de la question 1 (2/4) + la question notée à la main (4/4).
+    inTx(() -> assertThat(quizService.getAttemptResult(attemptId, "etu@test.ca").getEarned())
+        .isEqualTo(6.0));
   }
 
   @Test

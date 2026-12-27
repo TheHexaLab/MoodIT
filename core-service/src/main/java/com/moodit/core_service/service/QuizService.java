@@ -703,7 +703,9 @@ public class QuizService {
 
     /**
      * Défaillance de correction : SUPPRIME la tentative pending (jamais de pending coincé) et notifie
-     * l'auteur ({@code quiz:attempt-failed}). Seule la suppression est CRITIQUE ; le lookup du
+     * l'auteur ({@code quiz:attempt-failed}). Exception : un harnais qui n'a pas pu tourner
+     * ({@link CodeVerificationNeedsReviewException}) garde TOUJOURS la tentative à revoir, avec
+     * son diagnostic ({@code review_reason}) et les verdicts des autres questions Code. Seule la suppression est CRITIQUE ; le lookup du
      * destinataire et le push sont best-effort (à défaut, le front retombe sur son polling). Une
      * {@link CodeVerificationUnavailableException} est attendue (sandbox indisponible) ; toute autre
      * exception est un incident, journalisé.
@@ -839,7 +841,8 @@ public class QuizService {
 
     /**
      * Tentatives « à revoir » d'un quiz (#116, S4), pour l'enseignant : leur correction a échoué
-     * et failGrading les a gardées (relance, ou plafond atteint). Autorisation par rôle assurée en amont par le
+     * et failGrading les a gardées (harnais qui n'a pas pu tourner, avec son diagnostic et les
+     * verdicts des autres questions Code ; relance ; ou plafond atteint). Autorisation par rôle assurée en amont par le
      * permission-service (gestionnaires du contenu du quiz).
      */
     @Transactional(readOnly = true)
@@ -1147,10 +1150,9 @@ public class QuizService {
                 verdict.setSubmission(s);
                 verdict.setTestCase(testCase);
                 verdict.setPassed(passed);
-                // save SEUL : l'ajouter AUSSI à testCaseResults (cascade ALL, clé composite
-                // assignée) faisait persister une seconde instance de la même clé au flush —
-                // EntityExistsException, et plus aucune tentative de code n'était notée. Une
-                // transaction suivante relit la collection depuis la base.
+                // Un seul enregistrement (save) : la collection testCaseResults n'est pas relue
+                // dans cette transaction — chaque lecture de score (computeAttemptResult) a la
+                // sienne et relit la base.
                 submissionTestCaseRepository.save(verdict);
             }
         }

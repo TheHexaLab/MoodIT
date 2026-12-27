@@ -1,7 +1,8 @@
 /**
  * Libellés du corps « Tentatives à revoir » d'un quiz (#116) : tentatives dont la correction
- * automatique a échoué et que core a gardées pour l'enseignant (relance en échec, ou plafond
- * d'échecs sans verdict atteint — cf. REVIEW_REASON, QuizView/quizAttempt.ts).
+ * automatique a échoué et que core a gardées pour l'enseignant (harnais qui n'a pas pu tourner,
+ * relance en échec, ou plafond d'échecs sans verdict atteint — cf. REVIEW_REASON,
+ * QuizView/quizAttempt.ts), avec le diagnostic et la notation manuelle des questions bloquées.
  * Passés via `labels` (en Partial) ; les champs omis prennent les défauts.
  */
 export interface ReviewAttemptsLabels {
@@ -40,7 +41,7 @@ export interface ReviewAttemptsLabels {
   manualSave: string;
   /** Fermer le panneau sans noter. */
   manualCancel: string;
-  /** Question sans énoncé. */
+  /** « Question N » : position dans le quiz, celle que nomme le diagnostic. */
   questionFallback: (index: number) => string;
 }
 

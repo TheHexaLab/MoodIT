@@ -79,6 +79,7 @@ export function ManualGradePanel({
           className={styles.primaryButton}
           aria-busy={saving}
           aria-disabled={saving}
+          aria-label={t.manualSave}
           onClick={() => {
             if (!saving) onSave(verdicts);
           }}

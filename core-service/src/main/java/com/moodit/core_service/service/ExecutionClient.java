@@ -141,10 +141,13 @@ public class ExecutionClient {
      *       {@code CONNECTION_TIMEOUT}, lecture des journaux, suppression) ;</li>
      *   <li><b>Compilés</b> — UN conteneur pour tout le job : une seule attente de file, puis le
      *       miroir du mur de DockerEvaluator (30 s + (N+2) × (run planché VM + 10 s + compilations
-     *       × 90 s + 5 s d'inventaire {@code javap}), 3 compilations par cas en Java et 2
-     *       ailleurs ; en C/C++, + 30 s d'outils par cas — sondes des noms réservés et
-     *       {@code nm} — et + 10 s de préprocesseur par job), plus UNE fois le cycle de vie du
-     *       conteneur hors mur (485 s).</li>
+     *       × 90 s + 5 s d'inventaire {@code javap}) par tentative, 3 compilations par cas en
+     *       Java et 2 ailleurs, 1 tentative en Java et 2 ailleurs (API de l'énoncé, puis celle du
+     *       code soumis) ; en C/C++, + 30 s d'outils par tentative — sondes des noms réservés et
+     *       {@code nm} — et + 10 s de préprocesseur par job ; hors Java, + 90 s de compilation
+     *       seule du code soumis par job ; et par cas la contre-vérification directe, un run et
+     *       une compilation, + 30 s de sonde en C/C++), plafonné à 15 min, plus UNE fois le
+     *       cycle de vie du conteneur hors mur (485 s).</li>
      * </ul>
      * Surestimer est sans danger (la correction tourne en tâche de fond) ; sous-estimer supprime
      * la tentative d'un étudiant pendant une correction encore en cours — le bug de #216.
