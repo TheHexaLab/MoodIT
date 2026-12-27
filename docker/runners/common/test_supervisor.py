@@ -8821,6 +8821,15 @@ class DirectCrossCheckTest(unittest.TestCase):
         def aborted(*args):
             raise supervisor.ToolAborted("sonde expirée")
 
+        def refused(*args, **kwargs):
+            raise supervisor.SubmissionRefused("trop de paramètres par défaut")
+
+        with unittest.mock.patch.object(supervisor, "c_signatures", refused):
+            # Lecture des signatures refusée : rien de renommé, et surtout rien de levé (une
+            # exception traversait le cas jusqu'à « erreur interne », sans verdict).
+            self.assertEqual((), supervisor.direct_renames(
+                "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
+
         with unittest.mock.patch.object(supervisor, "c_reserved_names", aborted):
             # Sonde interrompue : rien de renommé (au pire une relecture, jamais un 0).
             self.assertEqual((), supervisor.direct_renames(

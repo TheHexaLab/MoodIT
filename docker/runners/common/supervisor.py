@@ -10329,8 +10329,13 @@ def direct_renames(language, student_source, harness, case_dir, env):
         return ()
     cpp = language == "cpp"
     used = set(re.findall(r"[A-Za-z_]\w*", blank_code(harness or "")))
-    names = [name for _, name, _ in c_signatures(blank_code(student_source or ""), cpp=cpp)
-             if name != "main" and name not in used]
+    try:
+        signatures = c_signatures(blank_code(student_source or ""), cpp=cpp)
+    except SubmissionRefused:
+        # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — une
+        # relecture au pire. Levée, elle traversait le cas : « erreur interne », sans verdict.
+        return ()
+    names = [name for _, name, _ in signatures if name != "main" and name not in used]
     if not names:
         return ()
     compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")
