@@ -63,15 +63,16 @@ export interface QuestionDraft {
   testCases?: TestCaseDraft[];
 }
 
-/**
- * Enregistrement d'un quiz refusé par core (HTTP 400) avec un message lisible, en français, qui
- * nomme ce qu'il faut corriger (« Question 2 : un harnais dépasse 50000 caractères. »). L'éditeur
- * l'affiche tel quel : le « Réessayez » générique faisait renvoyer le même quiz, refusé à chaque
- * fois, sans dire quelle question corriger (#116).
- */
 /** Raison d'un refus d'enregistrement dont le texte vient des libellés de l'éditeur. */
 export type QuizSaveRejectionReason = 'tooLarge' | 'checkUnavailable' | 'checkRunning' | 'checkBusy';
 
+/**
+ * Enregistrement d'un quiz refusé. Sans `reason` : refus métier de core (HTTP 400) avec un
+ * message lisible, en français, qui nomme ce qu'il faut corriger (« Question 2 : un harnais
+ * dépasse 50000 caractères. »), affiché tel quel — le « Réessayez » générique faisait renvoyer le
+ * même quiz, refusé à chaque fois, sans dire quelle question corriger (#116). Avec `reason` (413,
+ * 503 marqués) : le texte vient des libellés de l'éditeur.
+ */
 export class QuizSaveRejectedError extends Error {
   /**
    * `tooLarge` : corps refusé par le gateway (HTTP 413, au-delà de 1 Mo). `checkUnavailable` :

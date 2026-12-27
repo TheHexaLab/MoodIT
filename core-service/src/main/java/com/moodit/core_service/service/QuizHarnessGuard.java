@@ -129,8 +129,8 @@ public class QuizHarnessGuard {
                     else if (r.diagnostic() != null) throw refusal(task.position(), r.caseName(), r.diagnostic());
                 }
                 if (missing.isEmpty()) return;
-                // Il faut attendre : une requête à la fois par enseignant (les autres, 503 « en
-                // cours ailleurs » tout de suite), sans quoi elles tenaient chacune un fil de requête.
+                // Il faut attendre : une requête à la fois par enseignant (les autres : 503 BUSY
+                // tout de suite), sans quoi elles tenaient chacune un fil de requête.
                 if (!registered) {
                     registered = true;
                     if (waiting.merge(owner, 1, Integer::sum) > MAX_WAITERS) {
