@@ -574,12 +574,13 @@ public class ExecutionClient {
         return probe(language, startCode, harnesses, timeoutMs, PROBE_MAX_READ_MS);
     }
 
-    /** Comme {@link #probe(String, String, List, Integer)}, en {@code maxReadMs} au plus (≥ 1). */
+    /** Comme {@link #probe(String, String, List, Integer)}, en {@code maxReadMs} au plus (≥ 1) —
+     *  {@code Long.MAX_VALUE} : le budget du serveur seul (sonde de fond, cf. QuizHarnessGuard). */
     public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
             Integer timeoutMs, long maxReadMs) {
         Integer timeout = boundedTimeout(timeoutMs);
         Map<String, Object> body = requestBody(language, startCode, harnesses, timeout, startCode);
-        long readTimeout = Math.max(1, Math.min(Math.min(PROBE_MAX_READ_MS, maxReadMs),
+        long readTimeout = Math.max(1, Math.min(maxReadMs,
                 probeServerBudgetMs(language, harnesses.size(), timeoutMs)));
         try {
             Verdict[] verdicts = post(body, readTimeout);

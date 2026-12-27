@@ -459,7 +459,9 @@ export function QuizEditor({
             ? t.saveTooLarge
             : e.reason === 'checkUnavailable'
               ? t.saveCheckUnavailable
-              : e.message
+              : e.reason === 'checkRunning'
+                ? t.saveCheckRunning
+                : e.message
           : t.saveError
       );
     } finally {

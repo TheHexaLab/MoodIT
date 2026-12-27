@@ -72,12 +72,13 @@ export interface QuestionDraft {
 export class QuizSaveRejectedError extends Error {
   /**
    * `tooLarge` : corps refusé par le gateway (HTTP 413, au-delà de 1 Mo). `checkUnavailable` :
-   * publication refusée faute d'avoir pu vérifier les harnais (503 de core, #116). Le texte
-   * affiché vient alors des libellés de l'éditeur (`saveTooLarge`, `saveCheckUnavailable`).
+   * publication refusée faute d'avoir pu vérifier les harnais (503 de core, #116) ;
+   * `checkRunning` : leur vérification continue côté serveur. Le texte affiché vient alors des
+   * libellés de l'éditeur (`saveTooLarge`, `saveCheckUnavailable`, `saveCheckRunning`).
    */
-  readonly reason?: 'tooLarge' | 'checkUnavailable';
+  readonly reason?: 'tooLarge' | 'checkUnavailable' | 'checkRunning';
 
-  constructor(message: string, reason?: 'tooLarge' | 'checkUnavailable') {
+  constructor(message: string, reason?: 'tooLarge' | 'checkUnavailable' | 'checkRunning') {
     super(message);
     this.name = 'QuizSaveRejectedError';
     this.reason = reason;

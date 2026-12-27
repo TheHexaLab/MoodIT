@@ -10512,7 +10512,9 @@ def direct_renames(language, student_source, harness, case_dir, env):
     tous) : d'abord les seules fonctions lues par c_signatures (le repli d'avant), puis tout nom
     déclaré (c_top_level_names : variables, types…), essayé seulement si le premier ne compile
     pas — une lecture large erronée (`typedef unsigned long size_t;`, redéclaration permise,
-    renommée, cassait les en-têtes du code soumis) ne peut ainsi rien perdre de ce qui marchait.
+    renommée, cassait les en-têtes du code soumis) n'est essayée qu'en dernier. Les deux listes
+    sortent d'UNE sonde : un groupe refusé (au-delà de C_PROBE_MAX noms) peut y entraîner une
+    fonction innocente, renommée alors de façon cohérente — sans effet sur le verdict.
     Même sonde que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur,
     budget C_PROBE_BUDGET_S), UNE fois pour les deux. Une sonde interrompue ne renomme rien : au
     pire une relecture, jamais un 0. Autres langages : ((), ())."""
@@ -10542,7 +10544,8 @@ def direct_renames(language, student_source, harness, case_dir, env):
         found = tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env)))
     except ToolAborted:
         return (), ()
-    return tuple(n for n in found if n in functions), found
+    function_names = set(functions)
+    return tuple(n for n in found if n in function_names), found
 
 
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):

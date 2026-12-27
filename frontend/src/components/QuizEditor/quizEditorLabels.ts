@@ -31,6 +31,8 @@ export interface QuizEditorLabels {
   saveTooLarge: string;
   /** Publication refusée : les harnais n'ont pas pu être vérifiés (503 de core, #116). */
   saveCheckUnavailable: string;
+  /** 503 « en cours » : la vérification des harnais continue côté serveur (#116). */
+  saveCheckRunning: string;
   deleteError: string;
   reorderError: string;
   /** Chargement des tentatives à revoir impossible (#116). */
@@ -74,6 +76,8 @@ export const defaultQuizEditorLabels: QuizEditorLabels = {
     "Ce quiz est trop volumineux pour être enregistré : réduisez ses harnais ou ses codes de départ.",
   saveCheckUnavailable:
     "Les harnais n'ont pas pu être vérifiés pour l'instant : réessayez dans un moment, ou enregistrez le quiz sans le publier.",
+  saveCheckRunning:
+    "La vérification des harnais prend plus de temps que prévu ; elle continue. Réessayez d'enregistrer dans quelques minutes : ce qui est déjà vérifié est conservé.",
   deleteError: 'La suppression a échoué.',
   reorderError: "Le réordonnancement a échoué. Vous n'avez peut-être pas les droits.",
   reviewLoadError: 'Chargement des tentatives à revoir impossible.',

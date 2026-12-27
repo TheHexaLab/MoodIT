@@ -743,6 +743,15 @@ describe('createQuiz / updateQuiz — refus métier (400, 413)', () => {
     mockedApiFetch.mockResolvedValueOnce({
       ok: false,
       status: 503,
+      headers: new Headers({ 'X-Harness-Check': 'running' }),
+      text: async () => 'La vérification continue',
+    } as Response);
+    const running = await call().catch((e: unknown) => e);
+    expect((running as QuizSaveRejectedError).reason).toBe('checkRunning');
+
+    mockedApiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
       headers: new Headers(),
       text: async () => 'Service de permissions indisponible',
     } as Response);

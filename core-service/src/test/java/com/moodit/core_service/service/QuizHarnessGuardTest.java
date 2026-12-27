@@ -19,7 +19,11 @@ import com.moodit.core_service.exception.InvalidQuizException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -34,8 +38,16 @@ class QuizHarnessGuardTest {
 
     private final QuizService quizService = mock(QuizService.class);
     private final ExecutionClient client = mock(ExecutionClient.class);
-    private final QuizHarnessGuard guard = new QuizHarnessGuard(quizService, client);
+    private final AtomicLong now = new AtomicLong(1_000_000);
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    /** Attente courte : une sonde bloquée rend vite le 503 « en cours ». */
+    private final QuizHarnessGuard guard = new QuizHarnessGuard(quizService, client, executor, 300, now::get);
     private final QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).build();
+
+    @AfterEach
+    void stop() {
+        guard.shutdown();
+    }
 
     private static ExecutionClient.Harness harness(String name) {
         return new ExecutionClient.Harness(name, "return f(1) == 1;", 1);
@@ -98,104 +110,109 @@ class QuizHarnessGuardTest {
     }
 
     @Test
-    @DisplayName("Service d'exécution indisponible → 503, aucune autre question sondée, verrou rendu")
+    @DisplayName("Service d'exécution indisponible → 503 « impossible », aucune autre question sondée, rien gardé")
     void indisponible_503() {
         tasks(task(1, harness("a")), task(2, harness("b")));
         when(client.probe(any(), any(), any(), any(), anyLong())).thenThrow(new CodeVerificationUnavailableException());
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
         verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
-        // Verrou rendu : le nouvel essai sonde de nouveau.
+        // L'échec n'est pas gardé : le nouvel essai sonde de nouveau.
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
                 .isInstanceOf(HarnessCheckUnavailableException.class);
         verify(client, times(2)).probe(any(), any(), any(), any(), anyLong());
     }
 
     @Test
-    @DisplayName("Une sonde à la fois par enseignant : la seconde, concurrente, est refusée (503)")
-    void uneSondeALaFoisParEnseignant() throws Exception {
+    @DisplayName("Sonde de fond : sans plafond de lecture côté core (le budget du serveur seul)")
+    void sondeSansPlafond() {
         tasks(task(1, harness("a")));
-        CountDownLatch inProbe = new CountDownLatch(1);
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        guard.requirePublishable(7, dto, USER);
+        verify(client).probe(eq("C"), eq(START), any(), eq(2000), eq(Long.MAX_VALUE));
+    }
+
+    @Test
+    @DisplayName("Résultats gardés par contenu : pas resondé, sauf contenu changé ou résultat expiré ; un refus aussi")
+    void resultatsGardes() {
+        tasks(task(1, harness("a")));
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        guard.requirePublishable(7, dto, USER);
+        guard.requirePublishable(7, dto, "autre@test.ca");
+        verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
+        // Contenu changé : sondé.
+        when(quizService.harnessProbeTasks(7, dto)).thenReturn(List.of(
+                new QuizService.HarnessProbeTask(1, "C", START + " ", 2000, List.of(harness("a")))));
+        guard.requirePublishable(7, dto, USER);
+        verify(client, times(2)).probe(any(), any(), any(), any(), anyLong());
+        // Expiré : sondé de nouveau.
+        now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS);
+        guard.requirePublishable(7, dto, USER);
+        verify(client, times(3)).probe(any(), any(), any(), any(), anyLong());
+        // Un refus est gardé lui aussi.
+        tasks(task(2, harness("b")));
+        when(client.probe(any(), any(), any(), any(), anyLong()))
+                .thenReturn(List.of(new ExecutionClient.CaseVerdict("b", false, BROKEN)));
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER)).isInstanceOf(InvalidQuizException.class);
+        }
+        verify(client, times(4)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    @DisplayName("Sonde longue : 503 « en cours », elle continue ; une à la fois par enseignant ; le nouvel essai reprend")
+    void sondeLongue_continueEtReprend() throws Exception {
+        tasks(task(1, harness("a")), task(2, harness("b")));
         CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
         when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
-            inProbe.countDown();
-            release.await(5, TimeUnit.SECONDS);
+            if (calls.incrementAndGet() == 1) release.await(10, TimeUnit.SECONDS);
             return List.of();
         });
-        AtomicReference<Throwable> first = new AtomicReference<>();
-        Thread t = new Thread(() -> {
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+        // Même enseignant, autre contenu, pendant ce temps : il attend la sonde en cours, n'en
+        // lance pas d'autre.
+        QuizDetailDTO other = QuizDetailDTO.builder().isPublished(true).title("autre").build();
+        when(quizService.harnessProbeTasks(8, other)).thenReturn(List.of(
+                new QuizService.HarnessProbeTask(1, "C", "int g;", 2000, List.of(harness("z")))));
+        assertThatThrownBy(() -> guard.requirePublishable(8, other, USER))
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+        assertThat(calls.get()).isEqualTo(1);
+        // Un autre enseignant n'est pas bloqué.
+        assertThatCode(() -> guard.requirePublishable(8, other, "autre@test.ca")).doesNotThrowAnyException();
+        release.countDown();
+        // Le nouvel essai reprend : la tâche de fond a fini les deux questions.
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (true) {
             try {
                 guard.requirePublishable(7, dto, USER);
-            } catch (Throwable e) {
-                first.set(e);
+                break;
+            } catch (HarnessCheckUnavailableException e) {
+                assertThat(System.nanoTime()).isLessThan(until);
             }
-        });
-        t.start();
-        assertThat(inProbe.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(calls.get()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("Exécuteur arrêté (fermeture) → 503 « impossible », rien de bloqué")
+    void executeurArrete() {
+        tasks(task(1, harness("a")));
+        guard.shutdown();
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
-        // Un autre enseignant n'est pas bloqué.
-        assertThatCode(() -> {
-            release.countDown();
-            guard.requirePublishable(7, dto, "autre@test.ca");
-        }).doesNotThrowAnyException();
-        t.join(5000);
-        assertThat(first.get()).isNull();
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+        verify(client, never()).probe(any(), any(), any(), any(), anyLong());
     }
 
     @Test
-    @DisplayName("UNE échéance pour toute la requête : budget restant décroissant, puis 503 sans sonder la suite")
-    void echeanceCommune() {
-        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000);
-        QuizHarnessGuard timed = new QuizHarnessGuard(quizService, client, now::get);
-        tasks(task(1, harness("a")), task(2, harness("b")), task(3, harness("c")));
-        java.util.List<Long> budgets = new java.util.ArrayList<>();
-        when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
-            budgets.add(inv.getArgument(4));
-            now.addAndGet(150_000); // chaque sonde prend 150 s
-            return List.of();
-        });
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, USER))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
-        assertThat(budgets).containsExactly(ExecutionClient.PROBE_MAX_READ_MS,
-                ExecutionClient.PROBE_MAX_READ_MS - 150_000);
-    }
-
-    @Test
-    @DisplayName("Sonde abandonnée sur délai : l'enseignant n'en relance pas tant qu'elle tourne côté serveur")
-    void abandonSurDelai_occupeJusquaLaFinServeur() {
-        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(0);
-        QuizHarnessGuard timed = new QuizHarnessGuard(quizService, client, now::get);
-        tasks(task(1, harness("a")));
-        when(client.probeServerBudgetMs(any(), org.mockito.ArgumentMatchers.anyInt(), any())).thenReturn(600_000L);
-        when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
-            now.addAndGet(ExecutionClient.PROBE_MAX_READ_MS);
-            throw new CodeVerificationUnavailableException();
-        });
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, USER))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
-        now.set(500_000);
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, USER))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
-        verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
-        // Autre enseignant : libre ; après la fin estimée : de nouveau permis.
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, "autre@test.ca"))
-                .isInstanceOf(HarnessCheckUnavailableException.class);
-        now.set(600_001);
-        org.mockito.Mockito.doReturn(List.of()).when(client).probe(any(), any(), any(), any(), anyLong());
-        assertThatCode(() -> timed.requirePublishable(7, dto, USER)).doesNotThrowAnyException();
-    }
-
-    @Test
-    @DisplayName("Refus rapide (429, injoignable) : pas d'occupation, le nouvel essai sonde")
-    void refusRapide_pasDOccupation() {
-        java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(0);
-        QuizHarnessGuard timed = new QuizHarnessGuard(quizService, client, now::get);
-        tasks(task(1, harness("a")));
-        when(client.probe(any(), any(), any(), any(), anyLong())).thenThrow(new CodeVerificationUnavailableException());
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, USER)).isInstanceOf(HarnessCheckUnavailableException.class);
-        assertThatThrownBy(() -> timed.requirePublishable(7, dto, USER)).isInstanceOf(HarnessCheckUnavailableException.class);
-        verify(client, times(2)).probe(any(), any(), any(), any(), anyLong());
+    @DisplayName("Empreinte : les champs ne se confondent pas")
+    void empreinteDistincte() {
+        var h = List.of(harness("a"));
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "ab", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "Ca", "b", 1, h)));
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
+                .isEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(9, "C", "x", 1, h)));
     }
 
     @Test

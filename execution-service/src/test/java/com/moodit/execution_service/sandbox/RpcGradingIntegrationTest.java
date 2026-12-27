@@ -4219,6 +4219,14 @@ class RpcGradingIntegrationTest {
                                 + "int distance(int a, int b) { y1 = a; return y1 - b; }\n", false),
                 new Differential("C", "return distance(3, 4) == 7;",
                         "int y1 = 0;\nint distance(int a, int b) { y1 = a; return y1 + b; }\n", true),
+                // Fonctions renommées qui ne compilent toujours pas (`y1` heurte <math.h>) : la
+                // troisième compilation, tous les noms déclarés renommés, tranche.
+                new Differential("C", "return distance(3, 4) == 7;",
+                        "int y1 = 0;\nint pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int distance(int a, int b) { y1 = a; return pow(y1, 1) + b; }\n", true),
+                new Differential("C", "return distance(3, 4) == 7;",
+                        "int y1 = 0;\nint pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int distance(int a, int b) { y1 = a; return pow(y1, 1) - b; }\n", false),
                 // Lecture large erronée (type de retour après `->`, redéclaration d'un typedef
                 // d'en-tête) : le repli d'avant, fonctions seules, est essayé d'abord.
                 new Differential("C++", "return solve(-3) == 3;",

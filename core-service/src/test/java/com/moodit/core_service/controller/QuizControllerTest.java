@@ -202,12 +202,19 @@ class QuizControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(content().string("Question 2 : cassé"));
 
-        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException())
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(false))
                 .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
         mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("X-Harness-Check", "unavailable"))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("sans le publier")));
+
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(true))
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
+        mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("X-Harness-Check", "running"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("elle continue")));
 
         verify(quizService, never()).updateQuiz(any(), any());
     }

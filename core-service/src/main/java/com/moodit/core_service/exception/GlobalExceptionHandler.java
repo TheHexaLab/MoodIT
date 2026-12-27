@@ -131,7 +131,9 @@ public class GlobalExceptionHandler {
     public ResponseEntity<String> handleHarnessCheckUnavailable(HarnessCheckUnavailableException ex) {
         return ResponseEntity
                 .status(HttpStatus.SERVICE_UNAVAILABLE) //Code 503
-                .header("X-Harness-Check", "unavailable")
+                // « running » : la vérification continue en tâche de fond (#116) ; « unavailable » :
+                // impossible pour l'instant. Le frontend choisit son message selon la valeur.
+                .header("X-Harness-Check", ex.inProgress() ? "running" : "unavailable")
                 .body(ex.getMessage());
     }
 

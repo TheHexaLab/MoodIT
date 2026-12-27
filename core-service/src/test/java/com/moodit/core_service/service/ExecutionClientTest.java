@@ -158,7 +158,7 @@ class ExecutionClientTest {
     @DisplayName("Sonde : délai de lecture borné (elle tourne pendant la requête d'enregistrement)")
     void probe_delaiBorne() throws Exception {
         assertThat(ExecutionClient.PROBE_MAX_READ_MS).isLessThan(300_000);
-        // Budget restant de la requête : la sonde abandonne à son terme, sans attendre la réponse.
+        // maxReadMs : la sonde abandonne à son terme, sans attendre la réponse.
         String url = startStub(200, "[]", 3_000);
         long start = System.nanoTime();
         assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, 300))
