@@ -4011,6 +4011,22 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void java_nested_fallback_never_confirms_a_zero_without_running_the_harness() {
+        // Repli Java (classe directe imbriquée) : un hôte mal situé — type imbriqué dans une
+        // interface — compilait sans classe directe ; la JVM ne trouvait pas le point d'entrée et
+        // le 0 était confirmé sans harnais. Le RPC rend faux (== entre chaînes) : relecture.
+        TestResult r = grade("Java", "return Formes.Solution.nom() == \"Bob\";", """
+                interface Formes {
+                    class Solution {
+                        private static String nom() { return "Bob"; }
+                    }
+                }
+                """);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).startsWith("[à revoir] ");
+    }
+
+    @Test
     void cpp_void_main_compiles_alone_like_the_server() {
         // `void main()` est une erreur dure en C++ : la compilation seule renomme `main` comme le
         // serveur, sans quoi une réponse juste valait 0.
@@ -4192,6 +4208,13 @@ class RpcGradingIntegrationTest {
                         "namespace Geo { public class Solution { static int Double(int x) { return 2 * x; } } }\n",
                         true),
                 new Differential("Java", "return Solution.racine(16) == 4;", """
+                        public class Solution {
+                            private static int racine(int n) { return 0; }
+                        }
+                        """, false),
+                // Le harnais nomme d'abord un autre type : l'hôte est celui du membre privé.
+                new Differential("Java", "return Aide.un() == 1 && Solution.racine(16) == 4;", """
+                        class Aide { static int un() { return 1; } }
                         public class Solution {
                             private static int racine(int n) { return 0; }
                         }

@@ -8808,6 +8808,12 @@ class DirectCrossCheckTest(unittest.TestCase):
             "    static class Interne { }\n}\n", "return Solution.r(16) == 4;")
         self.assertEqual("Solution$MooditDirect", entry)
         self.assertIn("static final class MooditDirect", src)
+        # Hôte = le type qui porte le membre privé que le harnais nomme, pas le premier nommé.
+        _, entry = supervisor.direct_nested_source(
+            "java", "class Aide { static int un() { return 1; } }\n"
+            "public class Solution { private static int racine(int n) { return 0; } }\n",
+            "return Aide.un() == 1 && Solution.racine(16) == 4;")
+        self.assertEqual("Solution$MooditDirect", entry)
         # Aucun type du code soumis nommé par le harnais : pas de repli.
         self.assertIsNone(supervisor.direct_nested_source("java", "class A { }", "return true;"))
 

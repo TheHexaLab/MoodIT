@@ -10254,10 +10254,22 @@ def direct_nested_source(language, student_source, harness):
     for (name, brace), (b, e) in zip(decls, spans):
         if not any(ob < b and e <= oe for ob, oe in spans if (ob, oe) != (b, e)):
             top.setdefault(name, (brace, e))
-    host = next((ident for ident in re.findall(r"[A-Za-z_]\w*", blank_code(harness or ""))
-                 if ident in top), None)
-    if host is None:
+    named = list(dict.fromkeys(ident for ident in re.findall(r"[A-Za-z_]\w*",
+                                                             blank_code(harness or ""))))
+    candidates = [ident for ident in named if ident in top]
+    if not candidates:
         return None
+
+    def declares_private(ident):
+        # Le type porte-t-il un membre `private` que le harnais nomme ? C'est lui qu'il faut
+        # pour hôte : le premier type nommé (`Aide.un() && Solution.racine(16)`) laissait la
+        # méthode privée de `Solution` hors de portée, et le repli échouait (relecture).
+        brace, end = top[ident]
+        body = blanked[brace:end]
+        return any(re.search(r"\bprivate\b[^;{}=]{0,200}\b%s\s*[(;=]" % re.escape(n), body)
+                   for n in named)
+
+    host = next((ident for ident in candidates if declares_private(ident)), candidates[0])
     brace, end = top[host]
     if language == "java":
         body = "static " + direct_java_source(harness)
@@ -10466,6 +10478,13 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
                 if nested is None:
                     return DIRECT_NOBUILD, diag
                 area, run_cmd, second = build("direct_imbrique", (), nested)
+                # javac ne vérifie pas le point d'entrée : un hôte mal situé (type imbriqué dans
+                # une interface ou un enum) ou une insertion tombée dans un bloc de texte `"""`
+                # compilent sans classe directe, et la JVM, introuvable, ne disait rien — lu
+                # « faux », le 0 était confirmé sans que le harnais ait tourné.
+                if (second is None and language == "java" and not os.path.isfile(
+                        os.path.join(area, "classes", *nested[1].split(".")) + ".class")):
+                    return DIRECT_NOBUILD, diag
             else:
                 renames = direct_renames(language, student_source, harness, case_dir, env)
                 if not renames:
