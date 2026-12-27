@@ -612,7 +612,10 @@ class DockerEvaluatorTest {
     @Test
     void wall_covers_real_compilations_of_every_language() {
         // Contre-vérification directe (#116) : une compilation et un run par cas, partout.
-        assertThat(DockerEvaluator.crossCheckMs(10_000)).isEqualTo(10_000 + 90_000);
+        assertThat(DockerEvaluator.crossCheckMs("go", 10_000)).isEqualTo(10_000 + 90_000);
+        // C/C++ : plus la sonde des fonctions soumises qui heurtent un en-tête du harnais.
+        assertThat(DockerEvaluator.crossCheckMs("c", 10_000)).isEqualTo(10_000 + 90_000 + 30_000);
+        assertThat(DockerEvaluator.crossCheckMs("cpp", 10_000)).isEqualTo(10_000 + 90_000 + 30_000);
         // Le chemin non falsifiable compile DEUX programmes par cas — le noteur et le code
         // soumis — et TROIS en Java, où les signatures sont lues sur les classes compilées. Le
         // mur n'en budgétait qu'une : un cas lancé juste avant l'échéance du budget se faisait
@@ -645,8 +648,10 @@ class DockerEvaluatorTest {
         // Un cas : le pire cas compte DEUX tentatives (outils compris, leur budget repart à
         // zéro au repli), le mur est plafonné, et l'invariant « budget + pireCas + marge de
         // clôture ≤ mur » exact.
-        // + la contre-vérification directe d'un cas en échec : une compilation et un run.
-        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 90_000;
+        // + la contre-vérification directe d'un cas en échec : une compilation, un run et la
+        // sonde des fonctions soumises qui heurtent un en-tête du harnais.
+        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 90_000
+                + 30_000;
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
         assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
         assertThat(cpp.budgetMs()).isEqualTo(cpp.wallMs() - worstCaseCpp - 20_000);

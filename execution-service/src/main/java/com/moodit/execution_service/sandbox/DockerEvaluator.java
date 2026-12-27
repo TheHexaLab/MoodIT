@@ -281,10 +281,12 @@ public class DockerEvaluator {
      * Contre-vérification DIRECTE d'un cas en échec (#116, {@code cross_check} du superviseur) :
      * le harnais recompilé avec le code soumis, puis une exécution — une compilation et un temps
      * limite de plus, dans les six langages compilés. Le code soumis la déclenche à volonté (il
-     * n'a qu'à échouer) : le mur la compte pour chaque cas.
+     * n'a qu'à échouer) : le mur la compte pour chaque cas. En C/C++, plus la sonde des
+     * fonctions soumises qu'un en-tête du harnais déclare déjà ({@code direct_renames}, même
+     * budget que les outils d'un cas).
      */
-    static long crossCheckMs(long perRunMs) {
-        return perRunMs + COMPILE_BUDGET_MS;
+    static long crossCheckMs(String runnerLanguage, long perRunMs) {
+        return perRunMs + COMPILE_BUDGET_MS + (cFamily(runnerLanguage) ? C_TOOLS_BUDGET_MS : 0);
     }
 
     /**
@@ -300,7 +302,9 @@ public class DockerEvaluator {
 
     /**
      * Délais des outils lancés UNE fois par job : le préprocesseur seul en C/C++, et hors Java
-     * la compilation SEULE du code soumis (#116, {@code seul.*}, mémorisée pour le job). En Java,
+     * la compilation SEULE du code soumis (#116, {@code seul.*}, mémorisée pour le job ; un artefact
+     * trop gros pour être gardé, au-delà de {@code STUDENT_ARTIFACT_CAP}, se recompile à chaque cas
+     * — la marge des compilations du noteur, que le code soumis ne ralentit pas, l'absorbe). En Java,
      * cette compilation est déjà l'une des trois de {@link #compilesPerCase}.
      */
     static long toolsPerJobMs(String runnerLanguage) {
@@ -424,7 +428,7 @@ public class DockerEvaluator {
         long perCase = PER_CASE_OVERHEAD_MS + attemptsPerCase(runnerLanguage)
                 * (perRunMs + compilesPerCase(runnerLanguage) * COMPILE_BUDGET_MS
                 + toolsPerCaseMs(runnerLanguage))
-                + crossCheckMs(perRunMs);
+                + crossCheckMs(runnerLanguage, perRunMs);
         // Le préprocesseur du job tourne au PREMIER cas, pas à l'échéance : il entre dans le mur
         // (travail total), pas dans le pire cas d'un cas lancé juste avant l'échéance.
         long wallCandidate = BASE_OVERHEAD_MS + toolsPerJobMs(runnerLanguage)

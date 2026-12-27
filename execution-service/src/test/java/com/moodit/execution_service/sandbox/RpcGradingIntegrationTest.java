@@ -4106,6 +4106,17 @@ class RpcGradingIntegrationTest {
                         "static int aide(int n) { return n <= 1 ? 1 : n * aide(n - 1); }\n"
                                 + "int fact(int n) { return aide(n); }\nint main(void) { return 0; }\n", true),
                 new Differential("C", "return fact(5) == 120;", "int fact(int n) { return n; }\n", false),
+                // Aide au nom d'une fonction d'un en-tête du harnais (<math.h>, <cstdlib>) : le
+                // programme direct la renomme, sinon le conflit l'envoyait en relecture.
+                new Differential("C", "return cube(3) == 27;",
+                        "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int cube(int x) { return pow(x, 2); }\n", false),
+                new Differential("C", "return cube(3) == 27;",
+                        "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int cube(int x) { return pow(x, 3); }\n", true),
+                new Differential("C++", "return distance(-3, 4) == 7;",
+                        "int abs(int x) { return x < 0 ? -x : x; }\n"
+                                + "int distance(int a, int b) { return abs(a) - abs(b); }\n", false),
                 new Differential("C++", "Compteur c; c.ajouter(2); c.ajouter(3); return c.total() == 5;", """
                         class Compteur {
                             int s = 0;

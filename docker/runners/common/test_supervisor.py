@@ -8793,6 +8793,59 @@ class DirectCrossCheckTest(unittest.TestCase):
     """#116 : contre-vérification DIRECTE. Un 0 n'est mis que si le chemin sans pont l'accorde ;
     son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant."""
 
+    def test_header_colliding_helpers_are_renamed_around_the_submitted_code(self):
+        # `int pow(int, int)` heurtait <math.h> du harnais : renommée le temps du code soumis,
+        # puis rendue au harnais (#undef avant les en-têtes).
+        src = supervisor.direct_c_source("int pow(int a, int b) { return a; }\n",
+                                         "return pow(2.0, 2.0) == 4.0;", renames=("pow",))
+        self.assertLess(src.index("#define pow __moodit_direct_pow"), src.index("int pow(int a"))
+        self.assertLess(src.index("#undef pow"), src.index("#include <math.h>"))
+        self.assertNotIn("__moodit_direct_", supervisor.direct_c_source("int f(void);", "return 1;"))
+
+    def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
+        seen = []
+
+        def probe(names, compiler, std, case_dir, env):
+            seen.append((tuple(names), compiler))
+            return [n for n in names if n in ("pow", "abs")]
+
+        with unittest.mock.patch.object(supervisor, "c_reserved_names", probe):
+            got = supervisor.direct_renames(
+                "c", "int pow(int a, int b) { return a; }\nint cube(int x) { return pow(x, 3); }\n"
+                "int main(void) { return 0; }\n", "return cube(3) == 27;", "/x", {})
+            self.assertEqual(("pow",), got)
+            # cube est nommée par le harnais, main n'est jamais renommée.
+            self.assertEqual([(("pow",), "gcc")], seen)
+            self.assertEqual((), supervisor.direct_renames("go", "func pow() {}", "return true", "/x", {}))
+
+        def aborted(*args):
+            raise supervisor.ToolAborted("sonde expirée")
+
+        with unittest.mock.patch.object(supervisor, "c_reserved_names", aborted):
+            # Sonde interrompue : rien de renommé (au pire une relecture, jamais un 0).
+            self.assertEqual((), supervisor.direct_renames(
+                "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
+
+    @unittest.skipUnless(hasattr(os, "lchown") and os.name == "posix" and os.geteuid() == 0,
+                         "root POSIX requis (droits posés par descripteur)")
+    def test_student_dir_and_reset_never_follow_a_planted_link(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            work = os.path.join(root, "work")
+            os.mkdir(work)
+            os.symlink(outside, os.path.join(work, "tmp"))
+            before = os.stat(outside)
+            tmp = supervisor.student_dir(work, "tmp")
+            self.assertFalse(os.path.islink(tmp))
+            self.assertEqual((before.st_uid, before.st_mode), (os.stat(outside).st_uid,
+                                                              os.stat(outside).st_mode))
+            os.symlink(outside, os.path.join(root, "etu_build"))
+            os.chown(work, supervisor.STUDENT_UID, supervisor.STUDENT_GID)
+            supervisor.reset_student_areas(root)
+            self.assertEqual(["work"], os.listdir(root))
+            self.assertEqual([], os.listdir(os.path.join(root, "work")))
+            self.assertTrue(os.path.isdir(outside))
+
     def outcome(self, **kw):
         base = dict(passed=False, detail="Le harnais a renvoyé faux", ran=True)
         base.update(kw)

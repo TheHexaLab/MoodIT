@@ -158,7 +158,8 @@ transport des valeurs, objets). Un défaut du pont fait tourner le harnais sur u
 il rend faux, et le 0 a l'air légitime. Un 0 n'est donc mis que si un **second chemin, sans
 pont**, l'accorde : sur un cas réel en échec (jamais un canari, jamais un cas interrompu), le
 harnais est recompilé AVEC le code soumis, comme avant #116, et appelé directement, sous l'UID
-étudiant (`cross_check` du superviseur). S'il rend vrai, ou s'il ne compile pas alors que le chemin
+étudiant (`cross_check` du superviseur), dans un dossier neuf créé par root — le code soumis a
+déjà tourné dans le cas, et ses propres dossiers peuvent porter des liens. S'il rend vrai, ou s'il ne compile pas alors que le chemin
 RPC a tourné, le cas va à l'enseignant. Même règle pour la frontière : un code qui ne compile pas
 seul n'est noté 0 que s'il ne compile pas non plus avec le harnais. Ce chemin est falsifiable — le
 harnais y est dans le processus étudiant — et ne sert qu'à **douter** : son « vrai » envoie en

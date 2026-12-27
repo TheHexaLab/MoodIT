@@ -1742,12 +1742,43 @@ def run_aux_proc(*args, **kwargs):
 
 
 def student_dir(case_dir, name):
-    """Crée un dossier possédé par l'étudiant (sorties, HOME, TMP)."""
+    """Crée un dossier possédé par l'étudiant (sorties, HOME, TMP).
+
+    Sans suivre de lien : `case_dir` peut appartenir à l'étudiant (work/tmp), et le code soumis
+    y a pu tourner avant (seconde source d'API, contre-vérification). Un lien ou un fichier posé
+    à la place du dossier est retiré, et les droits sont posés par descripteur (set_owner_mode,
+    O_NOFOLLOW) : par chemin, root les posait sur la CIBLE du lien."""
     path = os.path.join(case_dir, name)
-    os.makedirs(path, exist_ok=True)
-    os.chown(path, STUDENT_UID, STUDENT_GID)
-    os.chmod(path, 0o700)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        st = None
+    if st is None:
+        os.makedirs(path)
+    set_owner_mode(path, STUDENT_UID, STUDENT_GID, 0o700, 0o700)
     return path
+
+
+def reset_student_areas(case_dir):
+    """Retire de `case_dir` tout ce que l'étudiant possède (work, etu_build, modules Go…), liens
+    compris, puis recrée `work` vierge. Appelée avant une seconde tentative du cas, quand le code
+    soumis a pu tourner : la tentative réécrit ses sources sous root dans ces dossiers, et un lien
+    que le code soumis y aurait posé l'aurait fait écrire ailleurs. `case_dir` est à root (0755) :
+    l'étudiant n'y crée rien, et ses processus sont tous tués à la fin de chaque paire."""
+    for entry in os.listdir(case_dir):
+        path = os.path.join(case_dir, entry)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            os.unlink(path)
+        elif st.st_uid == STUDENT_UID:
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+    student_dir(case_dir, "work")
 
 
 # tmpfs DÉDIÉ au noteur (monté par DockerSandbox, root 0700, borné en taille et en inodes, sous
@@ -2018,7 +2049,7 @@ def api_mismatch_message(diagnostic):
             + redact_tokens(diagnostic or "")[:1500])
 
 
-def run_with_api_sources(attempt):
+def run_with_api_sources(attempt, case_dir=None):
     """Note un cas avec l'API de l'ÉNONCÉ, puis, s'il le faut, avec celle du code soumis.
 
     `attempt(from_start)` → (CaseOutcome, None) ou (None, message), comme un runner ; True lit
@@ -2029,7 +2060,9 @@ def run_with_api_sources(attempt):
     revoir » : code de départ sans l'API, signature différente…), l'API lue dans le code soumis
     est essayée à son tour — une question dont le code de départ ne déclare pas l'API reste
     notée comme avant. Si les deux échouent, le premier message, celui de l'énoncé, est rendu.
-    Un refus levé par l'extraction (SubmissionRefused) compte comme une issue « à revoir »."""
+    Un refus levé par l'extraction (SubmissionRefused) compte comme une issue « à revoir ».
+    `case_dir` : avant la seconde tentative, les dossiers de l'étudiant y sont remis à zéro
+    (reset_student_areas) — la première a pu faire tourner le code soumis."""
     def guarded(from_start):
         try:
             return attempt(from_start)
@@ -2042,6 +2075,8 @@ def run_with_api_sources(attempt):
     if first[0] is not None or first[1] is None or not needs_review(first[1]):
         return first
     event("api_enonce_inutilisable", case=EXIT_STATE.case)
+    if case_dir is not None:
+        reset_student_areas(case_dir)
     second = guarded(False)
     if second[0] is None and second[1] is not None and needs_review(second[1]):
         return first
@@ -9332,7 +9367,8 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     student_extraction = cs_canonical_types(cs_strip_comments(student_source))
     return run_with_api_sources(lambda from_start: csharp_rpc_attempt(
         case_dir, env, timeout_s, case_index, student_source, student_extraction,
-        cs_canonical_types(cs_strip_comments(START_CODE)) if from_start else student_extraction))
+        cs_canonical_types(cs_strip_comments(START_CODE)) if from_start else student_extraction),
+        case_dir)
 
 
 def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
@@ -9442,7 +9478,7 @@ def run_rust_rpc(case_dir, env, timeout_s, case_index):
     student_extraction = blank_code(student_source, rust=True)
     return run_with_api_sources(lambda from_start: rust_rpc_attempt(
         case_dir, env, timeout_s, case_index, student_source,
-        blank_code(START_CODE, rust=True) if from_start else student_extraction))
+        blank_code(START_CODE, rust=True) if from_start else student_extraction), case_dir)
 
 
 def rust_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, extraction):
@@ -9733,7 +9769,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         return c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext,
                              student_source, extraction)
 
-    return run_with_api_sources(attempt)
+    return run_with_api_sources(attempt, case_dir)
 
 
 def c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext, student_source,
@@ -9925,7 +9961,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     student_extraction = blank_code(student_source, backticks=True)
     return run_with_api_sources(lambda from_start: go_rpc_attempt(
         case_dir, env, timeout_s, case_index, student_source, student_extraction,
-        blank_code(START_CODE, backticks=True) if from_start else student_extraction))
+        blank_code(START_CODE, backticks=True) if from_start else student_extraction),
+        case_dir)
 
 
 def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
@@ -10113,10 +10150,15 @@ def indent_body(code, prefix="    "):
 C_MACRO_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
 
 
-def direct_c_source(student_source, harness, cpp=False):
+def direct_c_source(student_source, harness, cpp=False, renames=()):
     """Programme DIRECT C/C++ : code soumis (main renommé, comme au serveur), en-têtes du
     harnais APRÈS lui (un en-tête que l'étudiant n'inclut pas ne lui donne rien de plus que
-    seul), harnais, point d'entrée. PURE (testée)."""
+    seul), harnais, point d'entrée. PURE (testée).
+
+    `renames` : fonctions soumises que le harnais ne nomme pas et qu'un en-tête du harnais
+    déclare déjà (`int pow(int, int)`, `int abs(int)` — direct_renames). Renommées le temps du
+    code soumis, elles ne heurtent plus ces en-têtes ; le chemin RPC, où le harnais ne les voit
+    pas, n'avait pas ce conflit, et la contre-vérification envoyait en relecture le 0 mérité."""
     headers = "".join("#include <%s>\n" % h for h in c_harness_headers(cpp))
     call = ("int moodit_r = 0;\n    try { moodit_r = moodit_harnais_direct(); } catch (...) "
             "{ moodit_r = 0; }" if cpp else "int moodit_r = moodit_harnais_direct();")
@@ -10125,8 +10167,10 @@ def direct_c_source(student_source, harness, cpp=False):
     # contre-vérification n'aboutissait pas (relecture au lieu du 0 mérité).
     undefs = "".join("#undef %s\n" % name for name in dict.fromkeys(
         C_MACRO_DEFINE.findall(blank_code(student_source or ""))) if name != "main")
-    return ("#define main __moodit_student_main\n" + (student_source or "")
-            + "\n#undef main\n" + undefs + headers
+    renamed = "".join("#define %s __moodit_direct_%s\n" % (n, n) for n in renames)
+    unrenamed = "".join("#undef %s\n" % n for n in renames)
+    return ("#define main __moodit_student_main\n" + renamed + (student_source or "")
+            + "\n#undef main\n" + unrenamed + undefs + headers
             + "\nstatic int moodit_harnais_direct(void) {\n" + indent_body(harness) + "\n}\n\n"
             + "int main(int moodit_argc, char **moodit_argv) {\n    " + call + "\n"
             + "    fflush(stdout);\n"
@@ -10231,7 +10275,7 @@ def submitted_source(language, case_dir):
     return found
 
 
-def direct_plan(language, area, student_name, student_source, harness):
+def direct_plan(language, area, student_name, student_source, harness, renames=()):
     """Fichiers à écrire et commandes (compilation, exécution) du chemin direct. PURE (testée).
     → (fichiers {chemin: texte}, cmd de compilation, cwd de compilation, artefact, cmd d'exécution
     sans le jeton)."""
@@ -10240,7 +10284,7 @@ def direct_plan(language, area, student_name, student_source, harness):
         source = os.path.join(area, "direct." + ext)
         binary = os.path.join(area, "direct_bin")
         compiler, std = ("g++", "-std=c++20") if language == "cpp" else ("gcc", "-std=gnu17")
-        return ({source: direct_c_source(student_source, harness, language == "cpp")},
+        return ({source: direct_c_source(student_source, harness, language == "cpp", renames)},
                 [compiler, std, "-O1", "-fno-builtin", source, "-o", binary, "-lm"], area, binary,
                 [binary])
     if language == "rust":
@@ -10272,6 +10316,27 @@ def direct_plan(language, area, student_name, student_source, harness):
     raise ValueError("langage sans contre-vérification : " + language)
 
 
+def direct_renames(language, student_source, harness, case_dir, env):
+    """C/C++ : fonctions soumises (de premier niveau) que le harnais ne nomme pas et que ses
+    en-têtes déclarent déjà — à renommer dans le programme direct (direct_c_source). Même sonde
+    que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur, budget
+    C_PROBE_BUDGET_S). Une sonde interrompue ne renomme rien : au pire une relecture, jamais un
+    0. Autres langages : rien."""
+    if language not in ("c", "cpp"):
+        return ()
+    cpp = language == "cpp"
+    used = set(re.findall(r"[A-Za-z_]\w*", blank_code(harness or "")))
+    names = [name for _, name, _ in c_signatures(blank_code(student_source or ""), cpp=cpp)
+             if name != "main" and name not in used]
+    if not names:
+        return ()
+    compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")
+    try:
+        return tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env)))
+    except ToolAborted:
+        return ()
+
+
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
     """Chemin DIRECT d'un cas → DIRECT_PASS, DIRECT_FAIL ou (DIRECT_NOBUILD, diagnostic).
 
@@ -10283,17 +10348,26 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
     try:
         harness = harness_rpc_body(case_dir) or ""
         name, student_source = submitted_source(language, case_dir)
-        area = student_dir(student_build_dir(case_dir), "direct")
-        if language == "java":
-            student_dir(area, "classes")
+        # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
+        # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
+        # comme etu_build/ sont à lui — un lien posé là faisait écrire root (sources, droits)
+        # hors du cas. Tout y est écrit AVANT d'être cédé à l'étudiant. Nom FIXE : la
+        # compilation directe d'un code qui ne compile pas seul se rejoue aux cas suivants.
+        area = os.path.join(case_dir, "direct")
+        os.mkdir(area, 0o700)
+        subdirs = ("home", "tmp", "classes") if language == "java" else ("home", "tmp")
+        for sub in subdirs:
+            os.mkdir(os.path.join(area, sub), 0o700)
         files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,
-                                                         harness)
+                                                         harness, direct_renames(
+                                                             language, student_source, harness,
+                                                             case_dir, env))
         for fpath, text in files.items():
-            with open(fpath, "w", encoding="utf-8") as f:
+            with os.fdopen(os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                   0o600), "w", encoding="utf-8") as f:
                 f.write(text)
-            set_owner_mode(fpath, STUDENT_UID, STUDENT_GID, 0o600)
-        build_area = student_build_dir(case_dir)
-        code, expired = compile_student(cmd, cwd, student_build_env(build_area), case_dir,
+        set_owner_mode_tree(area, STUDENT_UID, STUDENT_GID, 0o600, 0o700)
+        code, expired = compile_student(cmd, cwd, student_build_env(area), case_dir,
                                         sorted(files), os.path.join(case_dir, "direct_cc.out"),
                                         os.path.join(case_dir, "direct_cc.err"), artifact)
         if expired or code != 0:
@@ -10302,13 +10376,14 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             return DIRECT_NOBUILD, diag
         if build_only:
             return DIRECT_FAIL, None
-        work = os.path.join(case_dir, "work")
-        os.makedirs(work, exist_ok=True)
-        os.chmod(work, 0o755)
-        tmp = student_dir(work, "tmp")
-        token = TOKENS.get(case_index) or str(random.SystemRandom().randrange(10**12, 10**13))
+        tmp = os.path.join(area, "tmp")
+        # Jeton PROPRE au chemin direct, pas le nonce du cas : il n'a pas à être secret (ce
+        # chemin ne fait que douter), et le nonce n'a rien à faire dans un argument que le code
+        # soumis lit (/proc/self/cmdline).
+        token = str(random.SystemRandom().randrange(10**12, 10**13))
         out_path = os.path.join(case_dir, "direct.out")
-        run_proc(run_cmd + [token], work, dict(env, HOME=tmp, TMPDIR=tmp), timeout_s, out_path,
+        # cwd = tmp : les sources directes (harnais compris) ne sont pas dans le dossier courant.
+        run_proc(run_cmd + [token], tmp, dict(env, HOME=tmp, TMPDIR=tmp), timeout_s, out_path,
                  os.path.join(case_dir, "direct.err"), demote_student)
         event("contre_verification", case=case_index)
         return (DIRECT_PASS if direct_verdict(token, read_capped(out_path)) else DIRECT_FAIL), None
