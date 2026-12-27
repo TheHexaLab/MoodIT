@@ -1767,17 +1767,17 @@ def reset_student_areas(case_dir):
     compris, puis recrée `work` vierge. Appelée avant une seconde tentative du cas, quand le code
     soumis a pu tourner : la tentative réécrit ses sources sous root dans ces dossiers, et un lien
     que le code soumis y aurait posé l'aurait fait écrire ailleurs. `case_dir` est à root (0755) :
-    l'étudiant n'y crée rien, et ses processus sont tous tués à la fin de chaque paire."""
+    l'étudiant n'y crée rien, et ses processus sont tous tués à la fin de chaque paire. Chaque
+    tentative recrée les dossiers qu'elle emploie (student_build_dir, `etu` en Go)."""
     for entry in os.listdir(case_dir):
         path = os.path.join(case_dir, entry)
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
             os.unlink(path)
         elif st.st_uid == STUDENT_UID:
-            if stat.S_ISDIR(st.st_mode):
-                shutil.rmtree(path)
-            else:
-                os.unlink(path)
+            # remove_tree, pas shutil.rmtree : récursif, il levait RecursionError sur une
+            # arborescence profonde que le code soumis venait de creuser (cf. remove_tree).
+            remove_tree(path)
     student_dir(case_dir, "work")
 
 
@@ -9970,6 +9970,9 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     """run_go_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, blanchi)."""
     src = os.path.join(case_dir, "src")
     student_mod = os.path.join(case_dir, "etu")
+    # Recréé par root dans case_dir (root, 0755) s'il manque : reset_student_areas l'a retiré
+    # avant une seconde tentative (la première l'avait cédé à l'étudiant).
+    os.makedirs(student_mod, exist_ok=True)
     private = grader_private_dir(case_dir)
     grader_src_dir = os.path.join(private, "noteur")
     method_list = go_signatures(extraction)
@@ -10348,32 +10351,46 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
     try:
         harness = harness_rpc_body(case_dir) or ""
         name, student_source = submitted_source(language, case_dir)
-        # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
-        # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
-        # comme etu_build/ sont à lui — un lien posé là faisait écrire root (sources, droits)
-        # hors du cas. Tout y est écrit AVANT d'être cédé à l'étudiant. Nom FIXE : la
-        # compilation directe d'un code qui ne compile pas seul se rejoue aux cas suivants.
-        area = os.path.join(case_dir, "direct")
-        os.mkdir(area, 0o700)
-        subdirs = ("home", "tmp", "classes") if language == "java" else ("home", "tmp")
-        for sub in subdirs:
-            os.mkdir(os.path.join(area, sub), 0o700)
-        files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,
-                                                         harness, direct_renames(
-                                                             language, student_source, harness,
-                                                             case_dir, env))
-        for fpath, text in files.items():
-            with os.fdopen(os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                   0o600), "w", encoding="utf-8") as f:
-                f.write(text)
-        set_owner_mode_tree(area, STUDENT_UID, STUDENT_GID, 0o600, 0o700)
-        code, expired = compile_student(cmd, cwd, student_build_env(area), case_dir,
-                                        sorted(files), os.path.join(case_dir, "direct_cc.out"),
-                                        os.path.join(case_dir, "direct_cc.err"), artifact)
-        if expired or code != 0:
-            diag = (read_capped(os.path.join(case_dir, "direct_cc.err"))
-                    or read_capped(os.path.join(case_dir, "direct_cc.out")))[:1500]
-            return DIRECT_NOBUILD, diag
+        def build(dirname, renames):
+            # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
+            # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
+            # comme etu_build/ sont à lui — un lien posé là faisait écrire root (sources, droits)
+            # hors du cas. Tout y est écrit AVANT d'être cédé à l'étudiant. Nom FIXE : la
+            # compilation directe d'un code qui ne compile pas seul se rejoue aux cas suivants.
+            area = os.path.join(case_dir, dirname)
+            os.mkdir(area, 0o700)
+            subdirs = ("home", "tmp", "classes") if language == "java" else ("home", "tmp")
+            for sub in subdirs:
+                os.mkdir(os.path.join(area, sub), 0o700)
+            files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,
+                                                             harness, renames)
+            for fpath, text in files.items():
+                with os.fdopen(os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                       0o600), "w", encoding="utf-8") as f:
+                    f.write(text)
+            set_owner_mode_tree(area, STUDENT_UID, STUDENT_GID, 0o600, 0o700)
+            out, err = (os.path.join(case_dir, dirname + "_cc.out"),
+                        os.path.join(case_dir, dirname + "_cc.err"))
+            code, expired = compile_student(cmd, cwd, student_build_env(area), case_dir,
+                                            sorted(files), out, err, artifact)
+            diag = None
+            if expired or code != 0:
+                diag = (read_capped(err) or read_capped(out))[:1500]
+            return area, run_cmd, diag
+
+        area, run_cmd, diag = build("direct", ())
+        if diag is not None:
+            # C/C++ : une aide soumise au nom d'une fonction d'un en-tête du harnais (`int
+            # pow(int, int)` sans <math.h>) heurte ces en-têtes, que le chemin RPC ne lui montre
+            # pas. Renommée le temps du code soumis, SEULEMENT en repli : posé d'emblée, le
+            # #define atteignait aussi les en-têtes que le code soumis inclut lui-même (glibc
+            # colle ces noms par ##), et cassait un programme qui compilait sans lui.
+            renames = direct_renames(language, student_source, harness, case_dir, env)
+            if not renames:
+                return DIRECT_NOBUILD, diag
+            area, run_cmd, second = build("direct_renomme", renames)
+            if second is not None:
+                return DIRECT_NOBUILD, diag
         if build_only:
             return DIRECT_FAIL, None
         tmp = os.path.join(area, "tmp")

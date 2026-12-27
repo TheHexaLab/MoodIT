@@ -146,7 +146,7 @@ public class ExecutionClient {
      *       code soumis) ; en C/C++, + 30 s d'outils par tentative — sondes des noms réservés et
      *       {@code nm} — et + 10 s de préprocesseur par job ; hors Java, + 90 s de compilation
      *       seule du code soumis par job ; et par cas la contre-vérification directe, un run et
-     *       une compilation, + 30 s de sonde en C/C++), plafonné à 15 min, plus UNE fois le
+     *       une compilation, + en C/C++ 30 s de sonde et une seconde compilation), plafonné à 15 min, plus UNE fois le
      *       cycle de vie du conteneur hors mur (485 s).</li>
      * </ul>
      * Surestimer est sans danger (la correction tourne en tâche de fond) ; sous-estimer supprime
@@ -198,7 +198,8 @@ public class ExecutionClient {
                     + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))
                     // Contre-vérification directe d'un cas en échec : une compilation et un run
                     // de plus (miroir de crossCheckMs, sonde C/C++ comprise).
-                    + perRun + COMPILE_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0)), EVAL_MAX_WALL_MS);
+                    + perRun + COMPILE_SLACK_MS
+                    + (cTools ? C_TOOLS_SLACK_MS + COMPILE_SLACK_MS : 0)), EVAL_MAX_WALL_MS);
             return httpReadTimeout(add(add(baseReadTimeoutMs, internalQueueWaitMs),
                     serverWall + RUN_MARGIN_MS + CONTAINER_LIFECYCLE_MS));
         }

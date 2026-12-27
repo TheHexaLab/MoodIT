@@ -3993,6 +3993,24 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void signature_mismatch_after_a_compiled_first_attempt_falls_back_on_the_submission() {
+        // Signature de l'énoncé différente de celle du code soumis, la première tentative ayant
+        // compilé le serveur (et cédé ses dossiers à l'étudiant) avant de rendre « à revoir » :
+        // la seconde, sur l'API du code soumis, doit retrouver des dossiers propres et noter
+        // juste. En Go, le module `etu` retiré par la remise à zéro faisait noter 0.
+        TestResult go = grade("Go", "return Somme(2, 3) == 5", """
+                package main
+
+                func Somme(a int64, b int64) int64 { return a + b }
+                """, "package main\n\nfunc Somme(a int, b int) int {\n\treturn 0\n}\n");
+        assertThat(go.passed()).as(String.valueOf(go.detail())).isTrue();
+        TestResult rust = grade("Rust", "return somme(2, 3) == 5;",
+                "pub fn somme(a: i64, b: i64) -> i64 { a + b }\n",
+                "pub fn somme(a: i32, b: i32) -> i32 { 0 }\n");
+        assertThat(rust.passed()).as(String.valueOf(rust.detail())).isTrue();
+    }
+
+    @Test
     void cpp_void_main_compiles_alone_like_the_server() {
         // `void main()` est une erreur dure en C++ : la compilation seule renomme `main` comme le
         // serveur, sans quoi une réponse juste valait 0.
@@ -4114,6 +4132,12 @@ class RpcGradingIntegrationTest {
                 new Differential("C", "return cube(3) == 27;",
                         "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
                                 + "int cube(int x) { return pow(x, 3); }\n", true),
+                // Même aide, mais le code soumis inclut lui-même <cmath> : le renommage, posé
+                // d'emblée, cassait ses en-têtes ; il ne sert plus qu'en repli.
+                new Differential("C++", "return cube(3) == 27;",
+                        "#include <cmath>\n#include <iostream>\n"
+                                + "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int cube(int x) { return pow(x, 2) + (int) std::sqrt(0.0); }\n", false),
                 new Differential("C++", "return distance(-3, 4) == 7;",
                         "int abs(int x) { return x < 0 ? -x : x; }\n"
                                 + "int distance(int a, int b) { return abs(a) - abs(b); }\n", false),
