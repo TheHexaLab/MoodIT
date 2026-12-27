@@ -8866,13 +8866,30 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertEqual(["f", "g"], top("auto f(int x) -> size_t { return 0; }\n"
                                          "auto A::h() -> FILE* { return 0; }\nint g;", cpp=True))
 
+    def test_cut_direct_build_is_always_a_review(self):
+        # Programme direct coupé par l'échéance : relecture, même quand le noteur a vu le code
+        # soumis mourir (marqueur), et même pour un code qui ne compile pas seul.
+        died = self.outcome(detail="[MOODIT] processus etudiant termine")
+        (out, err), _ = self.run_cross(died, None, (supervisor.DIRECT_CUT, None))
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_NO_VERDICT, err)
+        build = supervisor.STUDENT_BUILD_ERROR + " :\nerreur"
+        (out, err), calls = self.run_cross(None, build, (supervisor.DIRECT_CUT, None))
+        self.assertEqual([True], calls)
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_BUILD_DISAGREES, err)
+
     def test_direct_compiles_share_one_deadline(self):
         # Les essais du chemin direct (direct, fonctions renommées, tous les noms) se partagent
         # DIRECT_COMPILES délais : chaque essai a au plus ce qui reste de l'échéance (80 s pris
         # deux fois : 20 s pour le troisième ; 90 s deux fois : plus rien, relecture).
         import tempfile
-        for spent, expected, result in ((80, [90, 90, 20], supervisor.DIRECT_NOBUILD),
-                                        (90, [90, 90], supervisor.DIRECT_NOBUILD)):
+        # 1 s par essai : rien de coupé, « ne compile pas » (diagnostic). 80 s deux fois : 20 s
+        # pour le troisième, qui échoue sans expirer, « ne compile pas ». 90 s deux fois : plus
+        # rien pour le troisième, COUPÉ.
+        for spent, expected, result in ((1, [90, 90, 90], supervisor.DIRECT_NOBUILD),
+                                        (80, [90, 90, 20], supervisor.DIRECT_NOBUILD),
+                                        (90, [90, 90], supervisor.DIRECT_CUT)):
             with self.subTest(spent=spent), tempfile.TemporaryDirectory() as case_dir:
                 clock = [1000.0]
                 timeouts = []

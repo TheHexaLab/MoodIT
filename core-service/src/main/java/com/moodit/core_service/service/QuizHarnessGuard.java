@@ -54,6 +54,9 @@ public class QuizHarnessGuard {
      */
     static final long PUBLISH_WAIT_MS = 240_000;
 
+    /** Requêtes en attente d'une sonde, par enseignant ; au-delà : 503 « en cours » immédiat. */
+    static final int MAX_WAITERS = 1;
+
     /** Diagnostic montré à l'enseignant : borné, comme celui du superviseur. */
     static final int MAX_DIAGNOSTIC = 1500;
     /** Durée de vie d'un résultat de sonde depuis sa dernière lecture (le même contenu n'est pas
@@ -81,6 +84,10 @@ public class QuizHarnessGuard {
     private final long waitMs;
     private final LongSupplier clock;
     private final Map<String, Job> jobs = new ConcurrentHashMap<>();
+    /** Requêtes d'un enseignant qui attendent une sonde : une à la fois (MAX_WAITERS). Sans
+     *  borne, des enregistrements concurrents du même compte, chacun bloqué jusqu'à
+     *  PUBLISH_WAIT_MS sur un fil de requête, épuisaient les fils de core pour tout le monde. */
+    private final Map<String, Integer> waiting = new ConcurrentHashMap<>();
     private final Map<String, Result> results = new ConcurrentHashMap<>();
 
     @Autowired
@@ -112,32 +119,45 @@ public class QuizHarnessGuard {
         if (tasks.isEmpty()) return;
         String owner = user == null ? "" : user;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
-        while (true) {
-            List<QuizService.HarnessProbeTask> missing = new ArrayList<>();
-            for (QuizService.HarnessProbeTask task : tasks) {
-                Result r = known(task);
-                if (r == null) missing.add(task);
-                else if (r.diagnostic() != null) throw refusal(task.position(), r.caseName(), r.diagnostic());
+        boolean registered = false;
+        try {
+            while (true) {
+                List<QuizService.HarnessProbeTask> missing = new ArrayList<>();
+                for (QuizService.HarnessProbeTask task : tasks) {
+                    Result r = known(task);
+                    if (r == null) missing.add(task);
+                    else if (r.diagnostic() != null) throw refusal(task.position(), r.caseName(), r.diagnostic());
+                }
+                if (missing.isEmpty()) return;
+                // Il faut attendre : une requête à la fois par enseignant (les autres, 503 « en
+                // cours » tout de suite), sans quoi elles tenaient chacune un fil de requête.
+                if (!registered) {
+                    registered = true;
+                    if (waiting.merge(owner, 1, Integer::sum) > MAX_WAITERS) {
+                        throw new HarnessCheckUnavailableException(true);
+                    }
+                }
+                // Une sonde de fond par enseignant : la sienne, ou celle déjà en cours (d'une autre
+                // version du quiz, d'un autre onglet) — attendue, puis on recommence.
+                Job created = new Job(missing);
+                Job job = jobs.putIfAbsent(owner, created);
+                if (job == null) {
+                    job = created;
+                    start(owner, created);
+                }
+                try {
+                    job.done.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                } catch (TimeoutException e) {
+                    throw new HarnessCheckUnavailableException(true);
+                } catch (ExecutionException e) {
+                    throw new HarnessCheckUnavailableException(false);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new HarnessCheckUnavailableException(false);
+                }
             }
-            if (missing.isEmpty()) return;
-            // Une sonde de fond par enseignant : la sienne, ou celle déjà en cours (d'une autre
-            // version du quiz, d'un autre onglet) — attendue, puis on recommence.
-            Job created = new Job(missing);
-            Job job = jobs.putIfAbsent(owner, created);
-            if (job == null) {
-                job = created;
-                start(owner, created);
-            }
-            try {
-                job.done.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-            } catch (TimeoutException e) {
-                throw new HarnessCheckUnavailableException(true);
-            } catch (ExecutionException e) {
-                throw new HarnessCheckUnavailableException(false);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new HarnessCheckUnavailableException(false);
-            }
+        } finally {
+            if (registered) waiting.computeIfPresent(owner, (k, n) -> n <= 1 ? null : n - 1);
         }
     }
 

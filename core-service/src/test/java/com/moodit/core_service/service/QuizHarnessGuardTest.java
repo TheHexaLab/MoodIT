@@ -196,6 +196,48 @@ class QuizHarnessGuardTest {
     }
 
     @Test
+    @DisplayName("Une requête en attente par enseignant : la suivante, concurrente, a 503 « en cours » sans attendre")
+    void uneAttenteParEnseignant() throws Exception {
+        QuizHarnessGuard patient = new QuizHarnessGuard(quizService, client, executor, 10_000, now::get);
+        try {
+            tasks(task(1, harness("a")));
+            CountDownLatch inProbe = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
+                inProbe.countDown();
+                release.await(10, TimeUnit.SECONDS);
+                return List.of();
+            });
+            java.util.concurrent.atomic.AtomicReference<Throwable> first = new java.util.concurrent.atomic.AtomicReference<>();
+            Thread t = Thread.ofVirtual().start(() -> {
+                try {
+                    patient.requirePublishable(7, dto, USER);
+                } catch (Throwable e) {
+                    first.set(e);
+                }
+            });
+            assertThat(inProbe.await(5, TimeUnit.SECONDS)).isTrue();
+            long start = System.nanoTime();
+            assertThatThrownBy(() -> patient.requirePublishable(7, dto, USER))
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+            assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(2_000);
+            release.countDown();
+            t.join(5_000);
+            assertThat(first.get()).isNull();
+            // Place rendue : le même enseignant peut de nouveau attendre (ici, tout est connu).
+            assertThatCode(() -> patient.requirePublishable(7, dto, USER)).doesNotThrowAnyException();
+            // Place rendue aussi après un refus de la limite et après un échec.
+            tasks(task(2, harness("b")));
+            when(client.probe(any(), any(), any(), any(), anyLong())).thenThrow(new CodeVerificationUnavailableException())
+                    .thenReturn(List.of());
+            assertThatThrownBy(() -> patient.requirePublishable(7, dto, USER)).isInstanceOf(HarnessCheckUnavailableException.class);
+            assertThatCode(() -> patient.requirePublishable(7, dto, USER)).doesNotThrowAnyException();
+        } finally {
+            patient.shutdown();
+        }
+    }
+
+    @Test
     @DisplayName("Exécuteur arrêté (fermeture) → 503 « impossible », rien de bloqué")
     void executeurArrete() {
         tasks(task(1, harness("a")));

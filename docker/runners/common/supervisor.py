@@ -10161,6 +10161,11 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
 DIRECT_UNFINISHED = "inacheve"
+# Essai du chemin direct coupé par l'échéance commune de ses compilations (pas lancé, ou expiré
+# sous un délai réduit) : le programme direct n'a PAS tourné — ni « ne compile pas » (qui
+# accorde le 0 d'un code qui ne compile pas seul), ni « inachevé » (qu'un marqueur d'arrêt du
+# code soumis côté noteur accorde) : toujours une relecture.
+DIRECT_CUT = "coupe"
 # Délais de compilation que se partagent les essais du chemin direct (cf. direct_check) — miroir
 # de DockerEvaluator.crossCheckMs.
 DIRECT_COMPILES = 2
@@ -10555,9 +10560,10 @@ def direct_renames(language, student_source, harness, case_dir, env):
 
 
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
-    """Chemin DIRECT d'un cas → (DIRECT_PASS | DIRECT_FAIL | DIRECT_UNFINISHED, None) ou
-    (DIRECT_NOBUILD, diagnostic). DIRECT_UNFINISHED : aucun verdict lu (plantage, délai,
-    lancement impossible) — rien n'accorde le 0.
+    """Chemin DIRECT d'un cas → (DIRECT_PASS | DIRECT_FAIL | DIRECT_UNFINISHED | DIRECT_CUT,
+    None) ou (DIRECT_NOBUILD, diagnostic). DIRECT_UNFINISHED : aucun verdict lu (plantage, délai,
+    lancement impossible) — rien n'accorde le 0. DIRECT_CUT : compilation coupée par l'échéance
+    commune — relecture.
 
     Sous l'UID étudiant, dans un dossier à lui ; état de capture À PART (EXIT_STATE) : une
     expiration ou une perte ici ne doit pas se reporter sur le verdict RPC du cas."""
@@ -10572,11 +10578,19 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
         # en a trois (direct, fonctions renommées, tous les noms) : la troisième ne prend que ce
         # qui reste — compter un délai de plus pour elle réduisait le budget de notation de
         # tous les cas, jusqu'au plancher d'une seconde à 47 s de temps limite.
-        compile_deadline = time.monotonic() + DIRECT_COMPILES * COMPILE_TIMEOUT_S
+        # Un essai COUPÉ par cette échéance (pas lancé, ou expiré sous un délai réduit) ne prouve
+        # rien sur le code : DIRECT_CUT, jamais « ne compile pas » — qui, pour un code qui ne
+        # compile pas seul, accordait le 0 des deux chemins.
+        compile_deadline = [time.monotonic() + DIRECT_COMPILES * COMPILE_TIMEOUT_S]
+        cut = [False]
+
+        def nobuild(diag):
+            return (DIRECT_CUT, None) if cut[0] else (DIRECT_NOBUILD, diag)
 
         def build(dirname, renames, nested=None):
-            left = min(COMPILE_TIMEOUT_S, int(compile_deadline - time.monotonic()))
+            left = min(COMPILE_TIMEOUT_S, int(compile_deadline[0] - time.monotonic()))
             if left < 1:
+                cut[0] = True
                 return None, None, "Contre-vérification : plus de temps pour compiler le programme direct."
             # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
             # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
@@ -10603,6 +10617,8 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             diag = None
             if expired or code != 0:
                 diag = (read_capped(err) or read_capped(out))[:1500]
+            if expired and left < COMPILE_TIMEOUT_S:
+                cut[0] = True
             return area, run_cmd, diag
 
         area, run_cmd, diag = build("direct", ())
@@ -10617,7 +10633,7 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             if language in ("java", "csharp"):
                 nested = direct_nested_source(language, student_source, harness)
                 if nested is None:
-                    return DIRECT_NOBUILD, diag
+                    return nobuild(diag)
                 area, run_cmd, second = build("direct_imbrique", (), nested)
                 # javac ne vérifie pas le point d'entrée : un hôte mal situé (type imbriqué dans
                 # une interface ou un enum) ou une insertion tombée dans un bloc de texte `"""`
@@ -10625,18 +10641,22 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
                 # « faux », le 0 était confirmé sans que le harnais ait tourné.
                 if (second is None and language == "java" and not os.path.isfile(
                         os.path.join(area, "classes", *nested[1].split(".")) + ".class")):
-                    return DIRECT_NOBUILD, diag
+                    return nobuild(diag)
             else:
+                # La sonde des noms a son propre budget (C_TOOLS_BUDGET_MS) : hors de l'échéance
+                # des compilations.
+                probe_start = time.monotonic()
                 narrow, broad = direct_renames(language, student_source, harness, case_dir, env)
+                compile_deadline[0] += time.monotonic() - probe_start
                 if not broad:
-                    return DIRECT_NOBUILD, diag
+                    return nobuild(diag)
                 second = True
                 if narrow:
                     area, run_cmd, second = build("direct_renomme", narrow)
                 if second is not None and broad != narrow:
                     area, run_cmd, second = build("direct_renomme_tous", broad)
             if second is not None:
-                return DIRECT_NOBUILD, diag
+                return nobuild(diag)
         if build_only:
             return DIRECT_FAIL, None
         tmp = os.path.join(area, "tmp")
@@ -10684,6 +10704,8 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return None, DIRECT_DISAGREES
     if verdict == DIRECT_NOBUILD:
         return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
+    if verdict == DIRECT_CUT:
+        return None, DIRECT_NO_VERDICT
     if verdict == DIRECT_UNFINISHED:
         # Le code soumis s'est arrêté AUSSI pendant l'appel RPC (stdout fermé, mémoire épuisée,
         # sortie forcée — message du noteur) : les deux chemins l'ont vu mourir, le 0 de
