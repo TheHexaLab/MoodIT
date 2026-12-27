@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moodit.core_service.exception.CodeVerificationNeedsReviewException;
 import com.moodit.core_service.exception.CodeVerificationNoVerdictException;
+import com.moodit.core_service.exception.CodeVerificationUnavailableException;
 import com.moodit.core_service.exception.GradingInterruptedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -463,22 +464,8 @@ public class ExecutionClient {
         // Défense en profondeur : la valeur vient de la BD (normalisée à l'écriture par
         // QuizService), mais une ligne aberrante ne doit ni gonfler le budget de lecture ni
         // atteindre execution-service telle quelle.
-        Integer timeout = timeoutMs == null || timeoutMs <= 0 ? null : Math.min(timeoutMs, 60_000);
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("language", language == null ? "" : language);
-        body.put("code", code == null ? "" : code);
-        // Nom vide ou absent → « cas N » : execution-service exige un nom (@NotBlank), et Map.of
-        // levait sur un null. Dans les deux cas, chaque correction de la question échouait.
-        List<Map<String, Object>> cases = new java.util.ArrayList<>();
-        for (int i = 0; i < harnesses.size(); i++) {
-            Harness h = harnesses.get(i);
-            String name = h.name() == null || h.name().isBlank() ? "cas " + (i + 1) : h.name();
-            cases.add(Map.of("name", name, "harnessCode", h.harnessCode() == null ? "" : h.harnessCode(),
-                    "weight", h.weight()));
-        }
-        body.put("testCases", cases);
-        if (timeout != null) body.put("timeoutMs", timeout);
-        if (startCode != null) body.put("startCode", startCode);
+        Integer timeout = boundedTimeout(timeoutMs);
+        Map<String, Object> body = requestBody(language, code, harnesses, timeout, startCode);
         long readTimeout = readTimeoutMs(language, workUnits(language, harnesses.size()), timeout);
         // Peut déborder pour un réglage géant : l'écart (retryDeadline - nanoTime()) lu plus bas
         // reste juste, comme toute comparaison de nanoTime par différence.
@@ -486,13 +473,7 @@ public class ExecutionClient {
         long delay = RETRY_FIRST_DELAY_MS;
         while (true) {
             try {
-                Verdict[] verdicts = restClient(readTimeout).post()
-                        .uri(baseUrl + "/internal/exec/evaluate")
-                        .header("X-Internal-Token", internalToken)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(body)
-                        .retrieve()
-                        .body(Verdict[].class);
+                Verdict[] verdicts = post(body, readTimeout);
                 if (verdicts == null) return null;
                 return Arrays.stream(verdicts).map(Verdict::passed).toList();
             } catch (RestClientException e) {
@@ -528,6 +509,85 @@ public class ExecutionClient {
                 delay = Math.min(delay * 2, RETRY_MAX_DELAY_MS);
             }
         }
+    }
+
+    /** Temps limite borné (défense en profondeur), ou {@code null} : défaut du sandbox. */
+    private static Integer boundedTimeout(Integer timeoutMs) {
+        return timeoutMs == null || timeoutMs <= 0 ? null : Math.min(timeoutMs, 60_000);
+    }
+
+    /** Corps de {@code /internal/exec/evaluate}, commun à la correction et à la sonde. */
+    private static Map<String, Object> requestBody(String language, String code, List<Harness> harnesses,
+            Integer timeout, String startCode) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("language", language == null ? "" : language);
+        body.put("code", code == null ? "" : code);
+        // Nom vide ou absent → « cas N » : execution-service exige un nom (@NotBlank), et Map.of
+        // levait sur un null. Dans les deux cas, chaque correction de la question échouait.
+        List<Map<String, Object>> cases = new java.util.ArrayList<>();
+        for (int i = 0; i < harnesses.size(); i++) {
+            Harness h = harnesses.get(i);
+            String name = h.name() == null || h.name().isBlank() ? "cas " + (i + 1) : h.name();
+            cases.add(Map.of("name", name, "harnessCode", h.harnessCode() == null ? "" : h.harnessCode(),
+                    "weight", h.weight()));
+        }
+        body.put("testCases", cases);
+        if (timeout != null) body.put("timeoutMs", timeout);
+        if (startCode != null) body.put("startCode", startCode);
+        return body;
+    }
+
+    private Verdict[] post(Map<String, Object> body, long readTimeout) {
+        return restClient(readTimeout).post()
+                .uri(baseUrl + "/internal/exec/evaluate")
+                .header("X-Internal-Token", internalToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .retrieve()
+                .body(Verdict[].class);
+    }
+
+    /** Verdict d'un cas sondé : réussi, et le détail d'execution-service (stderr, diagnostic). */
+    public record CaseVerdict(String name, boolean passed, String detail) {}
+
+    /**
+     * Sonde d'une question (#116) : son CODE DE DÉPART joué contre ses harnais, par le chemin
+     * de la correction, UN essai. Rend les verdicts dans l'ordre des harnais ; un 502
+     * {@code a_revoir} (un harnais n'a pas pu tourner) rend le seul cas en cause, rattaché par
+     * le préfixe « <nom> : » de la raison ({@code name} null s'il n'est pas reconnu). Toute
+     * autre issue (indisponible, sans verdict, injoignable) lève
+     * {@link CodeVerificationUnavailableException} : rien n'est su de la question.
+     */
+    public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
+            Integer timeoutMs) {
+        Integer timeout = boundedTimeout(timeoutMs);
+        Map<String, Object> body = requestBody(language, startCode, harnesses, timeout, startCode);
+        long readTimeout = readTimeoutMs(language, workUnits(language, harnesses.size()), timeout);
+        try {
+            Verdict[] verdicts = post(body, readTimeout);
+            if (verdicts == null) throw new CodeVerificationUnavailableException();
+            return Arrays.stream(verdicts).map(v -> new CaseVerdict(v.name(), v.passed(), v.detail())).toList();
+        } catch (RestClientException e) {
+            String review = reviewReason(e);
+            if (review == null) {
+                log.warn("Sonde des harnais (langage {}) sans réponse : {}", language, e.getMessage());
+                throw new CodeVerificationUnavailableException();
+            }
+            List<String> names = requestNames(body);
+            List<Integer> matches = new java.util.ArrayList<>();
+            for (int i = 0; i < names.size(); i++) {
+                if (review.startsWith(names.get(i) + " : ")) matches.add(i);
+            }
+            if (matches.size() != 1) return List.of(new CaseVerdict(null, false, review));
+            String name = names.get(matches.get(0));
+            return List.of(new CaseVerdict(name, false, review.substring(name.length() + 3)));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> requestNames(Map<String, Object> body) {
+        return ((List<Map<String, Object>>) body.get("testCases")).stream()
+                .map(c -> (String) c.get("name")).toList();
     }
 
     /** Propriété et valeur du 502 d'execution-service quand le conteneur n'a rendu aucun verdict. */

@@ -8,6 +8,7 @@ import com.moodit.core_service.dto.QuizDetailDTO;
 import com.moodit.core_service.dto.QuizResultDTO;
 import com.moodit.core_service.dto.QuizSubmissionDTO;
 import com.moodit.core_service.dto.ReviewAttemptDTO;
+import com.moodit.core_service.service.QuizHarnessGuard;
 import com.moodit.core_service.service.QuizService;
 
 import jakarta.validation.Valid;
@@ -23,6 +24,7 @@ import java.util.List;
 public class QuizController {
 
     private final QuizService quizService;
+    private final QuizHarnessGuard harnessGuard;
 
     /**
      * Détail d'un quiz pour la PASSATION (étudiant) : SANS les champs de correction
@@ -127,6 +129,7 @@ public class QuizController {
     public ResponseEntity<QuizDetailDTO> updateQuiz(
             @PathVariable Integer quizId,
             @RequestBody QuizDetailDTO request) {
+        harnessGuard.requirePublishable(quizId, request); // avant toute écriture (#116)
         return ResponseEntity.ok(quizService.updateQuiz(quizId, request));
     }
 

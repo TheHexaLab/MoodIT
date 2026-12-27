@@ -74,6 +74,24 @@ export function ManualGradePanel({
         >
           {t.manualCancel}
         </button>
+        {/* Raccourci de la relecture (#116, refonte : #280) : tous les cas à 0, quelles que
+            soient les cases cochées — un code faux qui force une relecture ne coûte qu'un clic. */}
+        <button
+          type="button"
+          className={styles.ghostButton}
+          aria-disabled={saving}
+          aria-label={t.manualZeroAria}
+          onClick={() => {
+            if (saving) return;
+            onSave(
+              Object.fromEntries(
+                questions.flatMap((q) => q.testCases.map((c) => [c.testCaseId, false] as const))
+              )
+            );
+          }}
+        >
+          {t.manualZero}
+        </button>
         <button
           type="button"
           className={styles.primaryButton}

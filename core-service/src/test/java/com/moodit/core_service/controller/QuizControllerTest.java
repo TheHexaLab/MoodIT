@@ -13,6 +13,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -51,6 +52,8 @@ class QuizControllerTest {
     private static final String EMAIL = "eva@test.ca";
 
     @Autowired private MockMvc mockMvc;
+
+    @MockitoBean private com.moodit.core_service.service.QuizHarnessGuard harnessGuard;
 
     @MockitoBean private QuizService quizService;
 
@@ -187,6 +190,26 @@ class QuizControllerTest {
 
         verify(quizService).updateQuiz(eq(4),
                 argThat(dto -> "Récursivité".equals(dto.getTitle()) && Boolean.TRUE.equals(dto.getAllowRetry())));
+    }
+
+    @Test
+    @DisplayName("PUT /quizzes/{id} : harnais vérifiés AVANT l'écriture ; cassé → 400, sonde impossible → 503")
+    void miseAJour_harnaisVerifiesAvantLEcriture() throws Exception {
+        String body = "{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}";
+        doThrow(new com.moodit.core_service.exception.InvalidQuizException("Question 2 : cassé"))
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class));
+        mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().string("Question 2 : cassé"));
+
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException())
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class));
+        mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("X-Harness-Check", "unavailable"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("sans le publier")));
+
+        verify(quizService, never()).updateQuiz(any(), any());
     }
 
     @Test

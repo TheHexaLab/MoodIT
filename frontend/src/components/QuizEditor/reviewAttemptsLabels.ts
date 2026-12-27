@@ -41,6 +41,10 @@ export interface ReviewAttemptsLabels {
   manualSave: string;
   /** Fermer le panneau sans noter. */
   manualCancel: string;
+  /** Mettre 0 à tous les cas des questions bloquées, cases cochées ou non (#116). */
+  manualZero: string;
+  /** aria-label du bouton « Mettre 0 ». */
+  manualZeroAria: string;
   /** « Question N » : position dans le quiz, celle que nomme le diagnostic. */
   questionFallback: (index: number) => string;
 }
@@ -81,5 +85,7 @@ export const defaultReviewAttemptsLabels: ReviewAttemptsLabels = {
   testCaseLabel: (name, weight) => `${name} (pondération ${weight})`,
   manualSave: 'Enregistrer la note',
   manualCancel: 'Annuler',
+  manualZero: 'Mettre 0',
+  manualZeroAria: 'Mettre 0 à toutes les questions de cette tentative qui restent à revoir',
   questionFallback: (index) => `Question ${index}`,
 };

@@ -128,6 +128,16 @@ public class GlobalExceptionHandler {
     // Vérification du code impossible (service d'exécution indisponible). Filet seulement : la
     // correction tourne hors de toute requête HTTP (cf. CodeVerificationUnavailableException), et
     // ce 503 signalerait un échec transitoire côté serveur si l'exception remontait jusqu'ici.
+    // Publication refusée faute d'avoir pu vérifier les harnais : rien n'est enregistré. L'en-tête
+    // distingue ce 503 de celui d'un service tombé (l'éditeur affiche un message dédié).
+    @ExceptionHandler(HarnessCheckUnavailableException.class)
+    public ResponseEntity<String> handleHarnessCheckUnavailable(HarnessCheckUnavailableException ex) {
+        return ResponseEntity
+                .status(HttpStatus.SERVICE_UNAVAILABLE) //Code 503
+                .header("X-Harness-Check", "unavailable")
+                .body(ex.getMessage());
+    }
+
     @ExceptionHandler(CodeVerificationUnavailableException.class)
     public ResponseEntity<String> handleCodeVerificationUnavailable(CodeVerificationUnavailableException ex) {
         return ResponseEntity

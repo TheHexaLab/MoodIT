@@ -50,6 +50,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -293,6 +294,63 @@ public class QuizService {
                 "Quiz « " + quiz.getTitle() + " » mis à jour", details);
         broadcastQuiz(saved.getCourse(), saved.getId(), true); // updated
         return toQuizDetailDTO(saved, true); // éditeur → renvoie la correction
+    }
+
+    /** Question Code à sonder avant publication (records DÉTACHÉS, exécutables hors transaction). */
+    public record HarnessProbeTask(int position, String language, String startCode, Integer timeoutMs,
+            List<ExecutionClient.Harness> harnesses) {}
+
+    /**
+     * Questions Code d'un quiz ENVOYÉ PUBLIÉ dont les harnais sont à vérifier contre le code de
+     * départ (#116, cf. QuizHarnessGuard) ; vide pour un brouillon. {@code quizId} null : création.
+     * Une question déjà publiée et inchangée (langage, code de départ, temps limite, harnais) n'est
+     * pas rejouée : chaque enregistrement d'un quiz publié aurait relancé tous ses harnais.
+     */
+    @Transactional(readOnly = true)
+    public List<HarnessProbeTask> harnessProbeTasks(Integer quizId, QuizDetailDTO dto) {
+        if (!Boolean.TRUE.equals(dto.getIsPublished()) || dto.getQuestions() == null) return List.of();
+        Map<Integer, Question> published = new HashMap<>();
+        if (quizId != null) {
+            quizRepository.findById(quizId)
+                    .filter(q -> Boolean.TRUE.equals(q.getIsPublished()) && q.getQuestions() != null)
+                    .ifPresent(q -> q.getQuestions().forEach(question -> {
+                        if (question.getId() != null) published.put(question.getId(), question);
+                    }));
+        }
+        List<HarnessProbeTask> tasks = new ArrayList<>();
+        int position = 0;
+        for (QuestionDTO qd : dto.getQuestions()) {
+            position++;
+            if (!"coding".equals(Q_TYPE_NAME_TO_SLUG.get(resolveQType(qd).getName()))) continue;
+            Language language = resolveLanguage(qd);
+            List<TestCaseDTO> cases = qd.getTestCases() == null ? List.of() : qd.getTestCases();
+            if (language == null || cases.isEmpty()) continue;
+            Question before = qd.getId() == null ? null : published.get(qd.getId());
+            if (before != null && unchangedForProbe(before, language, qd)) continue;
+            List<ExecutionClient.Harness> harnesses = cases.stream()
+                    .map(tc -> new ExecutionClient.Harness(tc.getName(), tc.getHarnessCode(),
+                            tc.getWeight() != null && tc.getWeight() > 0 ? tc.getWeight() : 1))
+                    .toList();
+            tasks.add(new HarnessProbeTask(position, language.getName(), qd.getStartCode(),
+                    normalizeExecTimeout(qd.getExecTimeoutMs()), harnesses));
+        }
+        return tasks;
+    }
+
+    /** Même langage, code de départ, temps limite et harnais (nom + code, sans ordre) qu'en base. */
+    private static boolean unchangedForProbe(Question before, Language language, QuestionDTO qd) {
+        if (before.getLanguage() == null || !Objects.equals(before.getLanguage().getId(), language.getId())) {
+            return false;
+        }
+        if (!Objects.equals(before.getStartCode(), qd.getStartCode())
+                || !Objects.equals(before.getExecTimeoutMs(), normalizeExecTimeout(qd.getExecTimeoutMs()))) {
+            return false;
+        }
+        List<String> stored = orderedTestCases(before).stream()
+                .map(tc -> tc.getName() + "\0" + tc.getHarnessCode()).sorted().toList();
+        List<String> sent = qd.getTestCases().stream()
+                .map(tc -> tc.getName() + "\0" + tc.getHarnessCode()).sorted().toList();
+        return stored.equals(sent);
     }
 
     /** Supprime un quiz et tout son contenu (cascade). */

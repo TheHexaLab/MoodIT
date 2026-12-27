@@ -10423,9 +10423,82 @@ def direct_plan(language, area, student_name, student_source, harness, renames=(
     raise ValueError("langage sans contre-vérification : " + language)
 
 
+# Mots-clés C et C++ : jamais des noms DÉCLARÉS (c_top_level_names).
+C_CPP_KEYWORDS = frozenset("""
+    auto break case char const continue default do double else enum extern float for goto if
+    inline int long register restrict return short signed sizeof static struct switch typedef
+    union unsigned void volatile while _Bool _Complex _Imaginary _Alignas _Alignof _Atomic
+    _Generic _Noreturn _Static_assert _Thread_local bool true false alignas alignof asm catch
+    class constexpr consteval constinit const_cast decltype delete dynamic_cast explicit export
+    friend mutable namespace new noexcept nullptr operator private protected public
+    reinterpret_cast static_assert static_cast template this thread_local throw try typeid
+    typename using virtual wchar_t char8_t char16_t char32_t concept requires co_await
+    co_return co_yield final override
+""".split())
+C_DECL_TOKEN = re.compile(r"[A-Za-z_]\w*|::|[{}()\[\];,=:<>]")
+
+
+def c_top_level_names(source, cpp=False):
+    """Noms DÉCLARÉS au premier niveau du code soumis C/C++ — variables, fonctions, types
+    (struct, union, enum, typedef, classe) —, pour le renommage du programme direct
+    (direct_renames). FONCTION PURE (testée).
+
+    Lecture volontairement simple : dans une déclaration, le nom déclaré est le dernier
+    identifiant avant `;` `,` `=` `(` `[` `{` (ou `:` d'une classe dérivée), hors accolades,
+    parenthèses, crochets, arguments de gabarit et initialiseurs ; un nom qualifié (`A::f`)
+    ou qui suit `namespace`/`using` n'en est pas un. Une erreur ne coûte qu'une relecture : un
+    nom n'est renommé que si un en-tête du harnais le déclare aussi (sonde), et le renommage
+    n'est qu'un SECOND essai, après un programme direct qui n'a pas compilé."""
+    text = blank_code(source or "")
+    text = text.replace("\\\n", "  ")
+    text = re.sub(r"(?m)^[ \t]*#[^\n]*", " ", text)
+    text = re.sub(r"\boperator\b\s*(?:\(\s*\)|[^\s(]+)", " operator ", text)
+    names = []
+    depth = 0          # accolades, parenthèses et crochets
+    angle = 0          # arguments de gabarit (C++)
+    skip = False       # initialiseur ou liste de bases : jusqu'à `,` `;` (ou `{`)
+    last = None
+    prev = None
+    for match in C_DECL_TOKEN.finditer(text):
+        tok = match.group(0)
+        if tok in "{([":
+            if depth == 0 and angle == 0 and not skip and last:
+                names.append(last)
+            if depth == 0 and tok == "{":
+                skip = False
+            depth += 1
+            last = None
+        elif tok in "})]":
+            depth = max(0, depth - 1)
+            last = None
+        elif depth:
+            pass
+        elif cpp and tok == "<" and prev is not None and (prev == ">" or prev[0].isalpha() or prev[0] == "_"):
+            angle += 1
+        elif cpp and tok == ">" and angle:
+            angle -= 1
+        elif angle:
+            pass
+        elif tok in ";,=:":
+            if not skip and last:
+                names.append(last)
+            last = None
+            skip = tok in "=:"
+            if tok == ";":
+                skip = False
+        elif tok == "::":
+            last = None
+        elif tok in C_CPP_KEYWORDS:
+            last = None
+        elif not skip:
+            last = None if prev in ("::", "namespace", "using") else tok
+        prev = tok
+    return list(dict.fromkeys(n for n in names if n != "main"))
+
+
 def direct_renames(language, student_source, harness, case_dir, env):
-    """C/C++ : fonctions soumises (de premier niveau) que le harnais ne nomme pas et que ses
-    en-têtes déclarent déjà — à renommer dans le programme direct (direct_c_source). Même sonde
+    """C/C++ : noms soumis de premier niveau (fonctions, variables, types — c_top_level_names)
+    que le harnais ne nomme pas et que ses en-têtes déclarent déjà — à renommer dans le programme direct (direct_c_source). Même sonde
     que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur, budget
     C_PROBE_BUDGET_S). Une sonde interrompue ne renomme rien : au pire une relecture, jamais un
     0. Autres langages : rien."""
@@ -10439,7 +10512,10 @@ def direct_renames(language, student_source, harness, case_dir, env):
         # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — une
         # relecture au pire. Levée, elle traversait le cas : « erreur interne », sans verdict.
         return ()
-    names = [name for _, name, _ in signatures if name != "main" and name not in used]
+    # Fonctions lues par c_signatures, puis tout nom DÉCLARÉ au premier niveau (variable,
+    # type, fonction d'un autre type) : `int y1;` heurtait <math.h> du harnais (y1 de Bessel).
+    declared = [name for _, name, _ in signatures] + c_top_level_names(student_source, cpp=cpp)
+    names = [name for name in dict.fromkeys(declared) if name != "main" and name not in used]
     if not names:
         return ()
     compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")

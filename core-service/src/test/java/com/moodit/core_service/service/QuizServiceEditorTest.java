@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -1008,5 +1009,100 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         verify(realtimePublisher, never()).quizReordered(anyLong(), anyLong());
         verify(courseRepository, never()).save(any());
         verify(quizRepository, never()).findById(anyInt());
+    }
+
+    // ── Sonde des harnais avant publication (#116) ──────────────────────────────
+
+    @Nested
+    @DisplayName("harnessProbeTasks")
+    class HarnessProbeTasks {
+
+        private QuestionDTO coding(Integer id, String start, Integer timeout, TestCaseDTO... cases) {
+            return QuestionDTO.builder().id(id).qType("coding").language(LanguageDTO.builder().id(5).build())
+                    .startCode(start).execTimeoutMs(timeout).testCases(List.of(cases)).build();
+        }
+
+        private TestCaseDTO tc(String name, String code, Integer weight) {
+            return TestCaseDTO.builder().name(name).harnessCode(code).weight(weight).build();
+        }
+
+        @BeforeEach
+        void catalogs() {
+            lenient().when(qTypeRepository.findByName(CODE)).thenReturn(Optional.of(type(6, CODE)));
+            lenient().when(qTypeRepository.findByName(TRUE_FALSE)).thenReturn(Optional.of(type(1, TRUE_FALSE)));
+            lenient().when(languageRepository.findById(5)).thenReturn(Optional.of(language(5, "C")));
+        }
+
+        @Test
+        @DisplayName("Brouillon → rien à sonder")
+        void brouillon() {
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(false)
+                    .questions(List.of(coding(null, "int f;", null, tc("a", "x", 1)))).build();
+            assertThat(service.harnessProbeTasks(null, dto)).isEmpty();
+            assertThat(service.harnessProbeTasks(null, QuizDetailDTO.builder().isPublished(true).build())).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Publié : questions Code avec langage et harnais, position, temps limite normalisé, poids ≥ 1")
+        void publie_questionsCode() {
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    QuestionDTO.builder().qType("true_false").build(),
+                    coding(null, "int f;", 1500, tc("a", "return 1;", 0), tc("b", "return 2;", 3)),
+                    coding(null, "int g;", null),
+                    QuestionDTO.builder().qType("coding").testCases(List.of(tc("c", "x", 1))).build()))
+                    .build();
+
+            List<QuizService.HarnessProbeTask> tasks = service.harnessProbeTasks(null, dto);
+
+            assertThat(tasks).hasSize(1);
+            QuizService.HarnessProbeTask task = tasks.get(0);
+            assertThat(task.position()).isEqualTo(2);
+            assertThat(task.language()).isEqualTo("C");
+            assertThat(task.startCode()).isEqualTo("int f;");
+            assertThat(task.timeoutMs()).isEqualTo(2000);
+            assertThat(task.harnesses()).containsExactly(new ExecutionClient.Harness("a", "return 1;", 1),
+                    new ExecutionClient.Harness("b", "return 2;", 3));
+        }
+
+        @Test
+        @DisplayName("Question déjà publiée et inchangée → pas rejouée ; modifiée ou quiz non publié → rejouée")
+        void inchangee_pasRejouee() {
+            Question stored = question(30, CODE, 2, 0);
+            stored.setLanguage(language(5, "C"));
+            stored.setStartCode("int f;");
+            stored.setExecTimeoutMs(2000);
+            TestCase a = testCase(stored, 1, "a", 1);
+            a.setHarnessCode("return 1;");
+            TestCase b = testCase(stored, 2, "b", 1);
+            b.setHarnessCode("return 2;");
+            Quiz existing = quiz(8, course, stored);
+            when(quizRepository.findById(8)).thenReturn(Optional.of(existing));
+
+            // Mêmes harnais dans un autre ordre, même temps limite après normalisation.
+            QuizDetailDTO same = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(30, "int f;", 1200, tc("b", "return 2;", 1), tc("a", "return 1;", 1)))).build();
+            assertThat(service.harnessProbeTasks(8, same)).isEmpty();
+
+            for (QuestionDTO changed : List.of(
+                    coding(30, "int f; ", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)),
+                    coding(30, "int f;", 3000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)),
+                    coding(30, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 3;", 1)),
+                    coding(30, "int f;", 2000, tc("a", "return 1;", 1)),
+                    coding(null, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)))) {
+                QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(changed)).build();
+                assertThat(service.harnessProbeTasks(8, dto)).as(changed.toString()).hasSize(1);
+            }
+            when(languageRepository.findById(6)).thenReturn(Optional.of(language(6, "Go")));
+            QuestionDTO otherLanguage = coding(30, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1));
+            otherLanguage.setLanguage(LanguageDTO.builder().id(6).build());
+            assertThat(service.harnessProbeTasks(8, QuizDetailDTO.builder().isPublished(true)
+                    .questions(List.of(otherLanguage)).build())).hasSize(1);
+
+            existing.setIsPublished(false); // brouillon publié maintenant : tout est rejoué
+            assertThat(service.harnessProbeTasks(8, same)).hasSize(1);
+            stored.setLanguage(null);
+            existing.setIsPublished(true);
+            assertThat(service.harnessProbeTasks(8, same)).hasSize(1);
+        }
     }
 }

@@ -729,6 +729,28 @@ describe('createQuiz / updateQuiz — refus métier (400, 413)', () => {
     expect((error as QuizSaveRejectedError).reason).toBe('tooLarge');
   });
 
+  it.each(save)('%s : 503 marqué par core → raison checkUnavailable ; autre 503 → générique', async (_n, call, generic) => {
+    mockedApiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'X-Harness-Check': 'unavailable' }),
+      text: async () => 'Impossible de vérifier les harnais',
+    } as Response);
+    const marked = await call().catch((e: unknown) => e);
+    expect(marked).toBeInstanceOf(QuizSaveRejectedError);
+    expect((marked as QuizSaveRejectedError).reason).toBe('checkUnavailable');
+
+    mockedApiFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      text: async () => 'Service de permissions indisponible',
+    } as Response);
+    const other = await call().catch((e: unknown) => e);
+    expect(other).not.toBeInstanceOf(QuizSaveRejectedError);
+    expect((other as Error).message).toBe(generic);
+  });
+
   it.each(save)('%s : JSON de Spring, corps vide ou illisible → erreur générique', async (_n, call, generic) => {
     for (const text of [async () => '{"status":400}', async () => '  ', async () => {
       throw new Error('flux coupé');

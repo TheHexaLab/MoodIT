@@ -8830,6 +8830,38 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertLess(tail.rindex("MOODIT_DIRECT:"), tail.rindex("fflush(stdout);"))
         self.assertLess(tail.rindex("fflush(stdout);"), tail.rindex("_Exit(0);"))
 
+    def test_top_level_names_are_the_declared_ones(self):
+        top = supervisor.c_top_level_names
+        # Variables, fonctions, types : `int y1;` heurtait <math.h> (y1 de Bessel).
+        self.assertEqual(["y1", "distance"], top(
+            "int y1 = 0;\nint distance(int a, int b) { y1 = a; return a + b; }"))
+        # Initialiseurs, paramètres, corps, membres et énumérateurs ne déclarent rien au premier
+        # niveau ; pointeur de fonction ignoré (au pire une relecture).
+        self.assertEqual(["P", "p", "q", "ulong", "noms", "x", "z", "E"], top(
+            "struct P { int x; } p, *q;\ntypedef unsigned long ulong;\n"
+            "static const char *noms[] = {\"a\"};\nint x = y0 + 1, z;\nint (*cb)(int);\n"
+            "enum E { A, B };"))
+        # Directives, commentaires, chaînes : rien.
+        self.assertEqual(["f"], top('#define y1 2 \\\n  + 3\n#include <math.h>\n'
+                                    '/* int y0; */ // int j0;\nconst char *f(void) { return "int y1;"; }'))
+        # C++ : qualifiés, espaces de noms, `using`, gabarits, bases et opérateurs exclus ; main
+        # jamais.
+        self.assertEqual(["m", "plus", "Rect"], top(
+            "#include <vector>\nusing namespace std;\nnamespace outil { int y1; }\n"
+            "std::map<std::string, int> m;\ntemplate<typename T> T plus(T a) { return a; }\n"
+            "class Rect : public Base { int l; public: int aire() const; };\n"
+            "int Rect::aire() const { return l; }\n"
+            "std::ostream& operator<<(std::ostream& o, const Rect& r) { return o; }\n"
+            "int main() { return 0; }", cpp=True))
+        self.assertEqual([], top(None))
+
+    def test_direct_renames_cover_declared_variables_and_types(self):
+        with unittest.mock.patch.object(supervisor, "c_reserved_names",
+                                        lambda names, *a: [n for n in names if n in ("y1", "pow")]):
+            self.assertEqual(("pow", "y1"), supervisor.direct_renames(
+                "c", "int y1;\nint pow(int a, int b) { return a; }\nint fval(int x) { return x; }",
+                "return fval(3) == 3;", "/x", {}))
+
     def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
         seen = []
 

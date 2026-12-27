@@ -563,6 +563,21 @@ describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => 
     expect(screen.queryByText('Éva Test')).toBeNull();
   });
 
+  it('« Mettre 0 » : tous les cas à 0, cases cochées comprises, ligne retirée', async () => {
+    const onManualGrade = vi.fn(async () => undefined);
+    const { onRegraded } = renderGradable(onManualGrade);
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    fireEvent.click(screen.getByLabelText(reviewT.testCaseLabel('cas 1', 2)));
+    fireEvent.click(screen.getByLabelText(reviewT.manualZeroAria));
+    await waitFor(() => expect(onRegraded).toHaveBeenCalledWith(81));
+    const sent = (onManualGrade.mock.calls[0] as unknown[])[2] as Record<number, boolean>;
+    expect(Object.values(sent).every((v) => v === false)).toBe(true);
+    expect(Object.keys(sent).map(Number)).toEqual(
+      GRADABLE.codeQuestions!.flatMap((q) => q.testCases.map((c) => c.testCaseId)),
+    );
+    expect(screen.queryByText('Éva Test')).toBeNull();
+  });
+
   it('Annuler referme le panneau sans noter', async () => {
     const onManualGrade = vi.fn();
     renderGradable(onManualGrade);

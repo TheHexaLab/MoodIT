@@ -260,6 +260,22 @@ describe('QuizEditor — refus métier de l’enregistrement', () => {
     await screen.findByText(editorT.saveTooLarge);
     expect(screen.queryByText(editorT.saveError)).toBeNull();
   });
+
+  it('harnais non vérifiables (503 de core) : message dédié, saisie conservée', async () => {
+    renderEditor({
+      quizzes: [makeQuiz({ id: 1, title: 'Q' })],
+      handlers: {
+        onUpdateQuiz: vi.fn(async () => {
+          throw new QuizSaveRejectedError('', 'checkUnavailable');
+        }),
+      },
+    });
+    fireEvent.click(screen.getByLabelText(listT.editAria('Q')));
+    fireEvent.click(screen.getByText(formT.save));
+    await screen.findByText(editorT.saveCheckUnavailable);
+    expect(screen.queryByText(editorT.saveError)).toBeNull();
+    expect(screen.getByText(editorT.editQuizTitle)).toBeTruthy();
+  });
 });
 
 describe('QuizEditor — annulation défait la session', () => {

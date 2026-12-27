@@ -457,7 +457,9 @@ export function QuizEditor({
         e instanceof QuizSaveRejectedError
           ? e.reason === 'tooLarge'
             ? t.saveTooLarge
-            : e.message
+            : e.reason === 'checkUnavailable'
+              ? t.saveCheckUnavailable
+              : e.message
           : t.saveError
       );
     } finally {

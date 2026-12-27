@@ -410,7 +410,10 @@ SELECT COALESCE(json_agg(row_to_json(t)), '[]') FROM (
 
 
 def classify(detail, passed, start_code=""):
-    """Classe le verdict d'UN cas joué contre le code de départ. FONCTION PURE (testée)."""
+    """Classe le verdict d'UN cas joué contre le code de départ. FONCTION PURE (testée).
+
+    La règle BLOQUANT est reprise par core à la publication d'un quiz (HarnessProbeClassifier,
+    QuizHarnessGuard) : garder les deux en accord."""
     if passed:
         return OK
     text = detail or ""

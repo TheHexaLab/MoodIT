@@ -1,6 +1,7 @@
 package com.moodit.core_service.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -106,6 +107,53 @@ class ExecutionClientTest {
         assertThat(verdicts).containsExactly(true, false);
         assertThat(receivedPath.get()).isEqualTo("/internal/exec/evaluate");
         assertThat(receivedToken.get()).isEqualTo(TOKEN);
+    }
+
+    @Test
+    @DisplayName("Sonde : code de départ envoyé comme code ET comme API, verdicts avec leur détail")
+    void probe_renvoieLesVerdictsEtLeurDetail() throws Exception {
+        String url = startStub(200,
+                "[{\"name\":\"cas A\",\"weight\":2,\"passed\":true,\"detail\":null},"
+                        + "{\"name\":\"cas B\",\"weight\":1,\"passed\":false,\"detail\":\"x\"}]", 0);
+
+        List<ExecutionClient.CaseVerdict> verdicts = client(url, 2_000, 2_000)
+                .probe("C", "int f(void);", TWO_HARNESSES, 3_000);
+
+        assertThat(verdicts).containsExactly(new ExecutionClient.CaseVerdict("cas A", true, null),
+                new ExecutionClient.CaseVerdict("cas B", false, "x"));
+        assertThat(receivedBody.get()).contains("\"code\":\"int f(void);\"")
+                .contains("\"startCode\":\"int f(void);\"").contains("\"timeoutMs\":3000");
+    }
+
+    @Test
+    @DisplayName("Sonde : 502 « a_revoir » → le seul cas en cause, rattaché par son nom")
+    void probe_aRevoir_rendLeCasEnCause() throws Exception {
+        String url = startStub(502, "{\"detail\":\"cas B : Le harnais ne compile pas\\nerreur\","
+                + "\"cause\":\"a_revoir\"}", 0);
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+                .containsExactly(new ExecutionClient.CaseVerdict("cas B", false, "Le harnais ne compile pas\nerreur"));
+
+        server.stop(0);
+        url = startStub(502, "{\"detail\":\"inconnu : x\",\"cause\":\"a_revoir\"}", 0);
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+                .containsExactly(new ExecutionClient.CaseVerdict(null, false, "inconnu : x"));
+    }
+
+    @Test
+    @DisplayName("Sonde : panne, sans verdict, corps vide ou injoignable → indisponible, sans nouvel essai")
+    void probe_panne_indisponible() throws Exception {
+        String last = null;
+        for (String[] reply : new String[][] {{"500", "{}"}, {"502", "{\"cause\":\"sans_verdict\"}"}, {"200", ""}}) {
+            String url = startStub(Integer.parseInt(reply[0]), reply[1], 0);
+            assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+                    .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
+            server.stop(0);
+            last = url;
+        }
+        String url = last;
+        server = null;
+        assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
+                .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
     }
 
     @Test

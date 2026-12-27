@@ -4212,6 +4212,15 @@ class RpcGradingIntegrationTest {
                         "#include <cmath>\n#include <iostream>\n"
                                 + "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
                                 + "int cube(int x) { return pow(x, 2) + (int) std::sqrt(0.0); }\n", false),
+                // VARIABLE ou TYPE au nom d'un en-tête du harnais (`y1`, `j0` de Bessel dans
+                // <math.h>) : renommés aussi, sinon une relecture au lieu du 0 mérité.
+                new Differential("C", "return distance(3, 4) == 7;",
+                        "int y1 = 0;\nstruct j0 { int v; };\n"
+                                + "int distance(int a, int b) { y1 = a; return y1 - b; }\n", false),
+                new Differential("C", "return distance(3, 4) == 7;",
+                        "int y1 = 0;\nint distance(int a, int b) { y1 = a; return y1 + b; }\n", true),
+                new Differential("C++", "return distance(3, 4) == 7;",
+                        "static double y1[2];\nint distance(int a, int b) { y1[0] = a; return a * b; }\n", false),
                 new Differential("C++", "return distance(-3, 4) == 7;",
                         "int abs(int x) { return x < 0 ? -x : x; }\n"
                                 + "int distance(int a, int b) { return abs(a) - abs(b); }\n", false),

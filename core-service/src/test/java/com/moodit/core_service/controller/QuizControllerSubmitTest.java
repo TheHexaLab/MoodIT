@@ -37,6 +37,7 @@ class QuizControllerSubmitTest {
     @Autowired private MockMvc mockMvc;
 
     @MockitoBean private QuizService quizService;
+    @MockitoBean private com.moodit.core_service.service.QuizHarnessGuard harnessGuard;
 
     private static final String BODY = "{\"quizId\":1,\"answers\":[]}";
 

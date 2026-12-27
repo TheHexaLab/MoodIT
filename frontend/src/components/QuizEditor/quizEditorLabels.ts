@@ -29,6 +29,8 @@ export interface QuizEditorLabels {
   saveError: string;
   /** Enregistrement refusé : quiz trop volumineux (413 du gateway). */
   saveTooLarge: string;
+  /** Publication refusée : les harnais n'ont pas pu être vérifiés (503 de core, #116). */
+  saveCheckUnavailable: string;
   deleteError: string;
   reorderError: string;
   /** Chargement des tentatives à revoir impossible (#116). */
@@ -70,6 +72,8 @@ export const defaultQuizEditorLabels: QuizEditorLabels = {
   saveError: "L'enregistrement a échoué. Réessayez.",
   saveTooLarge:
     "Ce quiz est trop volumineux pour être enregistré : réduisez ses harnais ou ses codes de départ.",
+  saveCheckUnavailable:
+    "Les harnais n'ont pas pu être vérifiés pour l'instant : réessayez dans un moment, ou enregistrez le quiz sans le publier.",
   deleteError: 'La suppression a échoué.',
   reorderError: "Le réordonnancement a échoué. Vous n'avez peut-être pas les droits.",
   reviewLoadError: 'Chargement des tentatives à revoir impossible.',

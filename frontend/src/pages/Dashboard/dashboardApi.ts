@@ -470,10 +470,18 @@ export async function runCode(input: RunCodeInput): Promise<RunResult> {
  * (anglais, technique) et un corps vide ou illisible ne dit rien : l'éditeur garde alors son
  * message générique.
  */
+/** En-tête du 503 de core quand les harnais d'un quiz publié n'ont pas pu être vérifiés (#116). */
+const HARNESS_CHECK_HEADER = 'X-Harness-Check';
+
 async function quizSaveRejection(res: Response): Promise<QuizSaveRejectedError | null> {
   // 413 : le quiz entier dépasse la limite de corps du gateway — « Réessayez » renverrait le
   // même quiz, refusé à chaque fois.
   if (res.status === 413) return new QuizSaveRejectedError('', 'tooLarge');
+  // 503 de core marqué : harnais non vérifiables pour l'instant (#116). Un autre 503 (gateway,
+  // service tombé) reste générique.
+  if (res.status === 503 && res.headers?.get(HARNESS_CHECK_HEADER) === 'unavailable') {
+    return new QuizSaveRejectedError('', 'checkUnavailable');
+  }
   if (res.status !== 400) return null;
   const body = (await res.text().catch(() => '')).trim();
   return body && !body.startsWith('{') ? new QuizSaveRejectedError(body) : null;
