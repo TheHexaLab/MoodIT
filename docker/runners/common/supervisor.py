@@ -3338,7 +3338,9 @@ final class MooditRpc {
      */
     /** Envoie la requête et attend LA réponse portant cet identifiant. */
     private static String attend(String id, String requete) {
-        SORTIE.println(requete);
+        // Saut de ligne AVANT la requête, comme les autres noteurs : un System.out.print du
+        // harnais sans fin de ligne qui contenait `"id":"` était lu à la place de la requête.
+        SORTIE.print("\\n" + requete + "\\n");
         SORTIE.flush();
         try {
             String ligne;
@@ -10565,8 +10567,10 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
     if verdict == DIRECT_UNFINISHED:
         # Le code soumis s'est arrêté AUSSI pendant l'appel RPC (stdout fermé, mémoire épuisée,
-        # sortie forcée — message du NOTEUR, que le code soumis n'écrit pas) : les deux chemins
-        # l'ont vu mourir, le 0 de l'interruption reste. Sinon, rien n'accorde le 0.
+        # sortie forcée — message du noteur) : les deux chemins l'ont vu mourir, le 0 de
+        # l'interruption reste. Sinon, rien n'accorde le 0. Le détail peut aussi reprendre le
+        # stderr du code soumis (rpc_verdict, quand le noteur n'a rien dit) : un code faux qui
+        # écrit lui-même ce texte ne gagne que le 0 qu'il aurait eu sans contre-vérification.
         if any(mark in (outcome.detail or "") for mark in STUDENT_ENDED_MARKS):
             return outcome, compile_error
         return None, DIRECT_NO_VERDICT

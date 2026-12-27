@@ -4053,6 +4053,9 @@ class RpcGradingIntegrationTest {
                         "package main\n\nfunc fval(x int) int { return x * 2 }\n"},
                 {"Rust", "print!(\"dbg\"); fval(3) == 6", "pub fn fval(x: i32) -> i32 { x * 2 }\n"},
                 {"C#", "System.Console.Write(\"dbg\"); return Solution.fval(3) == 6;",
+                        "public class Solution { public static int fval(int x) { return x * 2; } }\n"},
+                // Java lit les clés par sous-chaîne : seul un texte qui en contient une le gênait.
+                {"Java", "System.out.print(\"{\\\"id\\\":\\\"zz\\\"} \"); return Solution.fval(3) == 6;",
                         "public class Solution { public static int fval(int x) { return x * 2; } }\n"}}) {
             TestResult r = grade(c[0], c[1], c[2]);
             assertThat(r.passed()).as(c[0] + " : " + r.detail()).isTrue();
