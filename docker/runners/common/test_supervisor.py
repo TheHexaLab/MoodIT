@@ -8825,6 +8825,10 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertLess(src.index("#define pow __moodit_direct_pow"), src.index("int pow(int a"))
         self.assertLess(src.index("#undef pow"), src.index("#include <math.h>"))
         self.assertNotIn("__moodit_direct_", supervisor.direct_c_source("int f(void);", "return 1;"))
+        # Verdict vidé, puis sortie sans les destructeurs ni les atexit du code soumis.
+        tail = supervisor.direct_c_source("int f(void);", "return 1;")
+        self.assertLess(tail.rindex("MOODIT_DIRECT:"), tail.rindex("fflush(stdout);"))
+        self.assertLess(tail.rindex("fflush(stdout);"), tail.rindex("_Exit(0);"))
 
     def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
         seen = []
@@ -8907,6 +8911,12 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIsNone(out)
         self.assertEqual(supervisor.DIRECT_NO_VERDICT, err)
         self.assertTrue(supervisor.needs_review(err))
+        # Le code soumis est mort AUSSI pendant l'appel RPC (message du noteur) : les deux chemins
+        # l'accordent, le 0 de l'interruption reste.
+        died = self.outcome(detail="[MOODIT] processus etudiant termine")
+        (out, err), _ = self.run_cross(died, None, (supervisor.DIRECT_UNFINISHED, None))
+        self.assertIs(died, out)
+        self.assertIsNone(err)
 
     def test_disagreement_sends_to_review_never_to_pass(self):
         (out, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_PASS, None))

@@ -4025,7 +4025,38 @@ class RpcGradingIntegrationTest {
                 int tirage() { return rand() % 1000; }
                 """);
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).startsWith("[à revoir] ");
+        // Le « vrai » direct est LU (désaccord), pas perdu (« inachevée ») : c'est la sortie par
+        // _Exit qui le garde.
+        assertThat(r.detail()).startsWith("[à revoir] ").contains("en désaccord");
+        // Même destructeur, code FAUX : le « faux » direct est lu, le 0 reste (sans _Exit, la
+        // ligne perdue faisait une relecture).
+        TestResult wrong = grade("C++", "return fval(3) == 6;", """
+                struct Journal {
+                    int* p = new int[4];
+                    ~Journal() { delete[] p; delete[] p; }
+                } journal;
+                int fval(int x) { return x + 1; }
+                """);
+        assertThat(wrong.passed()).isFalse();
+        // (Le détail est le stderr du code soumis, `free(): double free…`.)
+        assertThat(wrong.detail()).doesNotStartWith("[à revoir]");
+    }
+
+    @Test
+    void harness_output_without_newline_does_not_break_the_channel() {
+        // Le stdout du noteur porte aussi les requêtes : un `printf("dbg");` du harnais sans fin
+        // de ligne se collait à la requête suivante, le cas expirait — 0 sur une réponse juste.
+        for (String[] c : new String[][] {
+                {"C", "printf(\"dbg\"); return fval(3) == 6;", "int fval(int x) { return x * 2; }\n"},
+                {"C++", "printf(\"dbg\"); return fval(3) == 6;", "int fval(int x) { return x * 2; }\n"},
+                {"Go", "fmt.Print(\"dbg\"); return fval(3) == 6",
+                        "package main\n\nfunc fval(x int) int { return x * 2 }\n"},
+                {"Rust", "print!(\"dbg\"); fval(3) == 6", "pub fn fval(x: i32) -> i32 { x * 2 }\n"},
+                {"C#", "System.Console.Write(\"dbg\"); return Solution.fval(3) == 6;",
+                        "public class Solution { public static int fval(int x) { return x * 2; } }\n"}}) {
+            TestResult r = grade(c[0], c[1], c[2]);
+            assertThat(r.passed()).as(c[0] + " : " + r.detail()).isTrue();
+        }
     }
 
     @Test

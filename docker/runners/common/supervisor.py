@@ -4573,7 +4573,8 @@ func mooditEnvoie(req mooditReq) interface{} {
     if errReq != nil {
         panic("valeur non representable transmise au code soumis")
     }
-    fmt.Println(string(requete))
+    // Saut de ligne AVANT la requête : un fmt.Print du harnais sans fin de ligne s'y collait.
+    fmt.Print("\\n" + string(requete) + "\\n")
     for {
         ligne, err := mooditLecteur.ReadString('\\n')
         if err != nil {
@@ -6371,7 +6372,11 @@ C_RUNTIME = r'''
 
 static char moodit_ligne[8192];
 
+/* Saut de ligne AVANT la requete : le stdout du noteur est aussi celui du harnais, et un
+   `printf("dbg");` sans fin de ligne se collait a la requete suivante — le serveur ne la
+   reconnaissait plus, le cas expirait, 0 sur une reponse juste. Une ligne vide est ignoree. */
 static void moodit_envoie(const char *requete) {
+    fputc('\n', stdout);
     fputs(requete, stdout);
     fputc('\n', stdout);
     fflush(stdout);
@@ -7676,7 +7681,8 @@ pub fn moodit_id() -> String {
 }
 
 pub fn moodit_appel(id: &str, requete: &str) -> String {
-    println!("{}", requete);
+    // Saut de ligne AVANT la requête : un print! du harnais sans fin de ligne s'y collait.
+    print!("\\n{}\\n", requete);
     std::io::stdout().flush().unwrap();
     let entree = std::io::stdin();
     for ligne in entree.lock().lines() {
@@ -8088,7 +8094,8 @@ public static class MooditRpc {
     }
 
     public static string Appel(string id, string requete) {
-        Console.Out.WriteLine(requete);
+        // Saut de ligne AVANT la requête : un Console.Write du harnais sans fin de ligne s'y collait.
+        Console.Out.Write("\\n" + requete + "\\n");
         Console.Out.Flush();
         string ligne;
         while ((ligne = Console.In.ReadLine()) != null) {
@@ -10128,8 +10135,9 @@ def substitute_placeholders(case_dir, mapping):
 #
 # D'où un SECOND chemin, sans pont : sur un cas RÉEL en échec (jamais un canari, jamais un cas
 # interrompu), le harnais est recompilé AVEC le code soumis, comme avant #116, et appelé
-# directement. S'il rend vrai, ou s'il ne compile pas alors que le chemin RPC a tourné, les deux
-# chemins sont en désaccord : le cas va à l'enseignant (cause « revoir ») au lieu d'un 0. Même
+# directement. Le 0 ne reste que s'il y rend FAUX ; s'il rend vrai, ne compile pas, ou ne rend
+# aucun verdict (plantage, délai) alors que le chemin RPC a tourné, rien n'accorde le 0 : le cas
+# va à l'enseignant (cause « revoir »). Même
 # règle pour la frontière : un code qui ne compile pas SEUL n'est noté 0 que s'il ne compile pas
 # non plus avec le harnais (le `void main()` C++ y aurait été rattrapé sans qu'on le prévoie).
 #
@@ -10149,6 +10157,9 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
 DIRECT_UNFINISHED = "inacheve"
+# Messages des NOTEURS quand le code soumis s'arrête ou refuse l'appel (stderr du noteur, relevé
+# par rpc_verdict) : avec un chemin direct inachevé, les deux chemins accordent l'interruption.
+STUDENT_ENDED_MARKS = ("processus etudiant termine", "appel refuse par le code soumis")
 DIRECT_NO_VERDICT = ("Contre-vérification inachevée : le chemin du noteur a rendu faux, mais le "
                      "harnais appelé directement n'a pas rendu de verdict (arrêt, plantage ou "
                      "délai) — à vérifier par l'enseignant")
@@ -10437,7 +10448,9 @@ def direct_renames(language, student_source, harness, case_dir, env):
 
 
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
-    """Chemin DIRECT d'un cas → DIRECT_PASS, DIRECT_FAIL ou (DIRECT_NOBUILD, diagnostic).
+    """Chemin DIRECT d'un cas → (DIRECT_PASS | DIRECT_FAIL | DIRECT_UNFINISHED, None) ou
+    (DIRECT_NOBUILD, diagnostic). DIRECT_UNFINISHED : aucun verdict lu (plantage, délai,
+    lancement impossible) — rien n'accorde le 0.
 
     Sous l'UID étudiant, dans un dossier à lui ; état de capture À PART (EXIT_STATE) : une
     expiration ou une perte ici ne doit pas se reporter sur le verdict RPC du cas."""
@@ -10551,6 +10564,11 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if verdict == DIRECT_NOBUILD:
         return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
     if verdict == DIRECT_UNFINISHED:
+        # Le code soumis s'est arrêté AUSSI pendant l'appel RPC (stdout fermé, mémoire épuisée,
+        # sortie forcée — message du NOTEUR, que le code soumis n'écrit pas) : les deux chemins
+        # l'ont vu mourir, le 0 de l'interruption reste. Sinon, rien n'accorde le 0.
+        if any(mark in (outcome.detail or "") for mark in STUDENT_ENDED_MARKS):
+            return outcome, compile_error
         return None, DIRECT_NO_VERDICT
     return outcome, compile_error
 
