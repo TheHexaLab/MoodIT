@@ -8793,6 +8793,24 @@ class DirectCrossCheckTest(unittest.TestCase):
     """#116 : contre-vérification DIRECTE. Un 0 n'est mis que si le chemin sans pont l'accorde ;
     son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant."""
 
+    def test_nested_direct_class_reaches_private_members(self):
+        # Méthode privée (défaut en C#) : la classe directe à part n'y a pas accès ; imbriquée
+        # dans le type que le harnais nomme, elle y a accès. mcs veut `Hôte+Imbriqué`.
+        src, entry = supervisor.direct_nested_source(
+            "csharp", "using System;\nnamespace Geo {\n  public class Aide { }\n"
+            "  public class Solution { static int Double(int x) { return x; } }\n}\n",
+            "return Solution.Double(3) == 6;")
+        self.assertEqual("Geo.Solution+MooditDirect", entry)
+        self.assertLess(src.index("static int Double"), src.index("class MooditDirect"))
+        self.assertLess(src.index("class MooditDirect"), src.rindex("}\n}"))
+        src, entry = supervisor.direct_nested_source(
+            "java", "public class Solution {\n    private static int r(int n) { return 0; }\n"
+            "    static class Interne { }\n}\n", "return Solution.r(16) == 4;")
+        self.assertEqual("Solution$MooditDirect", entry)
+        self.assertIn("static final class MooditDirect", src)
+        # Aucun type du code soumis nommé par le harnais : pas de repli.
+        self.assertIsNone(supervisor.direct_nested_source("java", "class A { }", "return true;"))
+
     def test_header_colliding_helpers_are_renamed_around_the_submitted_code(self):
         # `int pow(int, int)` heurtait <math.h> du harnais : renommée le temps du code soumis,
         # puis rendue au harnais (#undef avant les en-têtes).

@@ -700,7 +700,9 @@ class RunnerSandboxIntegrationTest {
                 // Compilation seule en échec : la contre-vérification (#116) compile le harnais
                 // AVEC le code soumis sur chaque cas RÉEL (pas les canaris) ; les trois cas ont
                 // le même harnais, donc cette compilation aussi est faite une fois, rejouée deux.
-                long crossChecks = compiles ? 0L : project.caseCount() - 1L;
+                // En Java et en C#, son repli (classe directe imbriquée) aussi.
+                long directBuilds = "Java".equals(probe.language()) || "C#".equals(probe.language()) ? 2L : 1L;
+                long crossChecks = compiles ? 0L : (project.caseCount() - 1L) * directBuilds;
                 assertThat(replays).withFailMessage("%s : %d rejeux — %s", what, replays,
                         run.stdout()).isEqualTo((project.caseCount() + 2L - 1L) * perCase + crossChecks);
                 assertThat(root.path("results")).hasSize(3);

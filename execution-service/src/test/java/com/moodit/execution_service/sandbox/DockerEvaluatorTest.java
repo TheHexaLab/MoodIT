@@ -612,11 +612,12 @@ class DockerEvaluatorTest {
     @Test
     void wall_covers_real_compilations_of_every_language() {
         // Contre-vérification directe (#116) : une compilation et un run par cas, partout.
-        assertThat(DockerEvaluator.crossCheckMs("go", 10_000)).isEqualTo(10_000 + 90_000);
-        // C/C++ : plus, en repli, la sonde des fonctions soumises qui heurtent un en-tête du
-        // harnais et une seconde compilation, ces fonctions renommées.
-        assertThat(DockerEvaluator.crossCheckMs("c", 10_000)).isEqualTo(10_000 + 90_000 + 30_000 + 90_000);
-        assertThat(DockerEvaluator.crossCheckMs("cpp", 10_000)).isEqualTo(10_000 + 90_000 + 30_000 + 90_000);
+        // Un run, une compilation et une seconde en repli (classe imbriquée, fonctions renommées).
+        assertThat(DockerEvaluator.crossCheckMs("go", 10_000)).isEqualTo(10_000 + 2 * 90_000);
+        assertThat(DockerEvaluator.crossCheckMs("java", 10_000)).isEqualTo(10_000 + 2 * 90_000);
+        // C/C++ : plus, en repli, la sonde des fonctions soumises qui heurtent un en-tête du harnais.
+        assertThat(DockerEvaluator.crossCheckMs("c", 10_000)).isEqualTo(10_000 + 2 * 90_000 + 30_000);
+        assertThat(DockerEvaluator.crossCheckMs("cpp", 10_000)).isEqualTo(10_000 + 2 * 90_000 + 30_000);
         // Le chemin non falsifiable compile DEUX programmes par cas — le noteur et le code
         // soumis — et TROIS en Java, où les signatures sont lues sur les classes compilées. Le
         // mur n'en budgétait qu'une : un cas lancé juste avant l'échéance du budget se faisait
@@ -652,8 +653,8 @@ class DockerEvaluatorTest {
         // + la contre-vérification directe d'un cas en échec : une compilation, un run, et en
         // repli la sonde des fonctions soumises qui heurtent un en-tête du harnais et une
         // seconde compilation.
-        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 90_000
-                + 30_000 + 90_000;
+        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 2 * 90_000
+                + 30_000;
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
         assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
         assertThat(cpp.budgetMs()).isEqualTo(cpp.wallMs() - worstCaseCpp - 20_000);
@@ -1029,7 +1030,7 @@ class DockerEvaluatorTest {
         DockerEvaluator.Walls java = DockerEvaluator.walls("java", 3, 10_000, Long.MAX_VALUE);
         assertThat(java.wallMs()).isEqualTo(15 * 60_000);
         // Pire cas Java : 10 s + (10 s + 3 × 90 s + 5 s) + contre-vérification (10 s + 90 s).
-        long worstCaseJava = 10_000 + 10_000 + 3 * 90_000 + 5_000 + 10_000 + 90_000;
+        long worstCaseJava = 10_000 + 10_000 + 3 * 90_000 + 5_000 + 10_000 + 2 * 90_000;
         assertThat(java.budgetMs()).isEqualTo(15 * 60_000 - worstCaseJava - 20_000);
         assertThat(java.budgetMs() + worstCaseJava + 20_000).isLessThanOrEqualTo(java.wallMs());
         // Au temps limite MAXIMAL (60 s, Java, 3 compilations) : le plancher proportionnel
@@ -1042,7 +1043,7 @@ class DockerEvaluatorTest {
         // Le plus petit job possible (un cas) : budget = mur − pireCas − marge de clôture,
         // exactement — sans plancher proportionnel. Pire cas hors Java : DEUX tentatives.
         DockerEvaluator.Walls go = DockerEvaluator.walls("go", 1, 10_000, Long.MAX_VALUE);
-        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000) + 10_000 + 90_000;
+        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000) + 10_000 + 2 * 90_000;
         assertThat(go.budgetMs() + worstCaseGo).isLessThanOrEqualTo(go.wallMs());
         assertThat(go.budgetMs()).isEqualTo(go.wallMs() - worstCaseGo - 20_000);
     }

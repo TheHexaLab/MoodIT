@@ -1320,7 +1320,8 @@ def restore_artifact(artifact, path):
         return False
 
 
-def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifact):
+def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifact,
+                    keep_artifact=True):
     """Compile le CODE SOUMIS sous son UID → (exit, timed_out), comme run_proc. `artifact` :
     ce que la compilation produit (binaire, ou dossier de classes en Java).
 
@@ -1334,7 +1335,11 @@ def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifac
     - Échec : même code de sortie, même expiration ou mort par signal (donc même verdict et même
       traitement des canaris), mêmes messages du compilateur. Un échec NON CONCLUANT n'est
       rejoué qu'à sa deuxième occurrence (INCONCLUSIVE_REPLAY_AFTER).
-    Rien n'est mémorisé quand une sortie a été perdue (tmpfs saturé : la cause est l'espace)."""
+    Rien n'est mémorisé quand une sortie a été perdue (tmpfs saturé : la cause est l'espace).
+    `keep_artifact=False` (contre-vérification directe, dont les entrées portent le harnais du
+    cas et ne se rejouent donc presque jamais) : une RÉUSSITE n'est pas gardée — ses binaires
+    s'accumulaient dans /box, compté dans la mémoire du conteneur, à chaque cas en échec ; un
+    échec reste mémorisé et rejoué."""
     key = student_build_key(cmd, cwd, env, inputs, case_dir)
     known = STUDENT_BUILDS.get(key)
     if known is not None and known.replayable():
@@ -1364,6 +1369,8 @@ def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifac
         return code, expired
     build = StudentBuild(code, expired, read_capped(out_path), read_capped(err_path),
                          killed=killed)
+    if build.succeeded() and not keep_artifact:
+        return code, expired
     if build.succeeded():
         build.artifact = (known.artifact if known is not None and known.succeeded()
                           else save_artifact(artifact, key))
@@ -10203,7 +10210,12 @@ def direct_cs_source(student_source, harness, namespaces=()):
     importe ceux du code soumis (comme le serveur, cs_server_source). PURE (testée)."""
     usings = "".join("using %s;\n" % n for n in namespaces)
     return ((student_source or "") + "\n\nnamespace MooditDirectNs {\nusing System;\n" + usings
-            + "\npublic static class MooditDirect {\n"
+            + "\n" + direct_cs_class(harness) + "}\n")
+
+
+def direct_cs_class(harness):
+    """Classe directe C# (harnais + point d'entrée), à part ou imbriquée. PURE (testée)."""
+    return ("public static class MooditDirect {\n"
             "    static bool MooditHarnais() {\n" + indent_body(harness, "        ") + "\n    }\n\n"
             "    public static int Main(string[] a) {\n"
             "        bool r;\n"
@@ -10212,7 +10224,53 @@ def direct_cs_source(student_source, harness, namespaces=()):
             "        global::System.Console.WriteLine();\n"
             '        global::System.Console.WriteLine("' + DIRECT_MARK + '" + (a.Length > 0 ? a[0] : "")'
             ' + ":" + (r ? 1 : 0));\n'
-            "        return 0;\n    }\n}\n}\n")
+            "        return 0;\n    }\n}\n")
+
+
+# Têtes BORNÉES (linéaires, cf. test_source_analysis_is_linear) : un `[^{]*` non borné
+# repartait de chaque `class` jusqu'au bout du texte.
+DIRECT_TYPE_DECL = re.compile(r"\b(?:class|struct|record)[ \t\r\n]{1,40}([A-Za-z_]\w{0,200})"
+                              r"[^{;=()]{0,400}\{")
+CS_NAMESPACE_BLOCK = re.compile(r"\bnamespace\s+([\w.]+)\s*\{")
+CS_NAMESPACE_FILE = re.compile(r"\bnamespace\s+([\w.]+)\s*;")
+JAVA_PACKAGE = re.compile(r"^[ \t]*package[ \t]+([\w.]+)[ \t]*;", re.M)
+
+
+def direct_nested_source(language, student_source, harness):
+    """Java/C# : code soumis avec la classe directe IMBRIQUÉE dans le premier type de premier
+    niveau que le harnais nomme → (source, nom complet de la classe directe), ou None. PURE
+    (testée).
+
+    Le chemin RPC appelle les méthodes par réflexion, privées comprises ; une classe à part n'y
+    a pas accès, et `static int Double(int x)` — privée par défaut en C#, l'écriture la plus
+    naturelle — faisait échouer la compilation directe : relecture au lieu du 0. Une classe
+    imbriquée voit les membres privés de son hôte. Repli seulement (direct_check) : la classe à
+    part reste l'essai principal, qui voit aussi les `using` qu'elle ajoute."""
+    src_text = student_source or ""
+    blanked = blank_code(src_text)
+    decls = [(m.group(1), m.end() - 1) for m in DIRECT_TYPE_DECL.finditer(blanked)]
+    spans = [(brace, block_end(src_text, brace)) for _, brace in decls]
+    top = {}
+    for (name, brace), (b, e) in zip(decls, spans):
+        if not any(ob < b and e <= oe for ob, oe in spans if (ob, oe) != (b, e)):
+            top.setdefault(name, (brace, e))
+    host = next((ident for ident in re.findall(r"[A-Za-z_]\w*", blank_code(harness or ""))
+                 if ident in top), None)
+    if host is None:
+        return None
+    brace, end = top[host]
+    if language == "java":
+        body = "static " + direct_java_source(harness)
+        package = JAVA_PACKAGE.search(blanked)
+        entry = (package.group(1) + "." if package else "") + host + "$MooditDirect"
+    else:
+        body = direct_cs_class(harness)
+        scopes = [m.group(1) for m in CS_NAMESPACE_FILE.finditer(blanked)][:1]
+        scopes += [m.group(1) for m in CS_NAMESPACE_BLOCK.finditer(blanked)
+                   if m.end() - 1 < brace < block_end(src_text, m.end() - 1)]
+        # Type imbriqué : `Hôte+Imbriqué` pour mcs -main (« Hôte.Imbriqué » est introuvable).
+        entry = ".".join(scopes + [host]) + "+MooditDirect"
+    return src_text[:end] + "\n" + body + src_text[end:], entry
 
 
 def direct_go_source(harness):
@@ -10278,7 +10336,7 @@ def submitted_source(language, case_dir):
     return found
 
 
-def direct_plan(language, area, student_name, student_source, harness, renames=()):
+def direct_plan(language, area, student_name, student_source, harness, renames=(), nested=None):
     """Fichiers à écrire et commandes (compilation, exécution) du chemin direct. PURE (testée).
     → (fichiers {chemin: texte}, cmd de compilation, cwd de compilation, artefact, cmd d'exécution
     sans le jeton)."""
@@ -10295,6 +10353,11 @@ def direct_plan(language, area, student_name, student_source, harness, renames=(
         binary = os.path.join(area, "direct_bin")
         return ({source: direct_rust_source(student_source, harness)},
                 ["rustc", "-O", "--edition", "2021", source, "-o", binary], area, binary, [binary])
+    if language == "csharp" and nested is not None:
+        source = os.path.join(area, "direct.cs")
+        binary = os.path.join(area, "direct.exe")
+        return ({source: nested[0]}, ["mcs", "-main:" + nested[1], "-out:" + binary, source],
+                area, binary, ["mono", binary])
     if language == "csharp":
         source = os.path.join(area, "direct.cs")
         binary = os.path.join(area, "direct.exe")
@@ -10311,11 +10374,16 @@ def direct_plan(language, area, student_name, student_source, harness, renames=(
     if language == "java":
         classes = os.path.join(area, "classes")
         student_file = os.path.join(area, student_name or "Solution.java")
+        java_cmd = ["java", "-XX:MaxRAMPercentage=35", "--illegal-native-access=deny",
+                    "--sun-misc-unsafe-memory-access=deny", "-cp", classes]
+        if nested is not None:
+            return ({student_file: nested[0]},
+                    ["javac", "-encoding", "UTF-8", "-d", classes, student_file], area, classes,
+                    java_cmd + [nested[1]])
         direct_file = os.path.join(area, "MooditDirect.java")
         return ({student_file: student_source, direct_file: direct_java_source(harness)},
                 ["javac", "-encoding", "UTF-8", "-d", classes, student_file, direct_file], area,
-                classes, ["java", "-XX:MaxRAMPercentage=35", "--illegal-native-access=deny",
-                          "--sun-misc-unsafe-memory-access=deny", "-cp", classes, "MooditDirect"])
+                classes, java_cmd + ["MooditDirect"])
     raise ValueError("langage sans contre-vérification : " + language)
 
 
@@ -10356,7 +10424,7 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
     try:
         harness = harness_rpc_body(case_dir) or ""
         name, student_source = submitted_source(language, case_dir)
-        def build(dirname, renames):
+        def build(dirname, renames, nested=None):
             # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
             # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
             # comme etu_build/ sont à lui — un lien posé là faisait écrire root (sources, droits)
@@ -10368,7 +10436,7 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             for sub in subdirs:
                 os.mkdir(os.path.join(area, sub), 0o700)
             files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,
-                                                             harness, renames)
+                                                             harness, renames, nested)
             for fpath, text in files.items():
                 with os.fdopen(os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                        0o600), "w", encoding="utf-8") as f:
@@ -10377,7 +10445,8 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             out, err = (os.path.join(case_dir, dirname + "_cc.out"),
                         os.path.join(case_dir, dirname + "_cc.err"))
             code, expired = compile_student(cmd, cwd, student_build_env(area), case_dir,
-                                            sorted(files), out, err, artifact)
+                                            sorted(files), out, err, artifact,
+                                            keep_artifact=False)
             diag = None
             if expired or code != 0:
                 diag = (read_capped(err) or read_capped(out))[:1500]
@@ -10390,10 +10459,18 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             # pas. Renommée le temps du code soumis, SEULEMENT en repli : posé d'emblée, le
             # #define atteignait aussi les en-têtes que le code soumis inclut lui-même (glibc
             # colle ces noms par ##), et cassait un programme qui compilait sans lui.
-            renames = direct_renames(language, student_source, harness, case_dir, env)
-            if not renames:
-                return DIRECT_NOBUILD, diag
-            area, run_cmd, second = build("direct_renomme", renames)
+            # Java/C# : même repli, la classe directe imbriquée dans le type que le harnais nomme,
+            # qui voit ses membres privés (direct_nested_source).
+            if language in ("java", "csharp"):
+                nested = direct_nested_source(language, student_source, harness)
+                if nested is None:
+                    return DIRECT_NOBUILD, diag
+                area, run_cmd, second = build("direct_imbrique", (), nested)
+            else:
+                renames = direct_renames(language, student_source, harness, case_dir, env)
+                if not renames:
+                    return DIRECT_NOBUILD, diag
+                area, run_cmd, second = build("direct_renomme", renames)
             if second is not None:
                 return DIRECT_NOBUILD, diag
         if build_only:

@@ -4184,6 +4184,18 @@ class RpcGradingIntegrationTest {
                             public int Total() { return s; }
                         }
                         """, true),
+                // Méthodes PRIVÉES (défaut en C#) : appelées par réflexion en RPC, elles ne le
+                // sont en direct que depuis une classe imbriquée (repli de direct_check).
+                new Differential("C#", "return Solution.Double(3) == 6;",
+                        "public class Solution { static int Double(int x) { return x; } }\n", false),
+                new Differential("C#", "return Solution.Double(3) == 6;",
+                        "namespace Geo { public class Solution { static int Double(int x) { return 2 * x; } } }\n",
+                        true),
+                new Differential("Java", "return Solution.racine(16) == 4;", """
+                        public class Solution {
+                            private static int racine(int n) { return 0; }
+                        }
+                        """, false),
                 new Differential("C#", "return Solution.Inverse(\"abc\") == \"cba\";", """
                         public class Solution {
                             public static string Inverse(string t) { return t; }
