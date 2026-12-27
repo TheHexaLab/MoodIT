@@ -198,10 +198,9 @@ public class ExecutionClient {
                     + cases * (EVAL_CASE_MARGIN_MS + attempts * (perRun + compiles * COMPILE_SLACK_MS
                     + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))
                     // Contre-vérification directe d'un cas en échec : une compilation et un run
-                    // de plus, deux compilations en repli en C/C++, une ailleurs (miroir de
-                    // crossCheckMs, sonde C/C++ comprise).
-                    + perRun + (cTools ? 3 * COMPILE_SLACK_MS + C_TOOLS_SLACK_MS : 2 * COMPILE_SLACK_MS)),
-                    EVAL_MAX_WALL_MS);
+                    // de plus, et une seconde compilation en repli (les essais se partagent ces
+                    // deux délais) — miroir de crossCheckMs, sonde C/C++ comprise.
+                    + perRun + 2 * COMPILE_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0)), EVAL_MAX_WALL_MS);
             return httpReadTimeout(add(add(baseReadTimeoutMs, internalQueueWaitMs),
                     serverWall + RUN_MARGIN_MS + CONTAINER_LIFECYCLE_MS));
         }

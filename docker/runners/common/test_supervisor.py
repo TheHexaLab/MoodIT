@@ -8866,6 +8866,39 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertEqual(["f", "g"], top("auto f(int x) -> size_t { return 0; }\n"
                                          "auto A::h() -> FILE* { return 0; }\nint g;", cpp=True))
 
+    def test_direct_compiles_share_one_deadline(self):
+        # Les essais du chemin direct (direct, fonctions renommées, tous les noms) se partagent
+        # DIRECT_COMPILES délais : chaque essai a au plus ce qui reste de l'échéance (80 s pris
+        # deux fois : 20 s pour le troisième ; 90 s deux fois : plus rien, relecture).
+        import tempfile
+        for spent, expected, result in ((80, [90, 90, 20], supervisor.DIRECT_NOBUILD),
+                                        (90, [90, 90], supervisor.DIRECT_NOBUILD)):
+            with self.subTest(spent=spent), tempfile.TemporaryDirectory() as case_dir:
+                clock = [1000.0]
+                timeouts = []
+
+                def compile_student(*args, timeout_s, **kwargs):
+                    timeouts.append(timeout_s)
+                    clock[0] += spent
+                    return 1, False
+
+                def plan(language, area, *rest):
+                    return {}, ["cc"], area, area, ["run"]
+
+                with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: "return 1;"), \
+                        unittest.mock.patch.object(supervisor, "submitted_source", lambda l, d: ("s.c", "int y1;")), \
+                        unittest.mock.patch.object(supervisor, "direct_plan", plan), \
+                        unittest.mock.patch.object(supervisor, "set_owner_mode_tree", lambda *a: None), \
+                        unittest.mock.patch.object(supervisor, "student_build_env", lambda a: {}), \
+                        unittest.mock.patch.object(supervisor, "read_capped", lambda p: "erreur"), \
+                        unittest.mock.patch.object(supervisor, "compile_student", compile_student), \
+                        unittest.mock.patch.object(supervisor, "direct_renames",
+                                                   lambda *a: (("pow",), ("pow", "y1"))), \
+                        unittest.mock.patch.object(supervisor.time, "monotonic", lambda: clock[0]):
+                    verdict, _ = supervisor.direct_check("c", case_dir, {}, 5, 0)
+                self.assertEqual(result, verdict)
+                self.assertEqual(expected, timeouts)
+
     def test_direct_renames_cover_declared_variables_and_types(self):
         with unittest.mock.patch.object(supervisor, "c_reserved_names",
                                         lambda names, *a: [n for n in names if n in ("y1", "pow")]):

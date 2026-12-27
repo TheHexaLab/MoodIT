@@ -1321,7 +1321,7 @@ def restore_artifact(artifact, path):
 
 
 def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifact,
-                    keep_artifact=True):
+                    keep_artifact=True, timeout_s=COMPILE_TIMEOUT_S):
     """Compile le CODE SOUMIS sous son UID → (exit, timed_out), comme run_proc. `artifact` :
     ce que la compilation produit (binaire, ou dossier de classes en Java).
 
@@ -1339,7 +1339,9 @@ def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifac
     `keep_artifact=False` (contre-vérification directe, dont les entrées portent le harnais du
     cas et ne se rejouent donc presque jamais) : une RÉUSSITE n'est pas gardée — ses binaires
     s'accumulaient dans /box, compté dans la mémoire du conteneur, à chaque cas en échec ; un
-    échec reste mémorisé et rejoué."""
+    échec reste mémorisé et rejoué. `timeout_s` < COMPILE_TIMEOUT_S (part restante d'une
+    échéance commune, direct_check) : une expiration n'est PAS mémorisée — elle tient à ce
+    délai réduit, pas aux entrées."""
     key = student_build_key(cmd, cwd, env, inputs, case_dir)
     known = STUDENT_BUILDS.get(key)
     if known is not None and known.replayable():
@@ -1359,13 +1361,13 @@ def compile_student(cmd, cwd, env, case_dir, inputs, out_path, err_path, artifac
     # qu'il ne fait monter qu'en épuisant VRAIMENT la mémoire — cause non concluante de toute
     # façon. Seule la compilation tourne pendant ce relevé (le superviseur l'attend).
     oom_before = oom_kills()
-    code, expired = run_proc(cmd, cwd, env, COMPILE_TIMEOUT_S, out_path, err_path,
+    code, expired = run_proc(cmd, cwd, env, timeout_s, out_path, err_path,
                              preexec_student_compile)
     killed = (code is not None and code != 0 and not expired
               and oom_killed_during(oom_before, oom_kills()))
     if killed:
         EXIT_STATE.killed_by_signal = True
-    if EXIT_STATE.lost:
+    if EXIT_STATE.lost or (expired and timeout_s < COMPILE_TIMEOUT_S):
         return code, expired
     build = StudentBuild(code, expired, read_capped(out_path), read_capped(err_path),
                          killed=killed)
@@ -10159,6 +10161,9 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
 DIRECT_UNFINISHED = "inacheve"
+# Délais de compilation que se partagent les essais du chemin direct (cf. direct_check) — miroir
+# de DockerEvaluator.crossCheckMs.
+DIRECT_COMPILES = 2
 # Messages des NOTEURS quand le code soumis s'arrête ou refuse l'appel (stderr du noteur, relevé
 # par rpc_verdict) : avec un chemin direct inachevé, les deux chemins accordent l'interruption.
 STUDENT_ENDED_MARKS = ("processus etudiant termine", "appel refuse par le code soumis")
@@ -10185,7 +10190,7 @@ def direct_c_source(student_source, harness, cpp=False, renames=()):
     `renames` : noms soumis de premier niveau que le harnais ne nomme pas et qu'un en-tête du
     harnais déclare déjà — les fonctions (`int pow(int, int)`, `int abs(int)`), puis, en second
     repli, aussi les variables et les types (`int y1;` — direct_renames). Renommés le temps du
-    code soumis, elles ne heurtent plus ces en-têtes ; le chemin RPC, où le harnais ne les voit
+    code soumis, ils ne heurtent plus ces en-têtes ; le chemin RPC, où le harnais ne les voit
     pas, n'avait pas ce conflit, et la contre-vérification envoyait en relecture le 0 mérité."""
     headers = "".join("#include <%s>\n" % h for h in c_harness_headers(cpp))
     call = ("int moodit_r = 0;\n    try { moodit_r = moodit_harnais_direct(); } catch (...) "
@@ -10562,7 +10567,17 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
     try:
         harness = harness_rpc_body(case_dir) or ""
         name, student_source = submitted_source(language, case_dir)
+        # Échéance COMMUNE des compilations de ce chemin : DIRECT_COMPILES délais de compilation
+        # (crossCheckMs côté execution-service), quel que soit le nombre d'essais. Le repli C/C++
+        # en a trois (direct, fonctions renommées, tous les noms) : la troisième ne prend que ce
+        # qui reste — compter un délai de plus pour elle réduisait le budget de notation de
+        # tous les cas, jusqu'au plancher d'une seconde à 47 s de temps limite.
+        compile_deadline = time.monotonic() + DIRECT_COMPILES * COMPILE_TIMEOUT_S
+
         def build(dirname, renames, nested=None):
+            left = min(COMPILE_TIMEOUT_S, int(compile_deadline - time.monotonic()))
+            if left < 1:
+                return None, None, "Contre-vérification : plus de temps pour compiler le programme direct."
             # Dossier NEUF créé par root dans case_dir (root, 0755, où l'étudiant ne crée rien ;
             # os.mkdir échoue s'il existe) : le code soumis a déjà tourné dans ce cas, et work/
             # comme etu_build/ sont à lui — un lien posé là faisait écrire root (sources, droits)
@@ -10584,7 +10599,7 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
                         os.path.join(case_dir, dirname + "_cc.err"))
             code, expired = compile_student(cmd, cwd, student_build_env(area), case_dir,
                                             sorted(files), out, err, artifact,
-                                            keep_artifact=False)
+                                            keep_artifact=False, timeout_s=left)
             diag = None
             if expired or code != 0:
                 diag = (read_capped(err) or read_capped(out))[:1500]

@@ -1078,6 +1078,17 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         }
 
         @Test
+        @DisplayName("Langage à mandataires (Python) avec code de départ → sondé")
+        void mandataires_sondes() {
+            lenient().when(languageRepository.findById(8)).thenReturn(Optional.of(language(8, "Python")));
+            QuestionDTO py = coding(null, "def f(x):\n    pass", null, tc("a", "return f(1) == 1", 1));
+            py.setLanguage(LanguageDTO.builder().id(8).build());
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(py)).build();
+            assertThat(service.harnessProbeTasks(null, dto)).singleElement()
+                    .satisfies(task -> assertThat(task.language()).isEqualTo("Python"));
+        }
+
+        @Test
         @DisplayName("Règles du quiz vérifiées AVANT toute sonde (taille, bonne réponse)")
         void reglesAvantSonde() {
             QuizDetailDTO trop = QuizDetailDTO.builder().isPublished(true).questions(List.of(

@@ -116,7 +116,9 @@ class HarnessProbeClassifierTest {
     void mandataires_nomReserve() {
         String refusal = "Nom réservé : « print » est employé par le noteur ; renommez la fonction.";
         assertThat(blocking("Python", "def print(): pass", refusal)).isEqualTo(refusal);
-        assertThat(blocking("Python", "", "AssertionError")).isNull();
-        assertThat(blocking("JavaScript", "", PREFIX + "x: error")).isNull();
+        // Code de départ NON vide : la règle « sans Nom réservé, pas de blocage » est exercée.
+        assertThat(blocking("Python", "def f(): pass", "AssertionError")).isNull();
+        assertThat(blocking("JavaScript", "function f() {}", PREFIX + "x: error")).isNull();
+        assertThat(blocking("Python", "def f(): pass", null)).isNull();
     }
 }

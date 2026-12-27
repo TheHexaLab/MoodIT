@@ -620,10 +620,15 @@ class DockerEvaluatorTest {
         // Un run, une compilation et une seconde en repli (classe imbriquée, fonctions renommées).
         assertThat(DockerEvaluator.crossCheckMs("go", 10_000)).isEqualTo(10_000 + 2 * 90_000);
         assertThat(DockerEvaluator.crossCheckMs("java", 10_000)).isEqualTo(10_000 + 2 * 90_000);
-        // C/C++ : plus, en repli, la sonde des noms soumis qui heurtent un en-tête du harnais, et
-        // une troisième compilation (tous les noms déclarés renommés).
-        assertThat(DockerEvaluator.crossCheckMs("c", 10_000)).isEqualTo(10_000 + 3 * 90_000 + 30_000);
-        assertThat(DockerEvaluator.crossCheckMs("cpp", 10_000)).isEqualTo(10_000 + 3 * 90_000 + 30_000);
+        // C/C++ : plus, en repli, la sonde des noms soumis qui heurtent un en-tête du harnais. La
+        // troisième compilation du repli (tous les noms renommés) partage les deux délais
+        // (échéance commune du superviseur) : rien de plus.
+        assertThat(DockerEvaluator.crossCheckMs("c", 10_000)).isEqualTo(10_000 + 2 * 90_000 + 30_000);
+        assertThat(DockerEvaluator.crossCheckMs("cpp", 10_000)).isEqualTo(10_000 + 2 * 90_000 + 30_000);
+        // Temps limite maximal (60 s) en C++, chemin interne : l'invariant tient et le budget de
+        // notation reste utile (il tombait au plancher d'une seconde avec un délai de plus).
+        DockerEvaluator.Walls longCpp = DockerEvaluator.walls("cpp", 1, 60_000, Long.MAX_VALUE);
+        assertThat(longCpp.budgetMs()).isGreaterThanOrEqualTo(30_000);
         // Le chemin non falsifiable compile DEUX programmes par cas — le noteur et le code
         // soumis — et TROIS en Java, où les signatures sont lues sur les classes compilées. Le
         // mur n'en budgétait qu'une : un cas lancé juste avant l'échéance du budget se faisait
@@ -657,9 +662,9 @@ class DockerEvaluatorTest {
         // zéro au repli), le mur est plafonné, et l'invariant « budget + pireCas + marge de
         // clôture ≤ mur » exact.
         // + la contre-vérification directe d'un cas en échec : une compilation, un run, et en
-        // repli la sonde des noms soumis qui heurtent un en-tête du harnais et deux compilations
-        // de plus (fonctions renommées, puis tous les noms déclarés).
-        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 3 * 90_000
+        // repli la sonde des noms soumis qui heurtent un en-tête du harnais et une seconde
+        // compilation (les essais du repli se partagent ces deux délais).
+        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 2 * 90_000
                 + 30_000;
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
         assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
