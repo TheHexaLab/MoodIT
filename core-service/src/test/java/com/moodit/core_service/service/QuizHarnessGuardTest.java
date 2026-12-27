@@ -206,11 +206,123 @@ class QuizHarnessGuardTest {
     }
 
     @Test
+    @DisplayName("Refus à la 1re question : la tâche s'arrête, la 2e n'est pas sondée")
+    void refusArreteLaTache() {
+        tasks(task(1, harness("a")), task(2, harness("b")));
+        when(client.probe(any(), any(), any(), any(), anyLong()))
+                .thenReturn(List.of(new ExecutionClient.CaseVerdict("a", false, BROKEN)));
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(InvalidQuizException.class).hasMessageStartingWith("Question 1, cas « a »");
+        verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    @DisplayName("Panne inattendue de la sonde (Error comprise) → 503 « impossible », jamais un succès")
+    void panneInattendue() {
+        tasks(task(1, harness("a")));
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenThrow(new IllegalStateException("x"))
+                .thenThrow(new StackOverflowError());
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+        }
+        verify(client, times(2)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    @DisplayName("Durée de vie prolongée à chaque lecture")
+    void dureeDeVieGlissante() {
+        tasks(task(1, harness("a")));
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        guard.requirePublishable(7, dto, USER);
+        for (int i = 0; i < 3; i++) {
+            now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS - 1);
+            guard.requirePublishable(7, dto, USER);
+        }
+        verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    private List<QuizService.HarnessProbeTask> distinctTasks(String prefix, int count) {
+        List<QuizService.HarnessProbeTask> list = new java.util.ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            list.add(new QuizService.HarnessProbeTask(1, "C", "int " + prefix + i + ";", 2000, List.of(harness("a"))));
+        }
+        return list;
+    }
+
+    private void publish(List<QuizService.HarnessProbeTask> list) {
+        when(quizService.harnessProbeTasks(7, dto)).thenReturn(list);
+        guard.requirePublishable(7, dto, USER);
+    }
+
+    @Test
+    @DisplayName("Résultats bornés, plein sans expiré : tout vidé")
+    void resultatsBornes_videSiRienNExpire() {
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        List<QuizService.HarnessProbeTask> fill = distinctTasks("x", QuizHarnessGuard.MAX_RESULTS);
+        publish(fill);
+        publish(distinctTasks("neuf", 1));
+        publish(List.of(fill.get(0))); // vidé : resondé
+        verify(client, times(QuizHarnessGuard.MAX_RESULTS + 2)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    @DisplayName("Résultats bornés : les expirés retirés d'abord, un récent reste gardé")
+    void resultatsBornes_expiresDAbord() {
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        publish(distinctTasks("x", QuizHarnessGuard.MAX_RESULTS - 1));
+        now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2);
+        List<QuizService.HarnessProbeTask> kept = distinctTasks("garde", 1);
+        publish(kept);
+        now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2); // les premiers expirent, pas `kept`
+        publish(distinctTasks("neuf", 1));
+        publish(kept); // toujours gardé
+        verify(client, times(QuizHarnessGuard.MAX_RESULTS + 1)).probe(any(), any(), any(), any(), anyLong());
+    }
+
+    @Test
+    @DisplayName("Requête interrompue en attente → 503 « impossible », drapeau d'interruption rétabli")
+    void attenteInterrompue() throws Exception {
+        tasks(task(1, harness("a")));
+        CountDownLatch release = new CountDownLatch(1);
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
+            release.await(10, TimeUnit.SECONDS);
+            return List.of();
+        });
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> guard.requirePublishable(7, dto, null))
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+            assertThat(Thread.interrupted()).isTrue();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    @DisplayName("Sans en-tête d'utilisateur (appel direct) : une clé commune, vérification faite")
+    void sansUtilisateur() {
+        tasks(task(1, harness("a")));
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        assertThatCode(() -> guard.requirePublishable(7, dto, null)).doesNotThrowAnyException();
+    }
+
+    @Test
     @DisplayName("Empreinte : les champs ne se confondent pas")
     void empreinteDistincte() {
         var h = List.of(harness("a"));
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "ab", 1, h)))
                 .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "Ca", "b", 1, h)));
+        // Préfixe de longueur : sans lui, "1:" + "a" et "1" + ":a" se confondraient.
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "1:a", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C1:", "a", 1, h)));
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 2, h)));
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1,
+                        List.of(new ExecutionClient.Harness("a", "return f(2) == 2;", 1)))));
+        assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
+                .isNotEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, List.of(harness("b")))));
         assertThat(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(1, "C", "x", 1, h)))
                 .isEqualTo(QuizHarnessGuard.key(new QuizService.HarnessProbeTask(9, "C", "x", 1, h)));
     }

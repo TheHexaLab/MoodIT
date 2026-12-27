@@ -48,7 +48,8 @@ public class QuizHarnessGuard {
 
     /** Diagnostic montré à l'enseignant : borné, comme celui du superviseur. */
     static final int MAX_DIAGNOSTIC = 1500;
-    /** Durée de vie d'un résultat de sonde (le même contenu n'est pas resondé d'ici là). */
+    /** Durée de vie d'un résultat de sonde depuis sa dernière lecture (le même contenu n'est pas
+     *  resondé d'ici là). */
     static final long RESULT_TTL_MS = 30 * 60_000L;
     /** Résultats gardés au plus (au-delà : les expirés retirés, puis tout, faute de mieux). */
     static final int MAX_RESULTS = 1024;
@@ -119,10 +120,8 @@ public class QuizHarnessGuard {
                 job = created;
                 start(owner, created);
             }
-            long left = deadline - System.nanoTime();
-            if (left <= 0) throw new HarnessCheckUnavailableException(true);
             try {
-                job.done.get(left, TimeUnit.NANOSECONDS);
+                job.done.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
             } catch (TimeoutException e) {
                 throw new HarnessCheckUnavailableException(true);
             } catch (ExecutionException e) {
@@ -159,7 +158,9 @@ public class QuizHarnessGuard {
             }
         } catch (CodeVerificationUnavailableException e) {
             failure = e;
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // Tout le reste, Error comprise : terminée en échec, jamais en succès (la requête
+            // recréerait sans fin une tâche pour les questions toujours inconnues).
             log.warn("Sonde des harnais en échec : {}", e.toString());
             failure = e;
         } finally {
@@ -184,10 +185,15 @@ public class QuizHarnessGuard {
         String key = key(task);
         Result r = results.get(key);
         if (r == null) return null;
-        if (clock.getAsLong() >= r.expiresAt()) {
+        long now = clock.getAsLong();
+        if (now >= r.expiresAt()) {
             results.remove(key, r);
             return null;
         }
+        // Durée de vie prolongée à chaque lecture : un quiz dont la sonde entière dépasse
+        // RESULT_TTL_MS (plusieurs questions au temps limite épuisé) ne perd pas ses premières
+        // questions pendant que la tâche finit les dernières.
+        results.replace(key, r, new Result(r.caseName(), r.diagnostic(), now + RESULT_TTL_MS));
         return r;
     }
 
