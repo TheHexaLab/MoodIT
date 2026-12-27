@@ -156,8 +156,15 @@ class ExecutionClientTest {
 
     @Test
     @DisplayName("Sonde : délai de lecture borné (elle tourne pendant la requête d'enregistrement)")
-    void probe_delaiBorne() {
+    void probe_delaiBorne() throws Exception {
         assertThat(ExecutionClient.PROBE_MAX_READ_MS).isLessThan(300_000);
+        // Budget restant de la requête : la sonde abandonne à son terme, sans attendre la réponse.
+        String url = startStub(200, "[]", 3_000);
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null, 300))
+                .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);
+        assertThat(java.time.Duration.ofNanos(System.nanoTime() - start).toMillis()).isLessThan(2_500);
+        assertThat(client(url, 2_000, 2_000).probeServerBudgetMs("C", 2, null)).isGreaterThan(ExecutionClient.PROBE_MAX_READ_MS);
     }
 
     @Test

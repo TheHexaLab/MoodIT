@@ -198,8 +198,10 @@ public class ExecutionClient {
                     + cases * (EVAL_CASE_MARGIN_MS + attempts * (perRun + compiles * COMPILE_SLACK_MS
                     + LIST_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0))
                     // Contre-vérification directe d'un cas en échec : une compilation et un run
-                    // de plus (miroir de crossCheckMs, sonde C/C++ comprise).
-                    + perRun + 2 * COMPILE_SLACK_MS + (cTools ? C_TOOLS_SLACK_MS : 0)), EVAL_MAX_WALL_MS);
+                    // de plus, deux compilations en repli en C/C++, une ailleurs (miroir de
+                    // crossCheckMs, sonde C/C++ comprise).
+                    + perRun + (cTools ? 3 * COMPILE_SLACK_MS + C_TOOLS_SLACK_MS : 2 * COMPILE_SLACK_MS)),
+                    EVAL_MAX_WALL_MS);
             return httpReadTimeout(add(add(baseReadTimeoutMs, internalQueueWaitMs),
                     serverWall + RUN_MARGIN_MS + CONTAINER_LIFECYCLE_MS));
         }
@@ -569,10 +571,16 @@ public class ExecutionClient {
      */
     public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
             Integer timeoutMs) {
+        return probe(language, startCode, harnesses, timeoutMs, PROBE_MAX_READ_MS);
+    }
+
+    /** Comme {@link #probe(String, String, List, Integer)}, en {@code maxReadMs} au plus (≥ 1). */
+    public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
+            Integer timeoutMs, long maxReadMs) {
         Integer timeout = boundedTimeout(timeoutMs);
         Map<String, Object> body = requestBody(language, startCode, harnesses, timeout, startCode);
-        long readTimeout = Math.min(PROBE_MAX_READ_MS,
-                readTimeoutMs(language, workUnits(language, harnesses.size()), timeout));
+        long readTimeout = Math.max(1, Math.min(Math.min(PROBE_MAX_READ_MS, maxReadMs),
+                probeServerBudgetMs(language, harnesses.size(), timeoutMs)));
         try {
             Verdict[] verdicts = post(body, readTimeout);
             if (verdicts == null) throw new CodeVerificationUnavailableException();
@@ -595,6 +603,15 @@ public class ExecutionClient {
             String name = names.get(matches.get(0));
             return List.of(new CaseVerdict(name, false, review.substring(name.length() + 3)));
         }
+    }
+
+    /**
+     * Pire durée, côté execution-service, de la sonde d'une question à {@code harnessCount}
+     * harnais (le budget de lecture de la correction) : une sonde que core abandonne continue
+     * d'y tourner jusque-là.
+     */
+    public long probeServerBudgetMs(String language, int harnessCount, Integer timeoutMs) {
+        return readTimeoutMs(language, workUnits(language, harnessCount), boundedTimeout(timeoutMs));
     }
 
     /** Cas jugés d'un 502 {@code a_revoir} (propriété {@code cases}), vide si absente. */

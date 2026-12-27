@@ -10438,7 +10438,7 @@ C_CPP_KEYWORDS = frozenset("""
     __declspec _Pragma __inline __inline__ __restrict __restrict__ __volatile__ __thread
     __auto_type __int128 __alignof__ __label__ __const __signed__ __complex__ __real__ __imag__
 """.split())
-C_DECL_TOKEN = re.compile(r"[A-Za-z_]\w*|::|[{}()\[\];,=:<>]")
+C_DECL_TOKEN = re.compile(r"[A-Za-z_]\w*|::|->|[{}()\[\];,=:<>]")
 
 
 def c_top_level_names(source, cpp=False):
@@ -10483,6 +10483,11 @@ def c_top_level_names(source, cpp=False):
             angle -= 1
         elif angle and tok != ";":
             pass
+        elif tok == "->":
+            # Type de retour placé après la liste des paramètres (`auto f() -> size_t {`) : un
+            # type, pas un nom déclaré — ignoré jusqu'au corps ou au `;`.
+            last = None
+            skip = True
         elif tok in ";,=:":
             angle = 0  # un `<` sans `>` ne court pas au-delà de la déclaration
             if not skip and last:
@@ -10502,13 +10507,17 @@ def c_top_level_names(source, cpp=False):
 
 
 def direct_renames(language, student_source, harness, case_dir, env):
-    """C/C++ : noms soumis de premier niveau (fonctions, variables, types — c_top_level_names)
-    que le harnais ne nomme pas et que ses en-têtes déclarent déjà — à renommer dans le programme direct (direct_c_source). Même sonde
-    que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur, budget
-    C_PROBE_BUDGET_S). Une sonde interrompue ne renomme rien : au pire une relecture, jamais un
-    0. Autres langages : rien."""
+    """C/C++ : noms soumis de premier niveau que le harnais ne nomme pas et que ses en-têtes
+    déclarent déjà — à renommer dans le programme direct (direct_c_source). → (fonctions,
+    tous) : d'abord les seules fonctions lues par c_signatures (le repli d'avant), puis tout nom
+    déclaré (c_top_level_names : variables, types…), essayé seulement si le premier ne compile
+    pas — une lecture large erronée (`typedef unsigned long size_t;`, redéclaration permise,
+    renommée, cassait les en-têtes du code soumis) ne peut ainsi rien perdre de ce qui marchait.
+    Même sonde que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur,
+    budget C_PROBE_BUDGET_S), UNE fois pour les deux. Une sonde interrompue ne renomme rien : au
+    pire une relecture, jamais un 0. Autres langages : ((), ())."""
     if language not in ("c", "cpp"):
-        return ()
+        return (), ()
     cpp = language == "cpp"
     used = set(re.findall(r"[A-Za-z_]\w*", blank_code(harness or "")))
     try:
@@ -10516,22 +10525,24 @@ def direct_renames(language, student_source, harness, case_dir, env):
     except SubmissionRefused:
         # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — une
         # relecture au pire. Levée, elle traversait le cas : « erreur interne », sans verdict.
-        return ()
+        return (), ()
     # Fonctions lues par c_signatures, puis tout nom DÉCLARÉ au premier niveau (variable,
     # type, fonction d'un autre type) : `int y1;` heurtait <math.h> du harnais (y1 de Bessel).
     # Noms RÉSERVÉS À L'IMPLÉMENTATION écartés d'office : c_reserved_names les rend sans sonde
     # (`__attribute__`, lu comme un nom, était renommé par #define et cassait le programme).
     top = c_top_level_names(student_source, cpp=cpp)
     impl = set(c_implementation_reserved(top, cpp=cpp))
-    declared = [name for _, name, _ in signatures] + [n for n in top if n not in impl]
+    functions = [name for _, name, _ in signatures]
+    declared = functions + [n for n in top if n not in impl]
     names = [name for name in dict.fromkeys(declared) if name != "main" and name not in used]
     if not names:
-        return ()
+        return (), ()
     compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")
     try:
-        return tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env)))
+        found = tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env)))
     except ToolAborted:
-        return ()
+        return (), ()
+    return tuple(n for n in found if n in functions), found
 
 
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
@@ -10597,10 +10608,14 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
                         os.path.join(area, "classes", *nested[1].split(".")) + ".class")):
                     return DIRECT_NOBUILD, diag
             else:
-                renames = direct_renames(language, student_source, harness, case_dir, env)
-                if not renames:
+                narrow, broad = direct_renames(language, student_source, harness, case_dir, env)
+                if not broad:
                     return DIRECT_NOBUILD, diag
-                area, run_cmd, second = build("direct_renomme", renames)
+                second = True
+                if narrow:
+                    area, run_cmd, second = build("direct_renomme", narrow)
+                if second is not None and broad != narrow:
+                    area, run_cmd, second = build("direct_renomme_tous", broad)
             if second is not None:
                 return DIRECT_NOBUILD, diag
         if build_only:

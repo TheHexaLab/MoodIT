@@ -283,12 +283,13 @@ public class DockerEvaluator {
      * limite de plus, dans les six langages compilés. Le code soumis la déclenche à volonté (il
      * n'a qu'à échouer) : le mur la compte pour chaque cas. Si le programme direct ne compile
      * pas, une seconde compilation en repli (classe directe imbriquée en Java/C#, fonctions
-     * renommées en C/C++ — comptée pour tous : surestimer est sans danger), et en C/C++ la sonde
-     * des fonctions soumises qu'un en-tête du harnais déclare déjà ({@code direct_renames}, même
-     * budget que les outils d'un cas).
+     * renommées en C/C++ — comptée pour tous : surestimer est sans danger), et en C/C++ une
+     * troisième (tous les noms déclarés renommés) et la sonde des noms soumis qu'un en-tête du
+     * harnais déclare déjà ({@code direct_renames}, même budget que les outils d'un cas).
      */
     static long crossCheckMs(String runnerLanguage, long perRunMs) {
-        return perRunMs + 2 * COMPILE_BUDGET_MS + (cFamily(runnerLanguage) ? C_TOOLS_BUDGET_MS : 0);
+        return perRunMs + (cFamily(runnerLanguage) ? 3 * COMPILE_BUDGET_MS + C_TOOLS_BUDGET_MS
+                : 2 * COMPILE_BUDGET_MS);
     }
 
     /**

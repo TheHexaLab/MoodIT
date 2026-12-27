@@ -4219,6 +4219,16 @@ class RpcGradingIntegrationTest {
                                 + "int distance(int a, int b) { y1 = a; return y1 - b; }\n", false),
                 new Differential("C", "return distance(3, 4) == 7;",
                         "int y1 = 0;\nint distance(int a, int b) { y1 = a; return y1 + b; }\n", true),
+                // Lecture large erronée (type de retour après `->`, redéclaration d'un typedef
+                // d'en-tête) : le repli d'avant, fonctions seules, est essayé d'abord.
+                new Differential("C++", "return solve(-3) == 3;",
+                        "#include <cstdio>\nint abs(int x) { return x < 0 ? -x : x; }\n"
+                                + "auto longueur(int x) -> size_t { return (size_t) abs(x); }\n"
+                                + "int solve(int x) { return (int) longueur(x) + 1; }\n", false),
+                new Differential("C", "return solve(3) == 9;",
+                        "#include <stdio.h>\ntypedef unsigned long size_t;\n"
+                                + "int pow(int a, int b) { int r = 1; while (b-- > 0) r *= a; return r; }\n"
+                                + "int solve(int x) { return pow(x, 2) + 1; }\n", false),
                 // Mots-clés GNU et `<` d'initialiseur : jamais lus comme des noms à renommer.
                 new Differential("C", "return cube(3) == 27;",
                         "int pow(int b, int e) { int r = 1; while (e-- > 0) r *= b; return r; }\n"

@@ -8862,13 +8862,19 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertEqual(["a", "b", "flag", "y1"], top(
             "const int a = 1, b = 2; bool flag = a < b; int y1 = 0;", cpp=True))
         self.assertEqual(["y1"], top("template <class T struct;\nint y1;", cpp=True)[-1:])
+        # Type de retour après `->` : un type, pas un nom déclaré.
+        self.assertEqual(["f", "g"], top("auto f(int x) -> size_t { return 0; }\n"
+                                         "auto A::h() -> FILE* { return 0; }\nint g;", cpp=True))
 
     def test_direct_renames_cover_declared_variables_and_types(self):
         with unittest.mock.patch.object(supervisor, "c_reserved_names",
                                         lambda names, *a: [n for n in names if n in ("y1", "pow")]):
-            self.assertEqual(("pow", "y1"), supervisor.direct_renames(
+            # (fonctions, tous) : la lecture large n'est essayée qu'après le repli d'avant.
+            self.assertEqual((("pow",), ("pow", "y1")), supervisor.direct_renames(
                 "c", "int y1;\nint pow(int a, int b) { return a; }\nint fval(int x) { return x; }",
                 "return fval(3) == 3;", "/x", {}))
+            self.assertEqual(((), ("y1",)), supervisor.direct_renames(
+                "c", "int y1;\nint fval(int x) { return x; }", "return fval(3) == 3;", "/x", {}))
 
     def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
         seen = []
@@ -8881,10 +8887,10 @@ class DirectCrossCheckTest(unittest.TestCase):
             got = supervisor.direct_renames(
                 "c", "int pow(int a, int b) { return a; }\nint cube(int x) { return pow(x, 3); }\n"
                 "int main(void) { return 0; }\n", "return cube(3) == 27;", "/x", {})
-            self.assertEqual(("pow",), got)
+            self.assertEqual((("pow",), ("pow",)), got)
             # cube est nommée par le harnais, main n'est jamais renommée.
             self.assertEqual([(("pow",), "gcc")], seen)
-            self.assertEqual((), supervisor.direct_renames("go", "func pow() {}", "return true", "/x", {}))
+            self.assertEqual(((), ()), supervisor.direct_renames("go", "func pow() {}", "return true", "/x", {}))
 
         def aborted(*args):
             raise supervisor.ToolAborted("sonde expirée")
@@ -8895,12 +8901,12 @@ class DirectCrossCheckTest(unittest.TestCase):
         with unittest.mock.patch.object(supervisor, "c_signatures", refused):
             # Lecture des signatures refusée : rien de renommé, et surtout rien de levé (une
             # exception traversait le cas jusqu'à « erreur interne », sans verdict).
-            self.assertEqual((), supervisor.direct_renames(
+            self.assertEqual(((), ()), supervisor.direct_renames(
                 "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
 
         with unittest.mock.patch.object(supervisor, "c_reserved_names", aborted):
             # Sonde interrompue : rien de renommé (au pire une relecture, jamais un 0).
-            self.assertEqual((), supervisor.direct_renames(
+            self.assertEqual(((), ()), supervisor.direct_renames(
                 "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
 
     @unittest.skipUnless(hasattr(os, "lchown") and os.name == "posix" and os.geteuid() == 0,

@@ -94,4 +94,11 @@ describe('ErrorPopup', () => {
     expect(screen.getByText('Non')).toBeTruthy();
     expect(screen.getByText('Encore')).toBeTruthy();
   });
+
+  it('focus initial sur « fermer » ; le message, qui peut défiler, se focalise au clavier', () => {
+    render(<ErrorPopup content={'ligne 1\nligne 2'} onClose={() => {}} />);
+    const message = screen.getByText(/ligne 1/);
+    expect(message.tabIndex).toBe(0);
+    expect(document.activeElement?.textContent).toBe(defaultLabels.close);
+  });
 });

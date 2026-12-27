@@ -26,37 +26,63 @@ public class QuizHarnessGuard {
     private final QuizService quizService;
     private final ExecutionClient executionClient;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public QuizHarnessGuard(QuizService quizService, ExecutionClient executionClient) {
+        this(quizService, executionClient, System::currentTimeMillis);
+    }
+
+    QuizHarnessGuard(QuizService quizService, ExecutionClient executionClient,
+            java.util.function.LongSupplier clock) {
         this.quizService = quizService;
         this.executionClient = executionClient;
+        this.clock = clock;
     }
 
     /** Enseignants dont une sonde est en cours : une à la fois (les sondes prennent des places
      *  du sandbox partagées avec la correction des étudiants, sans limite par utilisateur sur
      *  le chemin interne). */
     private final java.util.Set<String> inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Fin estimée (horloge {@link #clock}, ms) d'une sonde abandonnée par core sur délai, qui
+     *  tourne encore dans execution-service : l'enseignant n'en relance pas d'autre d'ici là. */
+    private final java.util.Map<String, Long> busyUntil = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.function.LongSupplier clock;
 
     /**
      * Lève {@link InvalidQuizException} (400) ou {@link HarnessCheckUnavailableException} (503).
-     * {@code user} : courriel de l'enseignant (en-tête du gateway), clé de la limite.
+     * {@code user} : courriel de l'enseignant (en-tête du gateway), clé de la limite. Toutes les
+     * questions sondées tiennent dans UNE échéance, {@link ExecutionClient#PROBE_MAX_READ_MS} :
+     * la requête d'enregistrement répond avant le délai du proxy (300 s), rien n'est écrit sinon.
      */
     public void requirePublishable(Integer quizId, QuizDetailDTO dto, String user) {
         List<QuizService.HarnessProbeTask> tasks = quizService.harnessProbeTasks(quizId, dto);
         if (tasks.isEmpty()) return;
         String key = user == null ? "" : user;
+        Long busy = busyUntil.get(key);
+        if (busy != null && clock.getAsLong() < busy) throw new HarnessCheckUnavailableException();
+        busyUntil.remove(key);
         if (!inFlight.add(key)) throw new HarnessCheckUnavailableException();
         try {
-            for (QuizService.HarnessProbeTask task : tasks) check(task);
+            long deadline = clock.getAsLong() + ExecutionClient.PROBE_MAX_READ_MS;
+            for (QuizService.HarnessProbeTask task : tasks) check(task, key, deadline);
         } finally {
             inFlight.remove(key);
         }
     }
 
-    private void check(QuizService.HarnessProbeTask task) {
+    private void check(QuizService.HarnessProbeTask task, String key, long deadline) {
+        long start = clock.getAsLong();
+        long remaining = deadline - start;
+        if (remaining <= 0) throw new HarnessCheckUnavailableException();
         List<ExecutionClient.CaseVerdict> verdicts;
         try {
-            verdicts = executionClient.probe(task.language(), task.startCode(), task.harnesses(), task.timeoutMs());
+            verdicts = executionClient.probe(task.language(), task.startCode(), task.harnesses(),
+                    task.timeoutMs(), remaining);
         } catch (CodeVerificationUnavailableException e) {
+            if (clock.getAsLong() - start >= remaining - 1_000) {
+                // Abandon sur délai : la sonde tourne encore côté serveur.
+                busyUntil.put(key, start + executionClient.probeServerBudgetMs(task.language(),
+                        task.harnesses().size(), task.timeoutMs()));
+            }
             throw new HarnessCheckUnavailableException();
         }
         for (ExecutionClient.CaseVerdict v : verdicts) {
