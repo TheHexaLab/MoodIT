@@ -10148,6 +10148,10 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
                           "mais compile avec le harnais appelé directement")
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
+DIRECT_UNFINISHED = "inacheve"
+DIRECT_NO_VERDICT = ("Contre-vérification inachevée : le chemin du noteur a rendu faux, mais le "
+                     "harnais appelé directement n'a pas rendu de verdict (arrêt, plantage ou "
+                     "délai) — à vérifier par l'enseignant")
 # Langages notés par le chemin RPC (RUNNERS) qui ont une contre-vérification.
 DIRECT_LANGUAGES = ("c", "cpp", "java", "csharp", "go", "rust")
 
@@ -10180,12 +10184,15 @@ def direct_c_source(student_source, harness, cpp=False, renames=()):
     renamed = "".join("#define %s __moodit_direct_%s\n" % (n, n) for n in renames)
     unrenamed = "".join("#undef %s\n" % n for n in renames)
     return ("#define main __moodit_student_main\n" + renamed + (student_source or "")
-            + "\n#undef main\n" + unrenamed + undefs + headers
+            + "\n#undef main\n" + unrenamed + undefs + headers + "#include <stdlib.h>\n"
             + "\nstatic int moodit_harnais_direct(void) {\n" + indent_body(harness) + "\n}\n\n"
             + "int main(int moodit_argc, char **moodit_argv) {\n    " + call + "\n"
             + "    fflush(stdout);\n"
             + '    printf("\\n' + DIRECT_MARK + '%s:%d\\n", moodit_argc > 1 ? moodit_argv[1] : "", '
-            + "moodit_r ? 1 : 0);\n    return 0;\n}\n")
+            # Marqueur VIDÉ, puis sortie sans les destructeurs statiques ni les atexit du code
+            # soumis : un destructeur qui plantait après le printf perdait la ligne encore en
+            # tampon, et le « vrai » du harnais passait pour un faux.
+            + "moodit_r ? 1 : 0);\n    fflush(stdout);\n    _Exit(0);\n}\n")
 
 
 def direct_java_source(harness):
@@ -10316,11 +10323,15 @@ def direct_rust_source(student_source, harness):
 
 
 def direct_verdict(token, stdout_text):
-    """La DERNIÈRE ligne marquée de la sortie directe dit-elle « réussi » ? PURE (testée).
-    Le code soumis peut l'imprimer lui-même : il ne gagne qu'une relecture."""
+    """Verdict de la DERNIÈRE ligne marquée de la sortie directe : True (réussi), False (le
+    harnais a tourné et rendu faux) ou None (aucune ligne : le harnais n'a pas fini — plantage,
+    expiration, lancement impossible). PURE (testée). Le code soumis peut imprimer une ligne
+    lui-même : un « 1 » ne lui gagne qu'une relecture, un « 0 » ne nuit qu'à lui."""
     prefix = DIRECT_MARK + token + ":"
     marked = [l.strip() for l in (stdout_text or "").splitlines() if l.strip().startswith(prefix)]
-    return bool(marked) and marked[-1] == prefix + "1"
+    if not marked:
+        return None
+    return marked[-1] == prefix + "1"
 
 
 def submitted_source(language, case_dir):
@@ -10504,7 +10515,11 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
         run_proc(run_cmd + [token], tmp, dict(env, HOME=tmp, TMPDIR=tmp), timeout_s, out_path,
                  os.path.join(case_dir, "direct.err"), demote_student)
         event("contre_verification", case=case_index)
-        return (DIRECT_PASS if direct_verdict(token, read_capped(out_path)) else DIRECT_FAIL), None
+        verdict = direct_verdict(token, read_capped(out_path))
+        if verdict is None:
+            # Le harnais n'a pas rendu de verdict en direct : rien ne confirme le 0.
+            return DIRECT_UNFINISHED, None
+        return (DIRECT_PASS if verdict else DIRECT_FAIL), None
     finally:
         EXIT_STATE = saved
 
@@ -10535,6 +10550,8 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return None, DIRECT_DISAGREES
     if verdict == DIRECT_NOBUILD:
         return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
+    if verdict == DIRECT_UNFINISHED:
+        return None, DIRECT_NO_VERDICT
     return outcome, compile_error
 
 

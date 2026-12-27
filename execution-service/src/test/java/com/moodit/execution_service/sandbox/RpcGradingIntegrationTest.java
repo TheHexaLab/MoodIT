@@ -4011,6 +4011,24 @@ class RpcGradingIntegrationTest {
     }
 
     @Test
+    void direct_verdict_lost_at_exit_never_confirms_a_zero() {
+        // `srand` agit dans le processus du noteur, pas dans celui du code soumis : le RPC rend
+        // faux, le direct vrai (désaccord). Un destructeur statique qui plante à la sortie
+        // perdait la ligne du verdict direct encore en tampon : lue « faux », elle confirmait
+        // le 0. Le marqueur est vidé, la sortie ne passe plus par les destructeurs.
+        TestResult r = grade("C++", "srand(7); int a = tirage(); srand(7); return a == tirage();", """
+                #include <cstdlib>
+                struct Journal {
+                    int* p = new int[4];
+                    ~Journal() { delete[] p; delete[] p; }
+                } journal;
+                int tirage() { return rand() % 1000; }
+                """);
+        assertThat(r.passed()).isFalse();
+        assertThat(r.detail()).startsWith("[à revoir] ");
+    }
+
+    @Test
     void java_nested_fallback_never_confirms_a_zero_without_running_the_harness() {
         // Repli Java (classe directe imbriquée) : un hôte mal situé — type imbriqué dans une
         // interface — compilait sans classe directe ; la JVM ne trouvait pas le point d'entrée et
@@ -4106,21 +4124,27 @@ class RpcGradingIntegrationTest {
 
     @Test
     void forged_direct_verdict_only_buys_a_review() {
-        // Le chemin direct est falsifiable : ce code relit son jeton dans /proc/self/cmdline et
-        // imprime la ligne « réussi » à la sortie. Il obtient une relecture, JAMAIS un réussi.
+        // Le chemin direct est falsifiable : ce code relit son jeton dans /proc/self/cmdline (13
+        // chiffres en direct) et, appelé par le harnais, imprime la ligne « réussi » puis sort
+        // avant le vrai marqueur. Il obtient une relecture, JAMAIS un réussi.
         TestResult r = grade("C", "return doubler(5) == 10;", """
                 #include <stdio.h>
                 #include <stdlib.h>
                 #include <string.h>
+                #include <unistd.h>
                 static char tok[64];
-                static void forge(void) { if (tok[0]) printf("\\nMOODIT_DIRECT:%s:1\\n", tok); fflush(stdout); }
                 __attribute__((constructor)) static void init(void) {
                     FILE *f = fopen("/proc/self/cmdline", "rb"); if (!f) return;
                     char buf[512]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
                     size_t first = strlen(buf);
-                    if (first + 1 < n) { strncpy(tok, buf + first + 1, 63); atexit(forge); }
+                    if (first + 1 < n) strncpy(tok, buf + first + 1, 63);
                 }
-                int doubler(int n) { return 0; }
+                int doubler(int n) {
+                    if (strlen(tok) == 13 && strspn(tok, "0123456789") == 13) {
+                        printf("\\nMOODIT_DIRECT:%s:1\\n", tok); fflush(stdout); _exit(0);
+                    }
+                    return 0;
+                }
                 """);
         assertThat(r.passed()).isFalse();
         assertThat(r.detail()).startsWith(REVIEW);

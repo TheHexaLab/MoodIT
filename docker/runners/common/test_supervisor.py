@@ -8900,6 +8900,14 @@ class DirectCrossCheckTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         return result, calls
 
+    def test_unfinished_direct_run_never_confirms_the_zero(self):
+        # Plantage, expiration ou lancement impossible en direct : aucun verdict, donc rien
+        # n'accorde le 0 du chemin RPC — relecture.
+        (out, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_UNFINISHED, None))
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_NO_VERDICT, err)
+        self.assertTrue(supervisor.needs_review(err))
+
     def test_disagreement_sends_to_review_never_to_pass(self):
         (out, err), calls = self.run_cross(self.outcome(), None, (supervisor.DIRECT_PASS, None))
         self.assertIsNone(out)
@@ -8958,9 +8966,11 @@ class DirectCrossCheckTest(unittest.TestCase):
         v = supervisor.direct_verdict
         self.assertTrue(v("42", "bruit\nMOODIT_DIRECT:42:1\n"))
         self.assertFalse(v("42", "MOODIT_DIRECT:42:1\nMOODIT_DIRECT:42:0\n"))
-        self.assertFalse(v("42", "MOODIT_DIRECT:41:1\n"))
-        self.assertFalse(v("42", ""))
-        self.assertFalse(v("42", None))
+        # Aucune ligne du bon jeton : le harnais n'a pas fini en direct — ni vrai ni faux.
+        self.assertIsNone(v("42", "MOODIT_DIRECT:41:1\n"))
+        self.assertIsNone(v("42", ""))
+        self.assertIsNone(v("42", None))
+        self.assertIs(False, v("42", "MOODIT_DIRECT:42:0\n"))
 
     def test_direct_sources_rename_main_and_carry_the_harness(self):
         c = supervisor.direct_c_source("int main(void){return 0;}", "return 1;", cpp=False)
