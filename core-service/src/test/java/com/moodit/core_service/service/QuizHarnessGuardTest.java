@@ -115,7 +115,7 @@ class QuizHarnessGuardTest {
         tasks(task(1, harness("a")), task(2, harness("b")));
         when(client.probe(any(), any(), any(), any(), anyLong())).thenThrow(new CodeVerificationUnavailableException());
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
         verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
         // L'échec n'est pas gardé : le nouvel essai sonde de nouveau.
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
@@ -170,14 +170,14 @@ class QuizHarnessGuardTest {
             return List.of();
         });
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.RUNNING));
         // Même enseignant, autre contenu, pendant ce temps : il attend la sonde en cours, n'en
         // lance pas d'autre.
         QuizDetailDTO other = QuizDetailDTO.builder().isPublished(true).title("autre").build();
         when(quizService.harnessProbeTasks(8, other)).thenReturn(List.of(
                 new QuizService.HarnessProbeTask(1, "C", "int g;", 2000, List.of(harness("z")))));
         assertThatThrownBy(() -> guard.requirePublishable(8, other, USER))
-                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.RUNNING));
         assertThat(calls.get()).isEqualTo(1);
         // Un autre enseignant n'est pas bloqué.
         assertThatCode(() -> guard.requirePublishable(8, other, "autre@test.ca")).doesNotThrowAnyException();
@@ -196,7 +196,7 @@ class QuizHarnessGuardTest {
     }
 
     @Test
-    @DisplayName("Une requête en attente par enseignant : la suivante, concurrente, a 503 « en cours » sans attendre")
+    @DisplayName("Une requête en attente par enseignant : la suivante, concurrente, a 503 BUSY sans attendre")
     void uneAttenteParEnseignant() throws Exception {
         QuizHarnessGuard patient = new QuizHarnessGuard(quizService, client, executor, 10_000, now::get);
         try {
@@ -219,7 +219,7 @@ class QuizHarnessGuardTest {
             assertThat(inProbe.await(5, TimeUnit.SECONDS)).isTrue();
             long start = System.nanoTime();
             assertThatThrownBy(() -> patient.requirePublishable(7, dto, USER))
-                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isTrue());
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.BUSY));
             assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(2_000);
             release.countDown();
             t.join(5_000);
@@ -243,7 +243,7 @@ class QuizHarnessGuardTest {
         tasks(task(1, harness("a")));
         guard.shutdown();
         assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
         verify(client, never()).probe(any(), any(), any(), any(), anyLong());
     }
 
@@ -266,7 +266,7 @@ class QuizHarnessGuardTest {
                 .thenThrow(new StackOverflowError());
         for (int i = 0; i < 2; i++) {
             assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
-                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
         }
         verify(client, times(2)).probe(any(), any(), any(), any(), anyLong());
     }
@@ -334,7 +334,7 @@ class QuizHarnessGuardTest {
         Thread.currentThread().interrupt();
         try {
             assertThatThrownBy(() -> guard.requirePublishable(7, dto, null))
-                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.inProgress()).isFalse());
+                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
             assertThat(Thread.interrupted()).isTrue();
         } finally {
             release.countDown();

@@ -10172,6 +10172,9 @@ DIRECT_COMPILES = 2
 # Messages des NOTEURS quand le code soumis s'arrête ou refuse l'appel (stderr du noteur, relevé
 # par rpc_verdict) : avec un chemin direct inachevé, les deux chemins accordent l'interruption.
 STUDENT_ENDED_MARKS = ("processus etudiant termine", "appel refuse par le code soumis")
+# DIRECT_CUT : aucun programme direct n'a compilé ni tourné — ni « désaccord », ni « sans verdict ».
+DIRECT_CUT_REVIEW = ("Contre-vérification inachevée : la compilation du harnais appelé directement "
+                     "a manqué de temps — à vérifier par l'enseignant")
 DIRECT_NO_VERDICT = ("Contre-vérification inachevée : le chemin du noteur a rendu faux, mais le "
                      "harnais appelé directement n'a pas rendu de verdict (arrêt, plantage ou "
                      "délai) — à vérifier par l'enseignant")
@@ -10693,6 +10696,8 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         if not compile_error.startswith(STUDENT_BUILD_ERROR):
             return outcome, compile_error
         verdict, _ = direct_check(language, case_dir, env, timeout_s, case_index, build_only=True)
+        if verdict == DIRECT_CUT:
+            return None, DIRECT_CUT_REVIEW
         if verdict != DIRECT_NOBUILD:
             return None, DIRECT_BUILD_DISAGREES
         return outcome, compile_error
@@ -10705,7 +10710,7 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if verdict == DIRECT_NOBUILD:
         return None, DIRECT_NO_BUILD + (" :\n" + diag if diag else "")
     if verdict == DIRECT_CUT:
-        return None, DIRECT_NO_VERDICT
+        return None, DIRECT_CUT_REVIEW
     if verdict == DIRECT_UNFINISHED:
         # Le code soumis s'est arrêté AUSSI pendant l'appel RPC (stdout fermé, mémoire épuisée,
         # sortie forcée — message du noteur) : les deux chemins l'ont vu mourir, le 0 de

@@ -54,7 +54,7 @@ public class QuizHarnessGuard {
      */
     static final long PUBLISH_WAIT_MS = 240_000;
 
-    /** Requêtes en attente d'une sonde, par enseignant ; au-delà : 503 « en cours » immédiat. */
+    /** Requêtes en attente d'une sonde, par enseignant ; au-delà : 503 BUSY immédiat. */
     static final int MAX_WAITERS = 1;
 
     /** Diagnostic montré à l'enseignant : borné, comme celui du superviseur. */
@@ -130,11 +130,12 @@ public class QuizHarnessGuard {
                 }
                 if (missing.isEmpty()) return;
                 // Il faut attendre : une requête à la fois par enseignant (les autres, 503 « en
-                // cours » tout de suite), sans quoi elles tenaient chacune un fil de requête.
+                // cours ailleurs » tout de suite), sans quoi elles tenaient chacune un fil de requête.
                 if (!registered) {
                     registered = true;
                     if (waiting.merge(owner, 1, Integer::sum) > MAX_WAITERS) {
-                        throw new HarnessCheckUnavailableException(true);
+                        // Rien n'est lancé pour CETTE requête : ni « en cours » ni « impossible ».
+                        throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.BUSY);
                     }
                 }
                 // Une sonde de fond par enseignant : la sienne, ou celle déjà en cours (d'une autre
@@ -148,12 +149,12 @@ public class QuizHarnessGuard {
                 try {
                     job.done.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
                 } catch (TimeoutException e) {
-                    throw new HarnessCheckUnavailableException(true);
+                    throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.RUNNING);
                 } catch (ExecutionException e) {
-                    throw new HarnessCheckUnavailableException(false);
+                    throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.UNAVAILABLE);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new HarnessCheckUnavailableException(false);
+                    throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.UNAVAILABLE);
                 }
             }
         } finally {

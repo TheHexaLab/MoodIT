@@ -455,13 +455,14 @@ export function QuizEditor({
       // à corriger, alors que « Réessayez » ferait renvoyer le même quiz.
       setError(
         e instanceof QuizSaveRejectedError
-          ? e.reason === 'tooLarge'
-            ? t.saveTooLarge
-            : e.reason === 'checkUnavailable'
-              ? t.saveCheckUnavailable
-              : e.reason === 'checkRunning'
-                ? t.saveCheckRunning
-                : e.message
+          ? e.reason
+            ? {
+                tooLarge: t.saveTooLarge,
+                checkUnavailable: t.saveCheckUnavailable,
+                checkRunning: t.saveCheckRunning,
+                checkBusy: t.saveCheckBusy,
+              }[e.reason]
+            : e.message
           : t.saveError
       );
     } finally {

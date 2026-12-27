@@ -202,19 +202,29 @@ class QuizControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(content().string("Question 2 : cassé"));
 
-        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(false))
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(
+                com.moodit.core_service.exception.HarnessCheckUnavailableException.State.UNAVAILABLE))
                 .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
         mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("X-Harness-Check", "unavailable"))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("sans le publier")));
 
-        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(true))
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(
+                com.moodit.core_service.exception.HarnessCheckUnavailableException.State.RUNNING))
                 .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
         mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("X-Harness-Check", "running"))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("elle continue")));
+
+        doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException(
+                com.moodit.core_service.exception.HarnessCheckUnavailableException.State.BUSY))
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
+        mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("X-Harness-Check", "busy"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("Un autre enregistrement")));
 
         verify(quizService, never()).updateQuiz(any(), any());
     }

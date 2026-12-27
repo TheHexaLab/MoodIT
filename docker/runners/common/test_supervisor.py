@@ -8872,12 +8872,14 @@ class DirectCrossCheckTest(unittest.TestCase):
         died = self.outcome(detail="[MOODIT] processus etudiant termine")
         (out, err), _ = self.run_cross(died, None, (supervisor.DIRECT_CUT, None))
         self.assertIsNone(out)
-        self.assertEqual(supervisor.DIRECT_NO_VERDICT, err)
+        self.assertEqual(supervisor.DIRECT_CUT_REVIEW, err)
+        self.assertTrue(supervisor.needs_review(err))
+        # Code qui ne compile pas seul : pas « compile avec le harnais » (rien n'a compilé).
         build = supervisor.STUDENT_BUILD_ERROR + " :\nerreur"
         (out, err), calls = self.run_cross(None, build, (supervisor.DIRECT_CUT, None))
         self.assertEqual([True], calls)
         self.assertIsNone(out)
-        self.assertEqual(supervisor.DIRECT_BUILD_DISAGREES, err)
+        self.assertEqual(supervisor.DIRECT_CUT_REVIEW, err)
 
     def test_direct_compiles_share_one_deadline(self):
         # Les essais du chemin direct (direct, fonctions renommées, tous les noms) se partagent

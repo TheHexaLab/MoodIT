@@ -264,6 +264,7 @@ describe('QuizEditor — refus métier de l’enregistrement', () => {
   it.each([
     ['checkUnavailable', editorT.saveCheckUnavailable],
     ['checkRunning', editorT.saveCheckRunning],
+    ['checkBusy', editorT.saveCheckBusy],
   ] as const)('harnais non vérifiés (503 %s de core) : message dédié, saisie conservée', async (reason, text) => {
     renderEditor({
       quizzes: [makeQuiz({ id: 1, title: 'Q' })],

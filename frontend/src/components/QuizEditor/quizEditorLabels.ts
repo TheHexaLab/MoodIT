@@ -33,6 +33,8 @@ export interface QuizEditorLabels {
   saveCheckUnavailable: string;
   /** 503 « en cours » : la vérification des harnais continue côté serveur (#116). */
   saveCheckRunning: string;
+  /** 503 « busy » : un autre enregistrement du même compte attend déjà une vérification. */
+  saveCheckBusy: string;
   deleteError: string;
   reorderError: string;
   /** Chargement des tentatives à revoir impossible (#116). */
@@ -78,6 +80,8 @@ export const defaultQuizEditorLabels: QuizEditorLabels = {
     "Les harnais n'ont pas pu être vérifiés pour l'instant : réessayez dans un moment, ou enregistrez le quiz sans le publier.",
   saveCheckRunning:
     "La vérification des harnais prend plus de temps que prévu ; elle continue. Réessayez d'enregistrer dans quelques minutes : ce qui est déjà vérifié est conservé.",
+  saveCheckBusy:
+    "Un autre enregistrement de votre compte attend déjà la vérification de ses harnais : réessayez quand il sera terminé.",
   deleteError: 'La suppression a échoué.',
   reorderError: "Le réordonnancement a échoué. Vous n'avez peut-être pas les droits.",
   reviewLoadError: 'Chargement des tentatives à revoir impossible.',

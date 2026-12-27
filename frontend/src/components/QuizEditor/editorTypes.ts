@@ -69,16 +69,21 @@ export interface QuestionDraft {
  * l'affiche tel quel : le « Réessayez » générique faisait renvoyer le même quiz, refusé à chaque
  * fois, sans dire quelle question corriger (#116).
  */
+/** Raison d'un refus d'enregistrement dont le texte vient des libellés de l'éditeur. */
+export type QuizSaveRejectionReason = 'tooLarge' | 'checkUnavailable' | 'checkRunning' | 'checkBusy';
+
 export class QuizSaveRejectedError extends Error {
   /**
    * `tooLarge` : corps refusé par le gateway (HTTP 413, au-delà de 1 Mo). `checkUnavailable` :
    * publication refusée faute d'avoir pu vérifier les harnais (503 de core, #116) ;
-   * `checkRunning` : leur vérification continue côté serveur. Le texte affiché vient alors des
-   * libellés de l'éditeur (`saveTooLarge`, `saveCheckUnavailable`, `saveCheckRunning`).
+   * `checkRunning` : leur vérification continue côté serveur ; `checkBusy` : pas commencée, un
+   * autre enregistrement du même compte en attend déjà une. Le texte affiché vient alors des
+   * libellés de l'éditeur (`saveTooLarge`, `saveCheckUnavailable`, `saveCheckRunning`,
+   * `saveCheckBusy`).
    */
-  readonly reason?: 'tooLarge' | 'checkUnavailable' | 'checkRunning';
+  readonly reason?: QuizSaveRejectionReason;
 
-  constructor(message: string, reason?: 'tooLarge' | 'checkUnavailable' | 'checkRunning') {
+  constructor(message: string, reason?: QuizSaveRejectionReason) {
     super(message);
     this.name = 'QuizSaveRejectedError';
     this.reason = reason;

@@ -485,6 +485,8 @@ async function quizSaveRejection(res: Response): Promise<QuizSaveRejectedError |
     const check = res.headers?.get(HARNESS_CHECK_HEADER);
     if (check === 'unavailable') return new QuizSaveRejectedError('', 'checkUnavailable');
     if (check === 'running') return new QuizSaveRejectedError('', 'checkRunning');
+    // « busy » : rien n'est lancé pour cet enregistrement, un autre du même compte attend déjà.
+    if (check === 'busy') return new QuizSaveRejectedError('', 'checkBusy');
   }
   if (res.status !== 400) return null;
   const body = (await res.text().catch(() => '')).trim();
