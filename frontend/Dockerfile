@@ -59,6 +59,10 @@ server {
         proxy_pass http://gateway:8080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        # Enregistrer un quiz PUBLIÉ sonde ses harnais (#116, QuizHarnessGuard), en 240 s au plus
+        # (ExecutionClient.PROBE_MAX_READ_MS) : au-delà du défaut de 60 s. Core abandonne AVANT ce
+        # délai — rien n'est écrit —, sinon un 504 était suivi d'une écriture tardive.
+        proxy_read_timeout 300s;
     }
 
     location /mcp/ {

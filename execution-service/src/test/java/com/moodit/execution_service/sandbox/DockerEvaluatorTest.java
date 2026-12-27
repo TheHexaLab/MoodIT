@@ -145,7 +145,12 @@ class DockerEvaluatorTest {
                 """);
         assertThatThrownBy(() -> evaluator.evaluate("Go", "code", TWO_CASES, null))
                 .isInstanceOf(NeedsReviewException.class)
-                .hasMessage("cas 2 : Le code soumis compile, mais pas contre l'API de l'énoncé");
+                .hasMessage("cas 2 : Le code soumis compile, mais pas contre l'API de l'énoncé")
+                // Tous les cas jugés, pour la sonde de publication de core.
+                .satisfies(e -> assertThat(((NeedsReviewException) e).cases()).containsExactly(
+                        new NeedsReviewException.CaseReview("", false, ""),
+                        new NeedsReviewException.CaseReview("cas 2", true,
+                                "Le code soumis compile, mais pas contre l'API de l'énoncé")));
         // « Tester » : verdicts et message rendus tels quels.
         List<TestResult> r = evaluator.evaluate("Go", "code", TWO_CASES, null,
                 DockerEvaluator.PUBLIC_WALL_MS);

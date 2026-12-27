@@ -137,13 +137,35 @@ class ExecutionClientTest {
         url = startStub(502, "{\"detail\":\"inconnu : x\",\"cause\":\"a_revoir\"}", 0);
         assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
                 .containsExactly(new ExecutionClient.CaseVerdict(null, false, "inconnu : x"));
+
+        // Chaque cas jugé (execution-service de cette version) : tous classés en une tâche.
+        server.stop(0);
+        url = startStub(502, "{\"detail\":\"cas B : y\",\"cause\":\"a_revoir\",\"cases\":["
+                + "{\"name\":\"cas A\",\"review\":true,\"detail\":\"x\"},"
+                + "{\"name\":\"cas B\",\"review\":true,\"detail\":\"y\"}]}", 0);
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null)).containsExactly(
+                new ExecutionClient.CaseVerdict("cas A", false, "x"), new ExecutionClient.CaseVerdict("cas B", false, "y"));
+    }
+
+    @Test
+    @DisplayName("Sonde : 502 « sans_verdict » → rien de prouvé (liste vide), pas une indisponibilité")
+    void probe_sansVerdict_rienDeProuve() throws Exception {
+        String url = startStub(502, "{\"cause\":\"sans_verdict\"}", 0);
+        assertThat(client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Sonde : délai de lecture borné (elle tourne pendant la requête d'enregistrement)")
+    void probe_delaiBorne() {
+        assertThat(ExecutionClient.PROBE_MAX_READ_MS).isLessThan(300_000);
     }
 
     @Test
     @DisplayName("Sonde : panne, sans verdict, corps vide ou injoignable → indisponible, sans nouvel essai")
     void probe_panne_indisponible() throws Exception {
         String last = null;
-        for (String[] reply : new String[][] {{"500", "{}"}, {"502", "{\"cause\":\"sans_verdict\"}"}, {"200", ""}}) {
+        for (String[] reply : new String[][] {{"500", "{}"}, {"502", "{\"cause\":\"indisponible\"}"},
+                {"429", "{}"}, {"200", ""}}) {
             String url = startStub(Integer.parseInt(reply[0]), reply[1], 0);
             assertThatThrownBy(() -> client(url, 2_000, 2_000).probe("C", "", TWO_HARNESSES, null))
                     .isInstanceOf(com.moodit.core_service.exception.CodeVerificationUnavailableException.class);

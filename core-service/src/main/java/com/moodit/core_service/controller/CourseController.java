@@ -127,8 +127,9 @@ public class CourseController {
   @PostMapping("/{courseId}/quizzes")
   public ResponseEntity<QuizDetailDTO> createQuiz(
       @PathVariable Integer courseId,
-      @RequestBody QuizDetailDTO request) {
-    harnessGuard.requirePublishable(null, request); // avant toute écriture (#116)
+      @RequestBody QuizDetailDTO request,
+      @RequestHeader(value = "X-User-Email", required = false) String user) {
+    harnessGuard.requirePublishable(null, request, user); // avant toute écriture (#116)
     return ResponseEntity.ok(quizService.createQuiz(courseId, request));
   }
 

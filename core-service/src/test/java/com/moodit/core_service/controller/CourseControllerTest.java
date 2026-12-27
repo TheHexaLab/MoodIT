@@ -315,12 +315,13 @@ class CourseControllerTest {
                     .thenReturn(QuizDetailDTO.builder().id(9).build());
 
             mockMvc.perform(post("/api/courses/1/quizzes").contentType(MediaType.APPLICATION_JSON)
+                            .header("X-User-Email", "prof@test.ca")
                             .content("{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}"))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.id").value(9));
 
             var order = inOrder(harnessGuard, quizService);
-            order.verify(harnessGuard).requirePublishable(isNull(), argThat(d -> "Q".equals(d.getTitle())));
+            order.verify(harnessGuard).requirePublishable(isNull(), argThat(d -> "Q".equals(d.getTitle())), eq("prof@test.ca"));
             order.verify(quizService).createQuiz(eq(1), any(QuizDetailDTO.class));
         }
 
@@ -328,7 +329,7 @@ class CourseControllerTest {
         @DisplayName("Harnais cassé → 400 avec le diagnostic, rien n'est créé")
         void harnaisCasse_400() throws Exception {
             doThrow(new com.moodit.core_service.exception.InvalidQuizException("Question 1 : cassé"))
-                    .when(harnessGuard).requirePublishable(isNull(), any(QuizDetailDTO.class));
+                    .when(harnessGuard).requirePublishable(isNull(), any(QuizDetailDTO.class), any());
 
             mockMvc.perform(post("/api/courses/1/quizzes").contentType(MediaType.APPLICATION_JSON)
                             .content("{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}"))

@@ -8854,6 +8854,14 @@ class DirectCrossCheckTest(unittest.TestCase):
             "std::ostream& operator<<(std::ostream& o, const Rect& r) { return o; }\n"
             "int main() { return 0; }", cpp=True))
         self.assertEqual([], top(None))
+        # Mots-clés GNU : jamais des noms (renommés, ils cassaient le programme direct).
+        self.assertEqual(["h", "compteur", "y1"], top(
+            "__attribute__((unused)) static int h(void) { return 0; }\n"
+            "typeof(int) compteur = 0;\n__asm__(\"nop\");\n_Pragma(\"once\") int y1;"))
+        # C++ : un `<` d'initialiseur n'ouvre pas de gabarit ; un `<` orphelin s'arrête au `;`.
+        self.assertEqual(["a", "b", "flag", "y1"], top(
+            "const int a = 1, b = 2; bool flag = a < b; int y1 = 0;", cpp=True))
+        self.assertEqual(["y1"], top("template <class T struct;\nint y1;", cpp=True)[-1:])
 
     def test_direct_renames_cover_declared_variables_and_types(self):
         with unittest.mock.patch.object(supervisor, "c_reserved_names",

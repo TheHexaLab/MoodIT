@@ -128,8 +128,9 @@ public class QuizController {
     @PutMapping("/{quizId}")
     public ResponseEntity<QuizDetailDTO> updateQuiz(
             @PathVariable Integer quizId,
-            @RequestBody QuizDetailDTO request) {
-        harnessGuard.requirePublishable(quizId, request); // avant toute écriture (#116)
+            @RequestBody QuizDetailDTO request,
+            @RequestHeader(value = "X-User-Email", required = false) String user) {
+        harnessGuard.requirePublishable(quizId, request, user); // avant toute écriture (#116)
         return ResponseEntity.ok(quizService.updateQuiz(quizId, request));
     }
 

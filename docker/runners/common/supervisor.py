@@ -10434,6 +10434,9 @@ C_CPP_KEYWORDS = frozenset("""
     reinterpret_cast static_assert static_cast template this thread_local throw try typeid
     typename using virtual wchar_t char8_t char16_t char32_t concept requires co_await
     co_return co_yield final override
+    typeof __typeof__ __typeof __attribute__ __attribute __asm__ __asm asm __extension__
+    __declspec _Pragma __inline __inline__ __restrict __restrict__ __volatile__ __thread
+    __auto_type __int128 __alignof__ __label__ __const __signed__ __complex__ __real__ __imag__
 """.split())
 C_DECL_TOKEN = re.compile(r"[A-Za-z_]\w*|::|[{}()\[\];,=:<>]")
 
@@ -10473,13 +10476,15 @@ def c_top_level_names(source, cpp=False):
             last = None
         elif depth:
             pass
-        elif cpp and tok == "<" and prev is not None and (prev == ">" or prev[0].isalpha() or prev[0] == "_"):
+        elif (cpp and not skip and tok == "<" and prev is not None
+              and (prev == ">" or prev[0].isalpha() or prev[0] == "_")):
             angle += 1
         elif cpp and tok == ">" and angle:
             angle -= 1
-        elif angle:
+        elif angle and tok != ";":
             pass
         elif tok in ";,=:":
+            angle = 0  # un `<` sans `>` ne court pas au-delà de la déclaration
             if not skip and last:
                 names.append(last)
             last = None
@@ -10514,7 +10519,11 @@ def direct_renames(language, student_source, harness, case_dir, env):
         return ()
     # Fonctions lues par c_signatures, puis tout nom DÉCLARÉ au premier niveau (variable,
     # type, fonction d'un autre type) : `int y1;` heurtait <math.h> du harnais (y1 de Bessel).
-    declared = [name for _, name, _ in signatures] + c_top_level_names(student_source, cpp=cpp)
+    # Noms RÉSERVÉS À L'IMPLÉMENTATION écartés d'office : c_reserved_names les rend sans sonde
+    # (`__attribute__`, lu comme un nom, était renommé par #define et cassait le programme).
+    top = c_top_level_names(student_source, cpp=cpp)
+    impl = set(c_implementation_reserved(top, cpp=cpp))
+    declared = [name for _, name, _ in signatures] + [n for n in top if n not in impl]
     names = [name for name in dict.fromkeys(declared) if name != "main" and name not in used]
     if not names:
         return ()

@@ -197,13 +197,13 @@ class QuizControllerTest {
     void miseAJour_harnaisVerifiesAvantLEcriture() throws Exception {
         String body = "{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}";
         doThrow(new com.moodit.core_service.exception.InvalidQuizException("Question 2 : cassé"))
-                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class));
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
         mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isBadRequest())
                 .andExpect(content().string("Question 2 : cassé"));
 
         doThrow(new com.moodit.core_service.exception.HarnessCheckUnavailableException())
-                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class));
+                .when(harnessGuard).requirePublishable(eq(4), any(QuizDetailDTO.class), any());
         mockMvc.perform(put("/api/quizzes/4").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("X-Harness-Check", "unavailable"))

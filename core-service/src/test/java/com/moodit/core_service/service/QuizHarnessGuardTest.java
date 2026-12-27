@@ -1,9 +1,9 @@
 package com.moodit.core_service.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -16,6 +16,9 @@ import com.moodit.core_service.exception.CodeVerificationUnavailableException;
 import com.moodit.core_service.exception.HarnessCheckUnavailableException;
 import com.moodit.core_service.exception.InvalidQuizException;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -26,6 +29,7 @@ class QuizHarnessGuardTest {
     private static final String BROKEN = "Le harnais ne compile pas contre le code soumis :\n"
             + "noteur.c:3:1: error: expected ';'";
     private static final String START = "int f(int x) { return x; }";
+    private static final String USER = "prof@test.ca";
 
     private final QuizService quizService = mock(QuizService.class);
     private final ExecutionClient client = mock(ExecutionClient.class);
@@ -52,75 +56,96 @@ class QuizHarnessGuardTest {
     @Test
     @DisplayName("Aucune question à sonder → aucun appel au service d'exécution")
     void rienASonder() {
-        guard.requirePublishable(7, dto);
+        guard.requirePublishable(7, dto, USER);
         verify(client, never()).probe(any(), any(), any(), any());
     }
 
     @Test
-    @DisplayName("Harnais qui tournent (même faux contre le code de départ) → publication acceptée")
-    void harnaisQuiTournent_accepte() {
-        tasks(task(1, harness("a"), harness("b")));
+    @DisplayName("Harnais qui tournent (même faux), cas à revoir sans preuve, sans verdict → acceptée, UNE tâche par question")
+    void sansPreuve_accepte() {
+        tasks(task(1, harness("a"), harness("b")), task(2, harness("c")));
         when(client.probe(eq("C"), eq(START), any(), eq(2000))).thenReturn(List.of(
                 new ExecutionClient.CaseVerdict("a", true, null),
-                new ExecutionClient.CaseVerdict("b", false, "Le harnais a renvoyé faux")));
-        assertThatCode(() -> guard.requirePublishable(7, dto)).doesNotThrowAnyException();
-    }
-
-    @Test
-    @DisplayName("Diagnostic du compilateur → 400 qui nomme la question et le cas, diagnostic compris")
-    void harnaisCasse_refuse() {
-        tasks(task(3, harness("a")));
-        when(client.probe(any(), any(), any(), any()))
-                .thenReturn(List.of(new ExecutionClient.CaseVerdict("a", false, BROKEN)));
-        assertThatThrownBy(() -> guard.requirePublishable(7, dto))
-                .isInstanceOf(InvalidQuizException.class)
-                .hasMessageStartingWith("Question 3, cas « a » : ")
-                .hasMessageContaining("expected ';'");
-    }
-
-    @Test
-    @DisplayName("502 « a_revoir » d'un cas sans preuve → les AUTRES cas sont rejoués, sans lui")
-    void aRevoirSansPreuve_rejoueLesAutres() {
-        tasks(task(2, harness(null), harness("b")));
-        when(client.probe(any(), any(), argThat(l -> l != null && l.size() == 2), any()))
-                .thenReturn(List.of(new ExecutionClient.CaseVerdict("cas 1", false, "API absente")));
-        when(client.probe(any(), any(), argThat(l -> l != null && l.size() == 1), any()))
-                .thenReturn(List.of(new ExecutionClient.CaseVerdict("b", false, BROKEN)));
-        assertThatThrownBy(() -> guard.requirePublishable(7, dto))
-                .isInstanceOf(InvalidQuizException.class)
-                .hasMessageStartingWith("Question 2, cas « b » : ");
-        verify(client).probe(any(), any(), argThat(l -> l != null && l.size() == 1
-                && "b".equals(l.get(0).name())), any());
-    }
-
-    @Test
-    @DisplayName("Cas en cause non rattachable (nom inconnu ou en double) → arrêt sans refus ni boucle")
-    void casNonRattachable_arret() {
-        tasks(task(1, harness("x"), harness("x")));
-        when(client.probe(any(), any(), any(), any()))
-                .thenReturn(List.of(new ExecutionClient.CaseVerdict("x", false, "API absente")));
-        assertThatCode(() -> guard.requirePublishable(7, dto)).doesNotThrowAnyException();
-        when(client.probe(any(), any(), any(), any()))
-                .thenReturn(List.of(new ExecutionClient.CaseVerdict(null, false, BROKEN)));
-        assertThatThrownBy(() -> guard.requirePublishable(7, dto))
-                .isInstanceOf(InvalidQuizException.class).hasMessageStartingWith("Question 1 : ");
+                new ExecutionClient.CaseVerdict("b", false, "Le harnais a renvoyé faux")))
+                .thenReturn(List.of());
+        assertThatCode(() -> guard.requirePublishable(7, dto, USER)).doesNotThrowAnyException();
         verify(client, times(2)).probe(any(), any(), any(), any());
     }
 
     @Test
-    @DisplayName("Service d'exécution indisponible → 503, aucune autre question sondée")
+    @DisplayName("Diagnostic du compilateur (même au 2e cas jugé) → 400 qui nomme la question et le cas")
+    void harnaisCasse_refuse() {
+        tasks(task(3, harness("a"), harness("b")));
+        when(client.probe(any(), any(), any(), any())).thenReturn(List.of(
+                new ExecutionClient.CaseVerdict("a", false, "API absente"),
+                new ExecutionClient.CaseVerdict("b", false, BROKEN)));
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(InvalidQuizException.class)
+                .hasMessageStartingWith("Question 3, cas « b » : ")
+                .hasMessageContaining("expected ';'");
+        verify(client, times(1)).probe(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("Cas en cause sans nom (raison non rattachable) → refus au niveau de la question")
+    void casSansNom() {
+        tasks(task(1, harness("x")));
+        when(client.probe(any(), any(), any(), any()))
+                .thenReturn(List.of(new ExecutionClient.CaseVerdict(null, false, BROKEN)));
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(InvalidQuizException.class).hasMessageStartingWith("Question 1 : ");
+    }
+
+    @Test
+    @DisplayName("Service d'exécution indisponible → 503, aucune autre question sondée, verrou rendu")
     void indisponible_503() {
         tasks(task(1, harness("a")), task(2, harness("b")));
         when(client.probe(any(), any(), any(), any())).thenThrow(new CodeVerificationUnavailableException());
-        assertThatThrownBy(() -> guard.requirePublishable(7, dto)).isInstanceOf(HarnessCheckUnavailableException.class);
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(HarnessCheckUnavailableException.class);
         verify(client, times(1)).probe(any(), any(), any(), any());
+        // Verrou rendu : le nouvel essai sonde de nouveau.
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(HarnessCheckUnavailableException.class);
+        verify(client, times(2)).probe(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("Une sonde à la fois par enseignant : la seconde, concurrente, est refusée (503)")
+    void uneSondeALaFoisParEnseignant() throws Exception {
+        tasks(task(1, harness("a")));
+        CountDownLatch inProbe = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(client.probe(any(), any(), any(), any())).thenAnswer(inv -> {
+            inProbe.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return List.of();
+        });
+        AtomicReference<Throwable> first = new AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try {
+                guard.requirePublishable(7, dto, USER);
+            } catch (Throwable e) {
+                first.set(e);
+            }
+        });
+        t.start();
+        assertThat(inProbe.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(HarnessCheckUnavailableException.class);
+        // Un autre enseignant n'est pas bloqué.
+        assertThatCode(() -> {
+            release.countDown();
+            guard.requirePublishable(7, dto, "autre@test.ca");
+        }).doesNotThrowAnyException();
+        t.join(5000);
+        assertThat(first.get()).isNull();
     }
 
     @Test
     @DisplayName("Diagnostic borné")
     void diagnosticBorne() {
         String message = QuizHarnessGuard.refusal(1, "a", "x".repeat(5000)).getMessage();
-        org.assertj.core.api.Assertions.assertThat(message).endsWith("x…")
-                .hasSizeLessThan(QuizHarnessGuard.MAX_DIAGNOSTIC + 300);
+        assertThat(message).endsWith("x…").hasSizeLessThan(QuizHarnessGuard.MAX_DIAGNOSTIC + 300);
     }
 }

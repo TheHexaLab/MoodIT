@@ -1046,7 +1046,8 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         @DisplayName("Publié : questions Code avec langage et harnais, position, temps limite normalisé, poids ≥ 1")
         void publie_questionsCode() {
             QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(
-                    QuestionDTO.builder().qType("true_false").build(),
+                    QuestionDTO.builder().qType("true_false").answers(List.of(
+                            AnswerDTO.builder().content("Vrai").isCorrect(true).build())).build(),
                     coding(null, "int f;", 1500, tc("a", "return 1;", 0), tc("b", "return 2;", 3)),
                     coding(null, "int g;", null),
                     QuestionDTO.builder().qType("coding").testCases(List.of(tc("c", "x", 1))).build()))
@@ -1062,6 +1063,34 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
             assertThat(task.timeoutMs()).isEqualTo(2000);
             assertThat(task.harnesses()).containsExactly(new ExecutionClient.Harness("a", "return 1;", 1),
                     new ExecutionClient.Harness("b", "return 2;", 3));
+        }
+
+        @Test
+        @DisplayName("Sans code de départ, ou langage sans règle de blocage (SQL…) → pas sondée")
+        void sansCodeDeDepartOuLangageNonConcerne() {
+            lenient().when(languageRepository.findById(9)).thenReturn(Optional.of(language(9, "SQL")));
+            QuestionDTO sql = coding(null, "SELECT 1;", null, tc("a", "x", 1));
+            sql.setLanguage(LanguageDTO.builder().id(9).build());
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(null, "", null, tc("a", "x", 1)), coding(null, "  \n", null, tc("a", "x", 1)),
+                    coding(null, null, null, tc("a", "x", 1)), sql)).build();
+            assertThat(service.harnessProbeTasks(null, dto)).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Règles du quiz vérifiées AVANT toute sonde (taille, bonne réponse)")
+        void reglesAvantSonde() {
+            QuizDetailDTO trop = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(null, "int f;", null, tc("a", "x".repeat(QuizService.MAX_HARNESS_CHARS + 1), 1))))
+                    .build();
+            assertThatThrownBy(() -> service.harnessProbeTasks(null, trop))
+                    .isInstanceOf(InvalidQuizException.class).hasMessageContaining("50000");
+            QuizDetailDTO sansBonneReponse = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    QuestionDTO.builder().qType("true_false").answers(List.of(
+                            AnswerDTO.builder().content("Vrai").isCorrect(false).build())).build(),
+                    coding(null, "int f;", null, tc("a", "x", 1)))).build();
+            assertThatThrownBy(() -> service.harnessProbeTasks(null, sansBonneReponse))
+                    .isInstanceOf(InvalidQuizException.class).hasMessageStartingWith("Question 1 : ");
         }
 
         @Test

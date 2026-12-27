@@ -57,10 +57,11 @@ public final class HarnessProbeClassifier {
 
     /**
      * Diagnostic qui PROUVE que le harnais est cassé, ou {@code null}. {@code language} est le nom
-     * du langage de la question ; un langage ni compilé ni à mandataires ne bloque jamais.
+     * du langage de la question ; un langage ni compilé ni à mandataires ne bloque jamais, ni une
+     * question sans code de départ (l'étudiant écrit toute l'API : rien n'est prouvé).
      */
     public static String blockingDiagnostic(String language, String startCode, boolean passed, String detail) {
-        if (passed || language == null) return null;
+        if (passed || language == null || startCode == null || startCode.isBlank()) return null;
         String text = detail == null ? "" : detail;
         if (PROXIED_LANGUAGES.contains(language)) {
             return text.contains(RESERVED_NAME) ? text : null;

@@ -10,7 +10,26 @@ package com.moodit.execution_service.sandbox;
  * de l'enseignant garde les verdicts et leur message.
  */
 public class NeedsReviewException extends SandboxException {
+
+    /**
+     * Verdict d'un cas de la notation à revoir : {@code review} = n'a pas pu tourner. Tous les cas
+     * jugés, pour la sonde de publication de core (#116), qui classe chacun en une seule tâche ;
+     * la correction, elle, ne lit que le message (premier cas en cause).
+     */
+    public record CaseReview(String name, boolean review, String detail) {}
+
+    private final transient java.util.List<CaseReview> cases;
+
     public NeedsReviewException(String message) {
+        this(message, java.util.List.of());
+    }
+
+    public NeedsReviewException(String message, java.util.List<CaseReview> cases) {
         super(message);
+        this.cases = java.util.List.copyOf(cases);
+    }
+
+    public java.util.List<CaseReview> cases() {
+        return cases;
     }
 }

@@ -6,7 +6,6 @@ import com.moodit.core_service.exception.HarnessCheckUnavailableException;
 import com.moodit.core_service.exception.InvalidQuizException;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -32,43 +31,38 @@ public class QuizHarnessGuard {
         this.executionClient = executionClient;
     }
 
-    /** Lève {@link InvalidQuizException} (400) ou {@link HarnessCheckUnavailableException} (503). */
-    public void requirePublishable(Integer quizId, QuizDetailDTO dto) {
-        for (QuizService.HarnessProbeTask task : quizService.harnessProbeTasks(quizId, dto)) {
-            check(task);
+    /** Enseignants dont une sonde est en cours : une à la fois (les sondes prennent des places
+     *  du sandbox partagées avec la correction des étudiants, sans limite par utilisateur sur
+     *  le chemin interne). */
+    private final java.util.Set<String> inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * Lève {@link InvalidQuizException} (400) ou {@link HarnessCheckUnavailableException} (503).
+     * {@code user} : courriel de l'enseignant (en-tête du gateway), clé de la limite.
+     */
+    public void requirePublishable(Integer quizId, QuizDetailDTO dto, String user) {
+        List<QuizService.HarnessProbeTask> tasks = quizService.harnessProbeTasks(quizId, dto);
+        if (tasks.isEmpty()) return;
+        String key = user == null ? "" : user;
+        if (!inFlight.add(key)) throw new HarnessCheckUnavailableException();
+        try {
+            for (QuizService.HarnessProbeTask task : tasks) check(task);
+        } finally {
+            inFlight.remove(key);
         }
     }
 
     private void check(QuizService.HarnessProbeTask task) {
-        // Noms EFFECTIFS fixés une fois (« cas N » d'après la position d'origine) : un 502
-        // « a_revoir » ne rend que le premier cas en cause, et les suivants sont rejoués sans lui.
-        List<ExecutionClient.Harness> remaining = new ArrayList<>();
-        for (int i = 0; i < task.harnesses().size(); i++) {
-            ExecutionClient.Harness h = task.harnesses().get(i);
-            String name = h.name() == null || h.name().isBlank() ? "cas " + (i + 1) : h.name();
-            remaining.add(new ExecutionClient.Harness(name, h.harnessCode(), h.weight()));
+        List<ExecutionClient.CaseVerdict> verdicts;
+        try {
+            verdicts = executionClient.probe(task.language(), task.startCode(), task.harnesses(), task.timeoutMs());
+        } catch (CodeVerificationUnavailableException e) {
+            throw new HarnessCheckUnavailableException();
         }
-        while (!remaining.isEmpty()) {
-            List<ExecutionClient.CaseVerdict> verdicts;
-            try {
-                verdicts = executionClient.probe(task.language(), task.startCode(), List.copyOf(remaining),
-                        task.timeoutMs());
-            } catch (CodeVerificationUnavailableException e) {
-                throw new HarnessCheckUnavailableException();
-            }
-            boolean allCases = verdicts.size() == remaining.size();
-            for (ExecutionClient.CaseVerdict v : verdicts) {
-                String diagnostic = HarnessProbeClassifier.blockingDiagnostic(task.language(), task.startCode(),
-                        v.passed(), v.detail());
-                if (diagnostic != null) throw refusal(task.position(), v.name(), diagnostic);
-            }
-            if (allCases) return;
-            // 502 « a_revoir » d'un seul cas, non bloquant : les autres n'ont pas été vus.
-            String seen = verdicts.get(0).name();
-            if (seen == null || remaining.stream().filter(h -> h.name().equals(seen)).count() != 1) {
-                return; // cas non rattachable (nom ambigu) : rien de plus à prouver ici
-            }
-            remaining.removeIf(h -> h.name().equals(seen));
+        for (ExecutionClient.CaseVerdict v : verdicts) {
+            String diagnostic = HarnessProbeClassifier.blockingDiagnostic(task.language(), task.startCode(),
+                    v.passed(), v.detail());
+            if (diagnostic != null) throw refusal(task.position(), v.name(), diagnostic);
         }
     }
 

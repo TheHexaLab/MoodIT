@@ -551,28 +551,41 @@ public class ExecutionClient {
     public record CaseVerdict(String name, boolean passed, String detail) {}
 
     /**
+     * Durée maximale d'une sonde : elle tourne PENDANT la requête d'enregistrement, que le proxy
+     * du frontend coupe à 300 s (frontend/Dockerfile, location /api/). Au-delà, core abandonne
+     * AVANT lui — rien n'est écrit, l'enseignant réessaie —, au lieu d'un 504 suivi d'une
+     * écriture tardive (et d'un quiz en double au nouvel essai d'une création).
+     */
+    static final long PROBE_MAX_READ_MS = 240_000;
+
+    /**
      * Sonde d'une question (#116) : son CODE DE DÉPART joué contre ses harnais, par le chemin
-     * de la correction, UN essai. Rend les verdicts dans l'ordre des harnais ; un 502
-     * {@code a_revoir} (un harnais n'a pas pu tourner) rend le seul cas en cause, rattaché par
-     * le préfixe « <nom> : » de la raison ({@code name} null s'il n'est pas reconnu). Toute
-     * autre issue (indisponible, sans verdict, injoignable) lève
-     * {@link CodeVerificationUnavailableException} : rien n'est su de la question.
+     * de la correction, UN essai, en {@link #PROBE_MAX_READ_MS} au plus. Rend les verdicts dans
+     * l'ordre des harnais. Un 502 {@code a_revoir} (un harnais n'a pas pu tourner) rend chaque
+     * cas jugé ({@code cases}), ou, d'un execution-service antérieur, le seul cas en cause
+     * rattaché par le préfixe « <nom> : » de la raison ({@code name} null s'il n'est pas
+     * reconnu). Un 502 {@code sans_verdict} ne prouve rien : liste vide. Toute autre issue
+     * (indisponible, saturé, injoignable, délai) lève {@link CodeVerificationUnavailableException}.
      */
     public List<CaseVerdict> probe(String language, String startCode, List<Harness> harnesses,
             Integer timeoutMs) {
         Integer timeout = boundedTimeout(timeoutMs);
         Map<String, Object> body = requestBody(language, startCode, harnesses, timeout, startCode);
-        long readTimeout = readTimeoutMs(language, workUnits(language, harnesses.size()), timeout);
+        long readTimeout = Math.min(PROBE_MAX_READ_MS,
+                readTimeoutMs(language, workUnits(language, harnesses.size()), timeout));
         try {
             Verdict[] verdicts = post(body, readTimeout);
             if (verdicts == null) throw new CodeVerificationUnavailableException();
             return Arrays.stream(verdicts).map(v -> new CaseVerdict(v.name(), v.passed(), v.detail())).toList();
         } catch (RestClientException e) {
+            if (noVerdict(e)) return List.of();
             String review = reviewReason(e);
             if (review == null) {
                 log.warn("Sonde des harnais (langage {}) sans réponse : {}", language, e.getMessage());
                 throw new CodeVerificationUnavailableException();
             }
+            List<CaseVerdict> cases = reviewCases(e);
+            if (!cases.isEmpty()) return cases;
             List<String> names = requestNames(body);
             List<Integer> matches = new java.util.ArrayList<>();
             for (int i = 0; i < names.size(); i++) {
@@ -581,6 +594,20 @@ public class ExecutionClient {
             if (matches.size() != 1) return List.of(new CaseVerdict(null, false, review));
             String name = names.get(matches.get(0));
             return List.of(new CaseVerdict(name, false, review.substring(name.length() + 3)));
+        }
+    }
+
+    /** Cas jugés d'un 502 {@code a_revoir} (propriété {@code cases}), vide si absente. */
+    private static List<CaseVerdict> reviewCases(RestClientException e) {
+        try {
+            JsonNode cases = JSON.readTree(((HttpServerErrorException) e).getResponseBodyAsString()).path("cases");
+            List<CaseVerdict> out = new java.util.ArrayList<>();
+            for (JsonNode c : cases) {
+                out.add(new CaseVerdict(c.path("name").asText(null), false, c.path("detail").asText("")));
+            }
+            return out;
+        } catch (JsonProcessingException | RuntimeException unreadable) {
+            return List.of();
         }
     }
 

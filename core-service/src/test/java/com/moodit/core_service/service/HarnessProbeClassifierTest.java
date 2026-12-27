@@ -33,6 +33,17 @@ class HarnessProbeClassifierTest {
     }
 
     @Test
+    @DisplayName("Sans code de départ → ne bloque jamais (l'étudiant écrit toute l'API)")
+    void sansCodeDeDepart_neBloquePas() {
+        String detail = PREFIX + "noteur.c:3:1: error: unknown type name ‘Point’";
+        assertThat(blocking("C", "", detail)).isNull();
+        assertThat(blocking("C", "  \n", detail)).isNull();
+        assertThat(blocking("C", null, detail)).isNull();
+        assertThat(blocking("Python", "", "Nom réservé : « print »")).isNull();
+        assertThat(blocking("C", "int f;", detail)).isNotNull();
+    }
+
+    @Test
     @DisplayName("Réussi, harnais qui a tourné, langage non concerné → ne bloque pas")
     void sansPreuve_neBloquePas() {
         assertThat(HarnessProbeClassifier.blockingDiagnostic("C", "", true, PREFIX + "x: error")).isNull();

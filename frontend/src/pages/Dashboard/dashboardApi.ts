@@ -464,15 +464,16 @@ export async function runCode(input: RunCodeInput): Promise<RunResult> {
 // réutilise ceux qu'il connaît (mise à jour) et ignore les ids temporaires négatifs de l'éditeur.
 // Les harnais de code partent avec leur question et sont enregistrés (table Test_Case).
 
-/**
- * Refus métier d'un enregistrement de quiz (400, texte brut en français de core ; 413, corps
- * trop gros pour le gateway) → `QuizSaveRejectedError` ; `null` sinon. Un corps JSON est une erreur générique de Spring
- * (anglais, technique) et un corps vide ou illisible ne dit rien : l'éditeur garde alors son
- * message générique.
- */
 /** En-tête du 503 de core quand les harnais d'un quiz publié n'ont pas pu être vérifiés (#116). */
 const HARNESS_CHECK_HEADER = 'X-Harness-Check';
 
+/**
+ * Refus métier d'un enregistrement de quiz (400, texte brut en français de core ; 413, corps
+ * trop gros pour le gateway ; 503 marqué de core, harnais non vérifiables) →
+ * `QuizSaveRejectedError` ; `null` sinon. Un corps JSON est une erreur générique de Spring
+ * (anglais, technique) et un corps vide ou illisible ne dit rien : l'éditeur garde alors son
+ * message générique.
+ */
 async function quizSaveRejection(res: Response): Promise<QuizSaveRejectedError | null> {
   // 413 : le quiz entier dépasse la limite de corps du gateway — « Réessayez » renverrait le
   // même quiz, refusé à chaque fois.

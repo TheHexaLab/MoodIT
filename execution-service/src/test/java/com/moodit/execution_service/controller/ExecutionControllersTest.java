@@ -138,7 +138,20 @@ class ExecutionControllersTest {
                         .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
                 .andExpect(status().isBadGateway())
                 .andExpect(jsonPath("$.detail").value("cas 1 : API absente"))
-                .andExpect(jsonPath("$.cause").value("a_revoir"));
+                .andExpect(jsonPath("$.cause").value("a_revoir"))
+                .andExpect(jsonPath("$.cases").doesNotExist());
+
+        org.mockito.Mockito.doThrow(new com.moodit.execution_service.sandbox.NeedsReviewException(
+                "cas 1 : API absente", List.of(
+                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 1", true, "API absente"),
+                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 2", false, "faux"))))
+                .when(service).evaluate(any());
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.cases[0].name").value("cas 1"))
+                .andExpect(jsonPath("$.cases[0].review").value(true))
+                .andExpect(jsonPath("$.cases[1].detail").value("faux"));
     }
 
     @Test

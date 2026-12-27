@@ -77,6 +77,11 @@ public class GlobalExceptionHandler {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_GATEWAY,
                 e.getMessage());
         problem.setProperty(CAUSE, NEEDS_REVIEW);
+        // Chaque cas jugé (nom, à revoir, détail) : la sonde de publication de core les classe
+        // tous en une tâche, au lieu de rejouer le reste après chaque premier cas en cause.
+        if (!e.cases().isEmpty()) {
+            problem.setProperty("cases", e.cases());
+        }
         return problem;
     }
 

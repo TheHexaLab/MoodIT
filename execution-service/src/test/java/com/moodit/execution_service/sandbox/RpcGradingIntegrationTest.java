@@ -4219,6 +4219,15 @@ class RpcGradingIntegrationTest {
                                 + "int distance(int a, int b) { y1 = a; return y1 - b; }\n", false),
                 new Differential("C", "return distance(3, 4) == 7;",
                         "int y1 = 0;\nint distance(int a, int b) { y1 = a; return y1 + b; }\n", true),
+                // Mots-clés GNU et `<` d'initialiseur : jamais lus comme des noms à renommer.
+                new Differential("C", "return cube(3) == 27;",
+                        "int pow(int b, int e) { int r = 1; while (e-- > 0) r *= b; return r; }\n"
+                                + "__attribute__((unused)) static int helper(void) { return 0; }\n"
+                                + "typeof(int) compteur = 0;\n"
+                                + "int cube(int n) { return pow(n, 2); }\n", false),
+                new Differential("C++", "return distance(3, 4) == 7;",
+                        "const int a = 1, b = 2; bool flag = a < b; int y1 = 0;\n"
+                                + "int distance(int x, int z) { y1 = x; return x * z; }\n", false),
                 new Differential("C++", "return distance(3, 4) == 7;",
                         "static double y1[2];\nint distance(int a, int b) { y1[0] = a; return a * b; }\n", false),
                 new Differential("C++", "return distance(-3, 4) == 7;",

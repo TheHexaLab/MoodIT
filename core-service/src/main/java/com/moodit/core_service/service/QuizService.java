@@ -317,6 +317,17 @@ public class QuizService {
                         if (question.getId() != null) published.put(question.getId(), question);
                     }));
         }
+        // Règles du quiz D'ABORD, sans rien écrire : un refus précis (taille d'un harnais, choix
+        // sans bonne réponse…) ne doit ni attendre une sonde, ni être masqué par son échec.
+        for (int i = 0; i < dto.getQuestions().size(); i++) {
+            QuestionDTO qd = dto.getQuestions().get(i);
+            requireExecutableSizes(qd, i);
+            Question check = new Question();
+            check.setQType(resolveQType(qd));
+            check.setAnswers(buildAnswers(qd.getAnswers(), check));
+            requireCorrectOption(check, i);
+            requireValidOrderingItems(check, qd.getDragItems(), i);
+        }
         List<HarnessProbeTask> tasks = new ArrayList<>();
         int position = 0;
         for (QuestionDTO qd : dto.getQuestions()) {
@@ -325,6 +336,12 @@ public class QuizService {
             Language language = resolveLanguage(qd);
             List<TestCaseDTO> cases = qd.getTestCases() == null ? List.of() : qd.getTestCases();
             if (language == null || cases.isEmpty()) continue;
+            // Seuls ces langages ont une règle de blocage ; sans code de départ, rien ne prouve
+            // qu'un harnais est faux (l'étudiant écrit toute l'API) — comme le script de
+            // déploiement, ni l'un ni l'autre n'est sondé.
+            if (!HarnessProbeClassifier.COMPILED_LANGUAGES.contains(language.getName())
+                    && !HarnessProbeClassifier.PROXIED_LANGUAGES.contains(language.getName())) continue;
+            if (qd.getStartCode() == null || qd.getStartCode().isBlank()) continue;
             Question before = qd.getId() == null ? null : published.get(qd.getId());
             if (before != null && unchangedForProbe(before, language, qd)) continue;
             List<ExecutionClient.Harness> harnesses = cases.stream()

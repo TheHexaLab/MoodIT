@@ -521,16 +521,21 @@ public class DockerEvaluator {
         // diagnostic du premier cas concerné. Une falsification (canaris incohérents) l'emporte.
         if (internal && !canariesInconsistent && root.path("a_revoir").asBoolean(false)) {
             String reason = null;
+            java.util.List<NeedsReviewException.CaseReview> reviewed = new java.util.ArrayList<>();
             for (JsonNode result : root.path("results")) {
-                if (result.path("a_revoir").asBoolean(false)) {
-                    reason = result.path("name").asString("") + " : "
-                            + result.path("detail").asString("");
-                    break;
+                boolean review = result.path("a_revoir").asBoolean(false);
+                String detail = result.path("detail").asString("");
+                // Verdict « réussi » jamais transmis ici : la tentative n'est pas notée, et la
+                // sonde de publication ne lit que les cas qui n'ont pas pu tourner.
+                reviewed.add(new NeedsReviewException.CaseReview(result.path("name").asString(""), review,
+                        truncateReason(detail)));
+                if (review && reason == null) {
+                    reason = result.path("name").asString("") + " : " + detail;
                 }
             }
             log.warn("Notation compilée à revoir par l'enseignant : {}", truncate(reason));
             throw new NeedsReviewException(reason == null
-                    ? "Un harnais n'a pas pu être exécuté" : truncateReason(reason));
+                    ? "Un harnais n'a pas pu être exécuté" : truncateReason(reason), reviewed);
         }
 
         // Défense en PROFONDEUR : le superviseur neutralise déjà les verdicts quand les canaris
