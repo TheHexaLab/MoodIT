@@ -435,8 +435,13 @@ public class ExecutionClient {
     /** Un harnais à exécuter (nom + code + poids). */
     public record Harness(String name, String harnessCode, int weight) {}
 
-    /** Verdict renvoyé par execution-service (on n'exploite que {@code passed} + l'ordre). */
-    private record Verdict(String name, int weight, boolean passed, String detail) {}
+    /**
+     * Verdict renvoyé par execution-service : {@code passed}, l'ordre, et la raison d'un échec
+     * pour l'étudiant (#116). {@code detail} (diagnostic brut, peut citer le harnais) ne sert
+     * qu'à la sonde de publication, montrée à l'enseignant.
+     */
+    private record Verdict(String name, int weight, boolean passed, String detail, String reason,
+            String reasonDetail) {}
 
     /** Surcharge sans temps limite (défaut du sandbox). */
     public List<Boolean> evaluate(String language, String code, List<Harness> harnesses) {
@@ -462,6 +467,16 @@ public class ExecutionClient {
      */
     public List<Boolean> evaluate(String language, String code, List<Harness> harnesses, Integer timeoutMs,
             String startCode) {
+        List<CodeVerdict> verdicts = grade(language, code, harnesses, timeoutMs, startCode);
+        return verdicts == null ? null : verdicts.stream().map(CodeVerdict::passed).toList();
+    }
+
+    /**
+     * Comme {@link #evaluate(String, String, List, Integer, String)}, avec la raison de chaque
+     * échec, montrée à l'étudiant (#116). Utilisé par la correction.
+     */
+    public List<CodeVerdict> grade(String language, String code, List<Harness> harnesses, Integer timeoutMs,
+            String startCode) {
         // Défense en profondeur : la valeur vient de la BD (normalisée à l'écriture par
         // QuizService), mais une ligne aberrante ne doit ni gonfler le budget de lecture ni
         // atteindre execution-service telle quelle.
@@ -476,7 +491,8 @@ public class ExecutionClient {
             try {
                 Verdict[] verdicts = post(body, readTimeout);
                 if (verdicts == null) return null;
-                return Arrays.stream(verdicts).map(Verdict::passed).toList();
+                return Arrays.stream(verdicts)
+                        .map(v -> new CodeVerdict(v.passed(), v.reason(), v.reasonDetail())).toList();
             } catch (RestClientException e) {
                 long remainingMs = Duration.ofNanos(retryDeadline - System.nanoTime()).toMillis();
                 String review = reviewReason(e);
@@ -484,7 +500,7 @@ public class ExecutionClient {
                     // Un harnais n'a pas pu tourner sans faute avérée du code soumis (#116) :
                     // ni une note ni une panne, la tentative va à l'enseignant.
                     log.warn("Exécution du code (langage {}) à revoir : {}", language, review);
-                    throw new CodeVerificationNeedsReviewException(review);
+                    throw new CodeVerificationNeedsReviewException(review, reviewCaseReasons(e));
                 }
                 if (noVerdict(e)) {
                     // Le conteneur a TOURNÉ sans rendre de verdict : échec compté par étudiant
@@ -597,6 +613,23 @@ public class ExecutionClient {
      */
     long probeServerBudgetMs(String language, int harnessCount, Integer timeoutMs) {
         return readTimeoutMs(language, workUnits(language, harnessCount), boundedTimeout(timeoutMs));
+    }
+
+    /**
+     * Raison de chaque cas d'un 502 {@code a_revoir} (propriété {@code cases}, champ
+     * {@code reason}, null pour un cas réussi), vide si absente ou illisible.
+     */
+    private static List<String> reviewCaseReasons(RestClientException e) {
+        try {
+            JsonNode cases = JSON.readTree(((HttpServerErrorException) e).getResponseBodyAsString()).path("cases");
+            List<String> out = new java.util.ArrayList<>();
+            for (JsonNode c : cases) {
+                out.add(c.path("reason").isTextual() ? c.path("reason").asText() : null);
+            }
+            return out;
+        } catch (JsonProcessingException | RuntimeException unreadable) {
+            return List.of();
+        }
     }
 
     /** Cas jugés d'un 502 {@code a_revoir} (propriété {@code cases}), vide si absente. */

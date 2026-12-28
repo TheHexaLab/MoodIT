@@ -642,6 +642,38 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
     expect(screen.queryByText('Refaire le quiz')).toBeNull();
   });
 
+  it('dit quelles questions attendent l’enseignant, par leur numéro', async () => {
+    renderView({
+      quiz: makeQuiz({ allowRetry: false }),
+      attempts: [
+        { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review', reviewQuestionIds: [2] },
+      ],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "Question en attente de l'enseignant : 2. Les autres questions sont corrigées automatiquement."
+        )
+      ).toBeTruthy()
+    );
+  });
+
+  it('plusieurs questions en attente : liste « 1 et 3 »', async () => {
+    renderView({
+      quiz: makeQuiz({ allowRetry: false }),
+      attempts: [
+        { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review', reviewQuestionIds: [3, 1] },
+      ],
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          "Questions en attente de l'enseignant : 1 et 3. Les autres questions sont corrigées automatiquement."
+        )
+      ).toBeTruthy()
+    );
+  });
+
   it('garde la barre des tentatives sous le message : l’étudiant revient à ses autres tentatives', async () => {
     const graded: QuizResult = {
       earned: 2,

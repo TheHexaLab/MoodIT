@@ -200,6 +200,14 @@ const QuizView: React.FC<QuizViewProps> = ({
   // « Réessayer » rouvre la DERNIÈRE tentative — la puce demandée y aurait pris le focus.
   if (attempt.loadError && chipFocus != null) setChipFocus(null);
   const awaitingReviewShown = attempt.phase === 'summary' && attempt.awaitingReview;
+  // Numéros (1-based) des questions qui attendent l'enseignant dans la tentative affichée (#116).
+  const reviewIds =
+    attempt.attempts.find((a) => a.id === attempt.currentAttemptId)?.reviewQuestionIds ?? [];
+  const reviewNumbers = questions
+    .map((q, i) => (reviewIds.includes(q.id) ? i + 1 : null))
+    .filter((n): n is number => n !== null);
+  const reviewQuestionsText =
+    reviewNumbers.length > 0 ? t.awaitingReviewQuestions(reviewNumbers) : null;
 
   // Relance de l'enseignant aboutie sur la tentative AFFICHÉE (même id, message d'attente →
   // résumé) : la barre du message d'attente est démontée, celle du résumé montée. Sans rien de
@@ -233,7 +241,7 @@ const QuizView: React.FC<QuizViewProps> = ({
           n'est pas lu par la plupart des lecteurs d'écran ; seul le texte change ici. */}
       <p className={styles.visuallyHidden} aria-live="polite">
         {awaitingReviewShown
-          ? `${t.awaitingReviewTitle}. ${t.awaitingReview}`
+          ? `${t.awaitingReviewTitle}. ${t.awaitingReview}${reviewQuestionsText ? ` ${reviewQuestionsText}` : ''}`
           : reviewGradedNotice
             ? t.reviewGraded
             : ''}
@@ -340,6 +348,7 @@ const QuizView: React.FC<QuizViewProps> = ({
               <strong>{t.awaitingReviewTitle}</strong>
             </p>
             <p>{t.awaitingReview}</p>
+            {reviewQuestionsText && <p>{reviewQuestionsText}</p>}
           </div>
           <AttemptBar
             attempts={attempt.attempts}

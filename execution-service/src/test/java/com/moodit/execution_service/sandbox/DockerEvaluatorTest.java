@@ -1,6 +1,7 @@
 package com.moodit.execution_service.sandbox;
 
 import com.moodit.execution_service.dto.TestCaseInput;
+import com.moodit.execution_service.dto.FailureReason;
 import com.moodit.execution_service.dto.TestResult;
 import org.junit.jupiter.api.Test;
 
@@ -54,7 +55,8 @@ class DockerEvaluatorTest {
         List<TestResult> results = evaluator.evaluate("Go", "code", TWO_CASES, null);
         assertThat(results).containsExactly(
                 new TestResult("premier", 2, true, null),
-                new TestResult("second", 3, false, "attendu 12"));
+                // Superviseur sans raison (autre version) : raison générique, jamais le détail.
+                new TestResult("second", 3, false, "attendu 12", FailureReason.FAILED, null));
     }
 
     @Test
@@ -156,6 +158,56 @@ class DockerEvaluatorTest {
                 DockerEvaluator.PUBLIC_WALL_MS);
         assertThat(r.get(0).passed()).isTrue();
         assertThat(r.get(1).detail()).contains("API de l'énoncé");
+    }
+
+    @Test
+    void student_reason_comes_from_the_supervisor_and_is_filtered() {
+        // #116 : la raison montrée à l'étudiant est un code connu ; le texte ne passe que pour une
+        // erreur de compilation du code seul. Une valeur inconnue devient la raison générique.
+        supervisorReturns("""
+                {"v":1,"results":[
+                  {"index":0,"passed":false,"detail":"Échec de compilation :\\nseul.go:3","raison":"compile_error",
+                   "raison_detail":"seul.go:3","ms":1},
+                  {"index":1,"passed":false,"detail":"[MOODIT] harnais: attendu 42","raison":"crash",
+                   "raison_detail":"attendu 42","ms":1}
+                ],"events":[],"canaries":"ok","incomplet":false,"a_revoir":false}
+                """);
+        List<TestResult> r = evaluator.evaluate("Go", "code", TWO_CASES, null);
+        assertThat(r.get(0).reason()).isEqualTo(FailureReason.COMPILE_ERROR);
+        assertThat(r.get(0).reasonDetail()).isEqualTo("seul.go:3");
+        assertThat(r.get(1).reason()).isEqualTo(FailureReason.CRASH);
+        assertThat(r.get(1).reasonDetail()).isNull();
+
+        supervisorReturns("""
+                {"v":1,"results":[{"index":0,"passed":true,"ms":1},
+                  {"index":1,"passed":false,"raison":"platform","ms":1}],
+                 "events":[],"canaries":"ok","incomplet":false,"a_revoir":false}
+                """);
+        r = evaluator.evaluate("Go", "code", TWO_CASES, null);
+        assertThat(r.get(0).reason()).isNull();
+        assertThat(r.get(1).reason()).isEqualTo(FailureReason.FAILED);
+
+        // Falsification : la raison le dit, sur chaque cas.
+        supervisorReturns("""
+                {"v":1,"results":[{"index":0,"passed":true,"raison":"tampering","ms":1},
+                  {"index":1,"passed":false,"raison":"tampering","ms":1}],
+                 "events":[],"canaries":"incoherents","incomplet":false,"a_revoir":false}
+                """);
+        assertThat(evaluator.evaluate("Go", "code", TWO_CASES, null))
+                .extracting(TestResult::reason).containsOnly(FailureReason.TAMPERING);
+
+        // À revoir : chaque cas porte sa raison, pour le quiz formatif que core note 0.
+        supervisorReturns("""
+                {"v":1,"results":[
+                  {"index":0,"passed":true,"a_revoir":false,"ms":1},
+                  {"index":1,"name":"b","passed":false,"a_revoir":true,"raison":"time_limit",
+                   "detail":"Temps limite","ms":1}
+                ],"events":[],"canaries":"ok","incomplet":false,"a_revoir":true}
+                """);
+        assertThatThrownBy(() -> evaluator.evaluate("Go", "code", TWO_CASES, null))
+                .isInstanceOfSatisfying(NeedsReviewException.class, e -> assertThat(e.cases())
+                        .extracting(NeedsReviewException.CaseReview::reason)
+                        .containsExactly(null, FailureReason.TIME_LIMIT));
     }
 
     @Test

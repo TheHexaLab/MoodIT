@@ -643,15 +643,15 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             quiz.getQuestions().add(addedQ);
             attempt.setRegrade(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), any(), any()))
-                    .thenReturn(List.of(true, true));
+            when(executionClient.grade(eq("python"), eq("print(1)"), any(), any(), any()))
+                    .thenReturn(verdictsOf(true, true));
 
             service.gradeAttempt(ATTEMPT_ID);
 
             // Seule la question soumise part à l'exécution ; la question ajoutée, sans Submission donc
             // sans code (hasCode), n'en lance aucune.
-            verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
-            verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
+            verify(executionClient, times(1)).grade(any(), any(), any(), any(), any());
+            verify(executionClient, never()).grade(eq("java"), any(), any(), any(), any());
             assertThat(attempt.getStatus()).isEqualTo("done");
             assertThat(attempt.isRegrade()).isFalse();
         }
@@ -667,14 +667,14 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             TestCase tcTurned = testCase(turnedQ, 41, "cas ajouté", 1);
             attempt.setRegrade(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), any(), any()))
-                    .thenReturn(List.of(true, true));
+            when(executionClient.grade(eq("python"), eq("print(1)"), any(), any(), any()))
+                    .thenReturn(verdictsOf(true, true));
 
             service.gradeAttempt(ATTEMPT_ID);
 
             // Aucun conteneur pour un code jamais écrit : seule la question 20 est exécutée.
-            verify(executionClient, times(1)).evaluate(any(), any(), any(), any(), any());
-            verify(executionClient, never()).evaluate(eq("java"), any(), any(), any(), any());
+            verify(executionClient, times(1)).grade(any(), any(), any(), any(), any());
+            verify(executionClient, never()).grade(eq("java"), any(), any(), any(), any());
             ArgumentCaptor<SubmissionTestCase> verdicts = ArgumentCaptor.forClass(SubmissionTestCase.class);
             verify(submissionTestCaseRepository, times(3)).save(verdicts.capture());
             SubmissionTestCase turnedVerdict = verdicts.getAllValues().stream()
@@ -740,14 +740,14 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             // Le code de départ aussi (#22) : il dit à execution-service quel nom l'énoncé impose.
             codeQ.setStartCode("def sum(l):\n    pass");
             // Harnais triés par id (31 puis 32) → verdicts alignés sur cet ordre.
-            when(executionClient.evaluate(eq("python"), eq("print(1)"), any(), eq(30_000),
-                    eq("def sum(l):\n    pass"))).thenReturn(List.of(true, false));
+            when(executionClient.grade(eq("python"), eq("print(1)"), any(), eq(30_000),
+                    eq("def sum(l):\n    pass"))).thenReturn(verdictsOf(true, false));
 
             service.gradeAttempt(ATTEMPT_ID);
 
             ArgumentCaptor<List<ExecutionClient.Harness>> harnesses = ArgumentCaptor.forClass(List.class);
             // Une seule question exécutée : celle sans harnais et la question à choix sont ignorées.
-            verify(executionClient, times(1)).evaluate(eq("python"), eq("print(1)"), harnesses.capture(), eq(30_000),
+            verify(executionClient, times(1)).grade(eq("python"), eq("print(1)"), harnesses.capture(), eq(30_000),
                     eq("def sum(l):\n    pass"));
             assertThat(harnesses.getValue()).containsExactly(
                     new ExecutionClient.Harness("cas A", "assert cas A", 2),
@@ -774,11 +774,11 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void sansLangage_langageNull() {
             codeQ.setLanguage(null);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true, true));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true, true));
 
             service.gradeAttempt(ATTEMPT_ID);
 
-            verify(executionClient).evaluate(eq(null), eq("print(1)"), any(), any(), any());
+            verify(executionClient).grade(eq(null), eq("print(1)"), any(), any(), any());
             verify(realtimePublisher).quizAttemptGraded(3L, 4L, ATTEMPT_ID);
         }
 
@@ -786,7 +786,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Correction interrompue par l'arrêt de core → tentative LAISSÉE pending (reprise au démarrage)")
         void interruptedGrading_leavesPending() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+            when(executionClient.grade(any(), any(), any(), any(), any()))
                     .thenThrow(new com.moodit.core_service.exception.GradingInterruptedException());
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -804,7 +804,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Sandbox indisponible (null) → pending SUPPRIMÉ et push quiz:attempt-failed")
         void sandboxIndisponible_supprimeEtNotifie() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -824,7 +824,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             attempt.setRegrade(true);
             quiz.setAllowRetry(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -838,7 +838,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Push quiz:attempt-failed en échec → tentative supprimée quand même, aucune exception ne sort")
         void failedPushAfterDeletion_swallowed() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             doThrow(new IllegalStateException("session saturée"))
                     .when(realtimePublisher).quizAttemptFailed(anyLong(), anyLong(), anyLong(), any());
@@ -872,7 +872,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void successfulRegrade_clearsRegradeFlag() {
             attempt.setRegrade(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true, false));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true, false));
 
             service.gradeAttempt(ATTEMPT_ID);
 
@@ -927,7 +927,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Nombre de verdicts incohérent → traité comme une indisponibilité (suppression)")
         void verdictsIncoherents_supprime() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true));
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -940,7 +940,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Erreur inattendue pendant l'exécution → pending supprimé quand même")
         void erreurInattendue_supprime() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenThrow(new IllegalStateException("boom"));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenThrow(new IllegalStateException("boom"));
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -955,7 +955,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(attemptRepository.findById(ATTEMPT_ID))
                     .thenReturn(Optional.of(attempt))
                     .thenThrow(new IllegalStateException("BD indisponible"));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -970,7 +970,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(attemptRepository.findById(ATTEMPT_ID))
                     .thenReturn(Optional.of(attempt))   // contexte
                     .thenReturn(Optional.empty());      // finalisation, puis lookup de l'échec
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true, true));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true, true));
 
             service.gradeAttempt(ATTEMPT_ID);
 
@@ -997,9 +997,9 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Finalisée par une autre passe pendant l'exécution → aucune écriture, aucun push, pas de suppression")
         void finalizedByOtherPass_ignored() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenAnswer(inv -> {
                 attempt.setStatus("done"); // l'autre passe a committé pendant le sandbox
-                return List.of(true, true);
+                return verdictsOf(true, true);
             });
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -1014,7 +1014,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void failureAfterOtherPassFinalized_nothingDeleted() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             // Clé (submission, test_case) déjà écrite par l'autre passe.
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true, true));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true, true));
             when(submissionTestCaseRepository.save(any()))
                     .thenThrow(new DataIntegrityViolationException("pk"));
             // Relue sous verrou : l'autre passe l'a finalisée.
@@ -1031,7 +1031,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Push WS en échec après correction → la tentative corrigée n'est PAS supprimée")
         void pushEchoue_tentativeConservee() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true, true));
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true, true));
             doThrow(new IllegalStateException("WS fermé"))
                     .when(realtimePublisher).quizAttemptGraded(3L, 4L, ATTEMPT_ID);
 
@@ -1062,7 +1062,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
 
         private void failsWithoutVerdict() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+            when(executionClient.grade(any(), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNoVerdictException());
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
         }
@@ -1136,7 +1136,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Harnais qui n'a pas pu tourner → à revoir TOUT DE SUITE, avec la raison, sans compter")
         void needsReview_keptImmediatelyWithReason() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+            when(executionClient.grade(any(), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNeedsReviewException("cas 1 : API absente"));
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
@@ -1169,9 +1169,9 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
                 v.getSubmission().getTestCaseResults().add(v);
                 return v;
             });
-            when(executionClient.evaluate(eq("python"), any(), any(), any(), any()))
-                    .thenReturn(List.of(true, false));
-            when(executionClient.evaluate(eq("go"), any(), any(), any(), any()))
+            when(executionClient.grade(eq("python"), any(), any(), any(), any()))
+                    .thenReturn(verdictsOf(true, false));
+            when(executionClient.grade(eq("go"), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNeedsReviewException("cas C : API absente"));
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
@@ -1214,7 +1214,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
                 v.getSubmission().getTestCaseResults().add(v);
                 return v;
             });
-            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+            when(executionClient.grade(any(), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNeedsReviewException("cas A : API absente"));
 
             service.gradeAttempt(ATTEMPT_ID);
@@ -1234,7 +1234,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Raison très longue → bornée à la colonne review_reason")
         void needsReview_reasonIsBounded() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any()))
+            when(executionClient.grade(any(), any(), any(), any(), any()))
                     .thenThrow(new CodeVerificationNeedsReviewException("x".repeat(3000)));
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
 
@@ -1259,7 +1259,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         @DisplayName("Sandbox INDISPONIBLE sous le plafond → supprimée, rien n'est compté")
         void unavailable_notCounted() {
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failures(2)));
@@ -1278,7 +1278,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             assertThat(quiz.getAllowRetry()).isFalse();
             assertThat(attempt.isRegrade()).isFalse();
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failures(3)));
@@ -1296,7 +1296,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         void capReached_withRetry_outageDeletes() {
             quiz.setAllowRetry(true);
             when(attemptRepository.findById(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
-            when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+            when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failures(3)));
@@ -1699,5 +1699,12 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
         assertThat(stats.averageScorePercent()).isNull();
         assertThat(stats.gradedAttemptCount()).isZero();
         assertThat(stats.studentCount()).isZero();
+    }
+
+    /** Verdicts d'exécution (réussi ou « faux »), dans l'ordre des harnais. */
+    private static java.util.List<CodeVerdict> verdictsOf(boolean... passed) {
+        java.util.List<CodeVerdict> out = new java.util.ArrayList<>();
+        for (boolean p : passed) out.add(CodeVerdict.of(p));
+        return out;
     }
 }

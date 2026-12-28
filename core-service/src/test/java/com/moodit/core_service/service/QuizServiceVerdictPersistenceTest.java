@@ -72,6 +72,7 @@ class QuizServiceVerdictPersistenceTest {
   private Integer graded1;
   private Integer graded2;
   private Integer blocked;
+  private Integer blockedQuestion;
 
   private void inTx(Runnable work) {
     new TransactionTemplate(transactionManager).executeWithoutResult(status -> work.run());
@@ -109,9 +110,9 @@ class QuizServiceVerdictPersistenceTest {
             mock(com.moodit.core_service.repository.GradingFailureRepository.class));
 
     inTx(this::seed);
-    when(executionClient.evaluate(eq("Python"), any(), any(), any(), any()))
-        .thenReturn(List.of(true, false));
-    when(executionClient.evaluate(eq("Go"), any(), any(), any(), any()))
+    when(executionClient.grade(eq("Python"), any(), any(), any(), any()))
+        .thenReturn(verdictsOf(true, false));
+    when(executionClient.grade(eq("Go"), any(), any(), any(), any()))
         .thenThrow(new CodeVerificationNeedsReviewException("cas c : API absente"));
   }
 
@@ -144,6 +145,7 @@ class QuizServiceVerdictPersistenceTest {
     graded2 = testCase(first, "b").getId();
     Question second = codeQuestion(quiz, code, go, 1);
     blocked = testCase(second, "c").getId();
+    blockedQuestion = second.getId();
 
     User student = new User();
     student.setUsername("etu");
@@ -172,8 +174,12 @@ class QuizServiceVerdictPersistenceTest {
     assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
     // Pendant la revue, l'étudiant voit sa tentative sans note.
     // (Service hors proxy Spring : la transaction de lecture est ouverte ici.)
+    // Il voit aussi QUELLE question attend l'enseignant (#116) : la seule bloquée.
     inTx(() -> assertThat(quizService.getMyAttempts(quizId, "etu@test.ca"))
-        .singleElement().satisfies(a -> assertThat(a.getEarned()).isNull()));
+        .singleElement().satisfies(a -> {
+          assertThat(a.getEarned()).isNull();
+          assertThat(a.getReviewQuestionIds()).containsExactly(blockedQuestion);
+        }));
     assertThat(review.getReviewReason()).isEqualTo("Question 2 — cas c : API absente");
     assertThat(verdicts()).containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false));
 
@@ -182,6 +188,12 @@ class QuizServiceVerdictPersistenceTest {
     assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
     assertThat(verdicts())
         .containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false, blocked, true));
+    // Raisons gardées en base pour l'étudiant (#116, V10) : celle d'execution-service pour le cas
+    // faux corrigé automatiquement, aucune pour un cas réussi.
+    assertThat(reasons()).containsEntry(graded2, CodeVerdict.FAILED).containsEntry(graded1, null)
+        .containsEntry(blocked, null);
+    inTx(() -> assertThat(quizService.getMyAttempts(quizId, "etu@test.ca"))
+        .singleElement().satisfies(a -> assertThat(a.getReviewQuestionIds()).isNull()));
     // Score relu en base : 1 cas sur 2 de la question 1 (2/4) + la question notée à la main (4/4).
     inTx(() -> assertThat(quizService.getAttemptResult(attemptId, "etu@test.ca").getEarned())
         .isEqualTo(6.0));
@@ -207,6 +219,41 @@ class QuizServiceVerdictPersistenceTest {
     assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
     assertThat(verdicts())
         .containsExactlyInAnyOrderEntriesOf(Map.of(graded1, true, graded2, false, blocked, false));
+    // Raison montrée à l'étudiant : la question n'a pas pu être corrigée automatiquement.
+    assertThat(reasons()).containsEntry(blocked, CodeVerdict.NOT_GRADED);
+  }
+
+  @Test
+  @DisplayName("Quiz formatif : un temps limite dépassé est dit à l'étudiant, relu depuis la base")
+  void formative_quiz_time_limit_reason_reaches_the_student() {
+    inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));
+    when(executionClient.grade(eq("Go"), any(), any(), any(), any()))
+        .thenThrow(new CodeVerificationNeedsReviewException("cas c : temps limite",
+            java.util.List.of(CodeVerdict.TIME_LIMIT)));
+
+    quizService.gradeAttempt(attemptId);
+    assertThat(reasons()).containsEntry(blocked, CodeVerdict.TIME_LIMIT);
+    inTx(() -> assertThat(quizService.getAttemptResult(attemptId, "etu@test.ca").getQuestions())
+        .filteredOn(q -> blockedQuestion.equals(q.getQuestionId()))
+        .singleElement()
+        .satisfies(q -> assertThat(q.getTests()).containsExactly(
+            new com.moodit.core_service.dto.CodingTestResultDTO("c", false, 1, CodeVerdict.TIME_LIMIT, null))));
+  }
+
+  @Test
+  @DisplayName("Notation manuelle : un cas non réussi porte la raison « noté par l'enseignant »")
+  void manual_grade_failure_is_marked_as_teacher() {
+    quizService.gradeAttempt(attemptId);
+    quizService.gradeAttemptManually(quizId, attemptId, Map.of());
+    assertThat(reasons()).containsEntry(blocked, CodeVerdict.TEACHER);
+  }
+
+  private Map<Integer, String> reasons() {
+    Map<Integer, String> out = new java.util.HashMap<>();
+    for (SubmissionTestCase v : submissionTestCaseRepository.findAll()) {
+      out.put(v.getTestCase().getId(), v.getReason());
+    }
+    return out;
   }
 
   private Map<Integer, Boolean> verdicts() {
@@ -259,4 +306,11 @@ class QuizServiceVerdictPersistenceTest {
     }
     em.persist(s);
   }
+
+    /** Verdicts d'exécution (réussi ou « faux »), dans l'ordre des harnais. */
+    private static java.util.List<CodeVerdict> verdictsOf(boolean... passed) {
+        java.util.List<CodeVerdict> out = new java.util.ArrayList<>();
+        for (boolean p : passed) out.add(CodeVerdict.of(p));
+        return out;
+    }
 }

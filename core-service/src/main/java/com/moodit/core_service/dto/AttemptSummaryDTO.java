@@ -24,4 +24,16 @@ public class AttemptSummaryDTO {
      * {@code earned} vaut alors {@code null}, aucun verdict n'existant.
      */
     private String status;
+    /**
+     * Tentative à revoir (#116) : ids des questions Code qui attendent l'enseignant, dans l'ordre
+     * du quiz — les autres gardent leur correction automatique. {@code null} pour une tentative
+     * corrigée.
+     */
+    private java.util.List<Integer> reviewQuestionIds;
+
+    /** Résumé sans questions à revoir (tentative corrigée). */
+    public AttemptSummaryDTO(Integer id, Integer attemptNo, Double earned, Double max,
+            Instant submittedAt, String status) {
+        this(id, attemptNo, earned, max, submittedAt, status, null);
+    }
 }

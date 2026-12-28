@@ -14,9 +14,17 @@ public class NeedsReviewException extends SandboxException {
     /**
      * Verdict d'un cas de la notation à revoir : {@code review} = n'a pas pu tourner. Tous les cas
      * jugés, pour la sonde de publication de core (#116), qui classe chacun en une seule tâche ;
-     * la correction, elle, ne lit que le message (premier cas en cause).
+     * la correction lit le message (premier cas en cause) et, sur un quiz formatif noté 0, la
+     * {@code reason} de chaque cas ({@link com.moodit.execution_service.dto.FailureReason}),
+     * montrée à l'étudiant.
      */
-    public record CaseReview(String name, boolean review, String detail) {}
+    public record CaseReview(String name, boolean review, String detail, String reason) {
+
+        /** Cas sans raison pour l'étudiant (sonde, ou raison inconnue). */
+        public CaseReview(String name, boolean review, String detail) {
+            this(name, review, detail, null);
+        }
+    }
 
     private final transient java.util.List<CaseReview> cases;
 

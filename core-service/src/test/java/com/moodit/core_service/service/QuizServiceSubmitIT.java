@@ -163,7 +163,7 @@ class QuizServiceSubmitIT {
   @DisplayName("Correction indisponible → tentative pending SUPPRIMÉE (rien ne subsiste, renvoi possible)")
   void grade_whenExecutionUnavailable_deletesAttempt() {
     // Sandbox injoignable → l'ExecutionClient renvoie null.
-    when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(null);
+    when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(null);
 
     // Soumission : persiste la tentative 'pending' + la réponse (async, rend l'id).
     Integer attemptId = quizService.submitQuiz(quizId, submissionWithCode("print(1)"), USER_EMAIL);
@@ -190,7 +190,7 @@ class QuizServiceSubmitIT {
   @DisplayName("Correction réussie → verdicts persistés, tentative 'done' et question Code notée")
   void grade_whenExecutionSucceeds_persistsVerdictsAndGrades() {
     // Le harnais unique passe.
-    when(executionClient.evaluate(any(), any(), any(), any(), any())).thenReturn(List.of(true));
+    when(executionClient.grade(any(), any(), any(), any(), any())).thenReturn(verdictsOf(true));
 
     Integer attemptId = quizService.submitQuiz(quizId, submissionWithCode("print(1)"), USER_EMAIL);
     // Contexte frais : le job async relit la tentative dans une nouvelle transaction.
@@ -222,7 +222,7 @@ class QuizServiceSubmitIT {
   @Test
   @DisplayName("Plafond (#116, S4) : plafond d'échecs sans verdict (réglage lu) atteint → tentative gardée à revoir, relance → notée, compte remis à zéro")
   void noVerdictCap_keepsAttemptForReview_thenRegradeGrades() {
-    when(executionClient.evaluate(any(), any(), any(), any(), any()))
+    when(executionClient.grade(any(), any(), any(), any(), any()))
         .thenThrow(new com.moodit.core_service.exception.CodeVerificationNoVerdictException());
     // Les données de départ doivent être committées : chaque correction tourne dans ses propres
     // transactions, comme en prod.
@@ -275,8 +275,8 @@ class QuizServiceSubmitIT {
 
     // Relance par l'enseignant, puis correction qui aboutit.
     // doReturn : un when(...) rappellerait la méthode, encore stubbée pour lever.
-    org.mockito.Mockito.doReturn(List.of(true))
-        .when(executionClient).evaluate(any(), any(), any(), any(), any());
+    org.mockito.Mockito.doReturn(verdictsOf(true))
+        .when(executionClient).grade(any(), any(), any(), any(), any());
     quizService.regradeAttempt(quizId, reviewId);
     TestTransaction.start();
     assertThat(count("SELECT count(*) FROM attempt WHERE status = 'pending'")).isEqualTo(1L);
@@ -298,7 +298,7 @@ class QuizServiceSubmitIT {
   void regradeThatFails_comesBackToReview_evenAfterTheCountWasReset() {
     // Quiz AVEC reprise : une autre tentative corrigée entre-temps remet le compte à zéro.
     em.getEntityManager().createNativeQuery("UPDATE quiz SET allow_retry = TRUE").executeUpdate();
-    when(executionClient.evaluate(any(), any(), any(), any(), any()))
+    when(executionClient.grade(any(), any(), any(), any(), any()))
         .thenThrow(new com.moodit.core_service.exception.CodeVerificationNoVerdictException());
     TestTransaction.flagForCommit();
     TestTransaction.end();
@@ -315,8 +315,8 @@ class QuizServiceSubmitIT {
     Integer regradedId = reviewId;
 
     // Nouvelle tentative, corrigée normalement : le compte d'échecs repart de zéro.
-    org.mockito.Mockito.doReturn(List.of(true))
-        .when(executionClient).evaluate(any(), any(), any(), any(), any());
+    org.mockito.Mockito.doReturn(verdictsOf(true))
+        .when(executionClient).grade(any(), any(), any(), any(), any());
     TestTransaction.start();
     Integer gradedId = quizService.submitQuiz(quizId, submissionWithCode("print(2)"), USER_EMAIL);
     TestTransaction.flagForCommit();
@@ -339,7 +339,7 @@ class QuizServiceSubmitIT {
     // La relance échoue (sandbox indisponible) : la tentative revient à revoir, elle n'est pas
     // supprimée.
     org.mockito.Mockito.doReturn(null)
-        .when(executionClient).evaluate(any(), any(), any(), any(), any());
+        .when(executionClient).grade(any(), any(), any(), any(), any());
     quizService.gradeAttempt(regradedId);
     TestTransaction.start();
     assertThat(count("SELECT count(*) FROM attempt WHERE status = 'review'")).isEqualTo(1L);
@@ -349,8 +349,8 @@ class QuizServiceSubmitIT {
     TestTransaction.end();
 
     // Seconde relance, qui aboutit : notée, et le marqueur de relance retombe.
-    org.mockito.Mockito.doReturn(List.of(true))
-        .when(executionClient).evaluate(any(), any(), any(), any(), any());
+    org.mockito.Mockito.doReturn(verdictsOf(true))
+        .when(executionClient).grade(any(), any(), any(), any(), any());
     quizService.regradeAttempt(quizId, regradedId);
     quizService.gradeAttempt(regradedId);
     TestTransaction.start();
@@ -651,4 +651,11 @@ class QuizServiceSubmitIT {
   private long count(String sql) {
     return ((Number) em.getEntityManager().createNativeQuery(sql).getSingleResult()).longValue();
   }
+
+    /** Verdicts d'exécution (réussi ou « faux »), dans l'ordre des harnais. */
+    private static java.util.List<CodeVerdict> verdictsOf(boolean... passed) {
+        java.util.List<CodeVerdict> out = new java.util.ArrayList<>();
+        for (boolean p : passed) out.add(CodeVerdict.of(p));
+        return out;
+    }
 }

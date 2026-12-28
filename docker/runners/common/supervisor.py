@@ -2043,6 +2043,50 @@ TIME_LIMIT_REVIEW = ("Temps limite dépassé (exécution ou compilation) : code 
                      "chargé, à trancher par l'enseignant")
 
 
+# Raison d'un cas en échec, MONTRÉE À L'ÉTUDIANT (#116) : un code fixe, jamais le détail brut,
+# qui peut citer le harnais (assertion, valeur attendue, source du noteur) — les tests sont cachés.
+# Seule exception : l'erreur de compilation du code soumis SEUL (seul.*), qui ne contient que lui.
+REASON_FAILED = "failed"              # harnais faux, ou exception pendant l'appel
+REASON_COMPILE = "compile_error"      # le code soumis ne compile pas seul
+REASON_CRASH = "crash"                # arrêté par un signal (plantage, mémoire)
+REASON_TIME_LIMIT = "time_limit"      # temps limite dépassé (exécution ou compilation)
+REASON_BUDGET = "budget"              # non évalué : budget de la notation épuisé
+REASON_NOT_GRADED = "not_graded"      # le harnais n'a pas pu tourner (relecture)
+REASON_TAMPERING = "tampering"        # canaris incohérents
+REASON_ENVIRONMENT = "environment"    # espace de travail saturé ou modifié par le code soumis
+REASON_PLATFORM = "platform"          # panne de la plateforme (job incomplet, jamais noté)
+REASON_DETAIL_CAP = 1500
+
+
+def case_reason(outcome, canaries):
+    """(raison, détail sûr ou None) d'un cas RÉEL, pour l'étudiant. (None, None) s'il a réussi.
+    FONCTION PURE (testée)."""
+    if canaries == "incoherents":
+        return REASON_TAMPERING, None
+    if outcome.passed:
+        return None, None
+    if outcome.timed_out:
+        return REASON_TIME_LIMIT, None
+    cause = outcome.cause
+    if cause == "revoir":
+        return REASON_NOT_GRADED, None
+    if cause == "budget":
+        return REASON_BUDGET, None
+    if cause in ("espace", "environnement"):
+        return REASON_ENVIRONMENT, None
+    if cause in ("erreur", "interrompu"):
+        return REASON_PLATFORM, None
+    detail = outcome.detail or ""
+    if not outcome.ran and detail.startswith(STUDENT_BUILD_ERROR + " :\n"):
+        # Sortie du compilateur sur le code soumis SEUL (le serveur généré expiré, lui, est
+        # passé par timed_out plus haut).
+        text = detail[len(STUDENT_BUILD_ERROR) + 3:].strip()
+        return REASON_COMPILE, (text[:REASON_DETAIL_CAP] or None)
+    if outcome.killed:
+        return REASON_CRASH, None
+    return REASON_FAILED, None
+
+
 def needs_review(detail):
     """Un échec SANS exécution du harnais va-t-il à l'enseignant ? FONCTION PURE (testée).
 
@@ -11347,9 +11391,13 @@ def main():
             passed = False
             detail = ("⚠ Incohérence détectée pendant la notation (falsification probable). "
                       + (detail or ""))
+        reason, reason_detail = case_reason(outcome, canaries)
         results.append({"index": case["index"], "name": case.get("name", ""),
                         "passed": bool(passed),
                         "detail": redact_tokens(detail),
+                        # Raison sûre, montrée à l'étudiant (cf. case_reason).
+                        "raison": reason,
+                        "raison_detail": redact_tokens(reason_detail) if reason_detail else None,
                         # Cas dont le harnais n'a pas pu tourner (#116) : à l'enseignant.
                         "a_revoir": outcome.cause == "revoir" and canaries != "incoherents",
                         "ms": timings[case["index"]]})

@@ -321,9 +321,16 @@ de `DockerSandbox`, sous l'UID étudiant, avec ET sans tentative d'abaissement d
     ces champs avec elle.
 - Les harnais canaris contiennent `__MOODIT_A__`/`__MOODIT_B__`, substitués par le superviseur
   avec des valeurs aléatoires AU RUNTIME (introuvables dans l'archive).
-- Réponse (stdout) : `{"v":1, "results":[{index, name, passed, detail, ms}], "events":[…],
-  "canaries":"ok|incoherents|indetermines|aucun", "incomplet":true|false}`. Le côté Java
+- Réponse (stdout) : `{"v":1, "results":[{index, name, passed, detail, raison, raison_detail,
+  a_revoir, ms}], "events":[…], "canaries":"ok|incoherents|indetermines|aucun",
+  "incomplet":true|false, "a_revoir":true|false}`. Le côté Java
   (`DockerEvaluator`) est fail-closed : cas absent, JSON illisible ou erreur = jamais « réussi ».
+  `raison` (#116, `case_reason`) est la cause d'un échec MONTRÉE À L'ÉTUDIANT, un code fixe
+  (`failed`, `compile_error`, `crash`, `time_limit`, `budget`, `not_graded`, `tampering`,
+  `environment`, `platform`), jamais `detail`, qui peut citer le harnais (tests cachés) ;
+  `raison_detail` ne porte que la sortie du compilateur sur le code soumis SEUL (`seul.*`).
+  `DockerEvaluator` ne garde qu'une valeur connue, core l'enregistre (V10,
+  `Submission_Test_Case.reason`) et le front l'affiche sous le cas.
   `incomplet` vaut vrai quand un cas réel a subi une erreur de LOGIQUE du superviseur (le code
   soumis peut parfois la provoquer, cf. « Ce que la ligne témoin ne distingue pas »), ou a été
   INTERROMPU par la plateforme — compilation du noteur expirée ou tuée, inventaire `javap` ou

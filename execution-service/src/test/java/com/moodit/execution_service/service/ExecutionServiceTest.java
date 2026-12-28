@@ -2,6 +2,7 @@ package com.moodit.execution_service.service;
 
 import com.moodit.execution_service.assembly.CodeAssembler;
 import com.moodit.execution_service.dto.EvaluateRequest;
+import com.moodit.execution_service.dto.FailureReason;
 import com.moodit.execution_service.dto.RunRequest;
 import com.moodit.execution_service.dto.TestCaseInput;
 import com.moodit.execution_service.dto.TestResult;
@@ -422,6 +423,41 @@ class ExecutionServiceTest {
     void fails_on_timeout_signal() {
         runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
         assertThat(verdict(oneTest("Python", "while True: pass", "return True"))).isFalse();
+    }
+
+    @Test
+    void student_reason_is_read_on_the_runner_stages() {
+        // #116 : raison montrée à l'étudiant, lue sur les ÉTAPES (signal, compilation), jamais
+        // sur le texte du stderr — ni recopiée de lui.
+        runnerRun(files -> new RunnerExec.Stage("", "attendu 42", 1, null, null));
+        assertThat(service.evaluate(oneTest("Python", "x", "return True")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.FAILED);
+                    assertThat(t.reasonDetail()).isNull();
+                });
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGSEGV", null));
+        assertThat(service.evaluate(oneTest("Python", "x", "return True")))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.CRASH));
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        assertThat(service.evaluate(oneTest("Python", "x", "return True")))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.TIME_LIMIT));
+        when(runner.execute(anyString(), any(), any(), any())).thenReturn(new RunnerExec.Result(
+                new RunnerExec.Stage("", "error TS1005", 2, null, null), null, null));
+        assertThat(service.evaluate(oneTest("TypeScript", "x", "return true;")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.COMPILE_ERROR);
+                    // tsc compile AUSSI le harnais : sa sortie n'est pas montrée à l'étudiant.
+                    assertThat(t.reasonDetail()).isNull();
+                });
+        runnerRun(files -> new RunnerExec.Stage(nonceIn(files), nonceIn(files), 0, null, null));
+        assertThat(service.evaluate(oneTest("Python", "x", "return True")))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isNull());
+        // Code refusé (octet nul) : le motif, qui ne cite que le code soumis.
+        assertThat(service.evaluate(oneTest("Python", "x\0", "return True")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.REFUSED);
+                    assertThat(t.reasonDetail()).contains("caractère nul");
+                });
     }
 
     @Test

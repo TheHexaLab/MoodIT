@@ -309,6 +309,61 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     );
   }
 
+  /** Rend la révision avec ces verdicts (vue de l'étudiant : sans `detail`). */
+  function renderTests(tests: import('../quizAttempt').CodingTestResult[]) {
+    render(
+      <CodingQuestion
+        question={codingQuestion('C')}
+        mode="review"
+        answer={{ kind: 'coding', code: 'int main() {}' }}
+        onChange={noop}
+        result={{ questionId: 1, earned: 0, max: 5, tests }}
+      />
+    );
+  }
+
+  it('raison d’un échec (#116) : phrase fixe sous le cas, rien sur un cas réussi', () => {
+    renderTests([
+      { name: 'Lent', passed: false, weight: 1, reason: 'time_limit' },
+      { name: 'Juste', passed: true, weight: 1 },
+      { name: 'Faux', passed: false, weight: 1, reason: 'failed' },
+    ]);
+    expect(screen.getByText('Temps limite dépassé : ton code est trop lent ou ne se termine pas.')).toBeTruthy();
+    expect(screen.getByText('Résultat incorrect, ou erreur pendant l’exécution.')).toBeTruthy();
+    expect(screen.queryByText(/pas pu être corrigée/)).toBeNull();
+  });
+
+  it('erreur de compilation du code seul : raison + sortie du compilateur dans un bloc défilant', () => {
+    const output = "main.c:1:5: error: expected ';'\n    1 | int x";
+    renderTests([
+      { name: 'Cas', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
+    ]);
+    expect(screen.getByText('Ton code ne compile pas.')).toBeTruthy();
+    const region = screen.getByRole('region', { name: 'Erreur de compilation de ton code (« Cas »)' });
+    expect(region.textContent).toBe(output);
+    expect(region.tabIndex).toBe(0);
+  });
+
+  it('question formative non corrigeable : avis « vaut 0 » au-dessus des cas', () => {
+    renderTests([
+      { name: 'A', passed: false, weight: 1, reason: 'not_graded' },
+      { name: 'B', passed: false, weight: 1, reason: 'time_limit' },
+    ]);
+    expect(
+      screen.getByText('Cette question n’a pas pu être corrigée automatiquement : elle vaut 0 pour ce quiz.')
+    ).toBeTruthy();
+    expect(screen.getByText('Non corrigé automatiquement.')).toBeTruthy();
+  });
+
+  it('raison inconnue (serveur plus récent) ou absente (verdict ancien) : rien d’affiché', () => {
+    renderTests([
+      { name: 'X', passed: false, weight: 1, reason: 'nouvelle' as never },
+      { name: 'Y', passed: false, weight: 1 },
+    ]);
+    expect(screen.getByText('X')).toBeTruthy();
+    expect(document.querySelector('[class*="testReason"]')).toBeNull();
+  });
+
   it('diagnostic de plusieurs lignes (compilateur) : bloc non enroulé, défilant et focalisable', () => {
     const output = "main.c:1:5: error: expected ';'\n    1 | int x\n      |     ^~";
     renderDetail(output);

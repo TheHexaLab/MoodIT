@@ -200,7 +200,31 @@ export interface CodingTestResult {
    * ne le transmet jamais à l'étudiant (CodingTestResultDTO n'a pas ce champ).
    */
   detail?: string | null;
+  /**
+   * Raison d'un échec, montrée à l'étudiant (#116) : code fixe, jamais le diagnostic brut (qui
+   * peut citer le harnais, caché). Absente pour un cas réussi, ou un verdict antérieur à V10.
+   */
+  reason?: TestFailureReason | null;
+  /** Erreur de compilation du code soumis SEUL, ou motif d'un refus de ce code. */
+  reasonDetail?: string | null;
 }
+
+/**
+ * Raisons d'un cas en échec (#116), miroir de `CodeVerdict` (core) et `FailureReason`
+ * (execution-service). Une valeur inconnue (serveur plus récent) n'affiche rien.
+ */
+export type TestFailureReason =
+  | 'failed'
+  | 'compile_error'
+  | 'crash'
+  | 'time_limit'
+  | 'budget'
+  | 'not_graded'
+  | 'tampering'
+  | 'environment'
+  | 'refused'
+  | 'teacher'
+  | 'no_code';
 
 /**
  * Charge utile d'évaluation d'une question Code : le code soumis + les harnais à
@@ -341,6 +365,11 @@ export interface AttemptSummary {
    * attend l'enseignant (#116). Absent = corrigée.
    */
   status?: 'done' | 'review';
+  /**
+   * Tentative à revoir : ids des questions Code qui attendent l'enseignant (#116), les autres
+   * gardant leur correction automatique. Absent pour une tentative corrigée.
+   */
+  reviewQuestionIds?: number[] | null;
 }
 
 /** La tentative attend-elle l'enseignant (correction automatique impossible) ? */

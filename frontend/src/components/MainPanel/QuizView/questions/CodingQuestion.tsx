@@ -88,10 +88,13 @@ function TestResults({
     return <p className={styles.testNote}>{labels.notEvaluated}</p>;
   }
   const totalWeight = tests.reduce((sum, test) => sum + test.weight, 0);
+  // Quiz formatif : la question non corrigeable vaut 0 (#116) — le dire une fois, au-dessus.
+  const notGraded = tests.some((t) => !t.passed && t.reason === 'not_graded');
 
   return (
     <div className={styles.testsBlock}>
       <span className={styles.codeLabel}>{labels.testsResult}</span>
+      {notGraded && <p className={styles.testNotice}>{labels.notGradedNotice}</p>}
       <div className={styles.tests}>
         {tests.map((t, i) => (
           <div key={i} className={styles.testRow}>
@@ -113,6 +116,21 @@ function TestResults({
               {t.passed ? '+' : '−'}
               {t.weight}/{totalWeight}
             </span>
+            {/* Raison de l'échec (#116) : phrase fixe, et l'erreur de compilation du code seul
+                quand le diagnostic du serveur (« Tester ») n'est pas là pour la montrer. */}
+            {!t.passed && t.reason && labels.failureReasons[t.reason] && (
+              <span className={styles.testReason}>{labels.failureReasons[t.reason]}</span>
+            )}
+            {!t.passed && !t.detail && t.reasonDetail && (
+              <pre
+                className={[styles.testDetail, styles.testDetailOutput].join(' ')}
+                tabIndex={0}
+                role="region"
+                aria-label={labels.reasonDetailAria(t.name)}
+              >
+                {t.reasonDetail}
+              </pre>
+            )}
             {/* Diagnostic du serveur (« Tester » seulement) : sans lui, un harnais refusé ne
                 montrait qu'une croix, sans dire quelle forme écrire. */}
             {!t.passed && t.detail && (t.detail.trimEnd().includes('\n') ? (

@@ -231,6 +231,34 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         # Réussi avant l'expiration d'un autre processus : rien ne change.
         self.assertIsNone(self._run_expired({"index": 0}, supervisor.CaseOutcome(True, None, ran=True)).cause)
 
+    def test_case_reason_for_the_student_never_carries_the_raw_detail(self):
+        # #116 : l'étudiant voit une raison FIXE ; le détail brut peut citer le harnais (assertion,
+        # valeur attendue). Seule l'erreur de compilation du code soumis SEUL passe telle quelle.
+        O = supervisor.CaseOutcome
+        reason = supervisor.case_reason
+        self.assertEqual((None, None), reason(O(True, None, ran=True), "ok"))
+        self.assertEqual(("tampering", None), reason(O(True, None, ran=True), "incoherents"))
+        self.assertEqual(("failed", None),
+                         reason(O(False, "[MOODIT] harnais: attendu 42", ran=True), "ok"))
+        killed = O(False, "x", ran=True)
+        killed.killed = True
+        self.assertEqual(("crash", None), reason(killed, "ok"))
+        expired = O(False, supervisor.TIME_LIMIT_REVIEW, ran=True, cause="revoir")
+        expired.timed_out = True
+        self.assertEqual(("time_limit", None), reason(expired, "ok"))
+        self.assertEqual(("not_graded", None),
+                         reason(O(False, "API différente", cause="revoir", skipped=True), "ok"))
+        self.assertEqual(("budget", None), reason(O(False, "x", cause="budget", skipped=True), "ok"))
+        self.assertEqual(("environment", None), reason(O(False, "x", cause="espace"), "ok"))
+        self.assertEqual(("platform", None), reason(O(False, "x", cause="interrompu"), "ok"))
+        build = O(False, supervisor.STUDENT_BUILD_ERROR + " :\nseul.cs(3,1): error CS1002", ran=False)
+        self.assertEqual(("compile_error", "seul.cs(3,1): error CS1002"), reason(build, "ok"))
+        # Le même préfixe sur un cas qui a TOURNÉ (stderr choisi par le code soumis) : pas une
+        # erreur de compilation, et rien de son texte.
+        self.assertEqual(("failed", None), reason(O(False, build.detail, ran=True), "ok"))
+        long = O(False, supervisor.STUDENT_BUILD_ERROR + " :\n" + "e" * 5000, ran=False)
+        self.assertEqual(supervisor.REASON_DETAIL_CAP, len(reason(long, "ok")[1]))
+
     def test_failed_case_becomes_not_imputable_and_states_cause(self):
         issue = self._run_case(supervisor.CaseOutcome(
             False, "Échec du harnais", ran=True), lost=True)

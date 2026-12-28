@@ -2,6 +2,7 @@ package com.moodit.execution_service.service;
 
 import com.moodit.execution_service.assembly.CodeAssembler;
 import com.moodit.execution_service.dto.EvaluateRequest;
+import com.moodit.execution_service.dto.FailureReason;
 import com.moodit.execution_service.dto.RunRequest;
 import com.moodit.execution_service.dto.RunResult;
 import com.moodit.execution_service.dto.TestCaseInput;
@@ -130,15 +131,44 @@ public class ExecutionService {
      * épuisée par SIGKILL : au pire une relecture de plus. Un drapeau plutôt que le texte du
      * détail, que le code soumis peut imiter sur son stderr.
      */
-    private static final ThreadLocal<boolean[]> TIME_LIMITED = ThreadLocal.withInitial(() -> new boolean[1]);
+    private static final ThreadLocal<CaseTrace> TRACE = ThreadLocal.withInitial(CaseTrace::new);
+
+    /**
+     * Ce qui a arrêté le harnais en cours, lu sur les ÉTAPES du runner (signal, compilation) et non
+     * sur le texte du détail : sert au temps limite ci-dessus et à la raison montrée à l'étudiant
+     * (#116, {@link FailureReason}).
+     */
+    private static final class CaseTrace {
+        boolean timeLimited;
+        boolean signaled;
+        boolean compileFailed;
+
+        void reset() {
+            timeLimited = false;
+            signaled = false;
+            compileFailed = false;
+        }
+
+        /** Raison d'un échec de ce harnais, pour l'étudiant. */
+        String reason() {
+            if (timeLimited) return FailureReason.TIME_LIMIT;
+            if (signaled) return FailureReason.CRASH;
+            if (compileFailed) return FailureReason.COMPILE_ERROR;
+            return FailureReason.FAILED;
+        }
+    }
 
     /** Détail d'un cas arrêté par son temps limite, gardé à revoir (même texte que le superviseur). */
     static final String TIME_LIMIT_REVIEW = "Temps limite dépassé (exécution ou compilation) : code "
             + "trop lent ou serveur chargé, à trancher par l'enseignant";
 
     private static void noteTimeLimit(RunnerExec.Stage run) {
-        if (run != null && "SIGKILL".equals(run.signal())) {
-            TIME_LIMITED.get()[0] = true;
+        if (run != null && run.signal() != null) {
+            if ("SIGKILL".equals(run.signal())) {
+                TRACE.get().timeLimited = true;
+            } else {
+                TRACE.get().signaled = true;
+            }
         }
     }
 
@@ -173,14 +203,16 @@ public class ExecutionService {
      * sortait de la vue qui confine la réponse, avant le harnais (verdict forgé, #23). Aucun
      * code légitime n'en contient.
      */
+    private static final String NUL_REFUSAL = "Le code soumis contient un caractère nul (octet 0), "
+            + "refusé à la correction : le retirer, puis resoumettre.";
+
     static List<TestResult> nulRejection(String code, List<TestCaseInput> cases) {
         if (code == null || code.indexOf(0) < 0) {
             return null;
         }
         return cases.stream()
-                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false,
-                        "Le code soumis contient un caractère nul (octet 0), refusé à la correction : "
-                                + "le retirer, puis resoumettre."))
+                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false, NUL_REFUSAL)
+                        .withReason(FailureReason.REFUSED, NUL_REFUSAL))
                 .toList();
     }
 
@@ -284,14 +316,16 @@ public class ExecutionService {
                 }
                 results.add(new TestResult(testCase.name(), testCase.effectiveWeight(), false,
                         "Non évalué : budget d'évaluation dépassé (les harnais précédents ont "
-                                + "consommé le temps alloué à cette correction)."));
+                                + "consommé le temps alloué à cette correction).")
+                        .withReason(FailureReason.BUDGET, null));
                 continue;
             }
             // Un nonce DIFFÉRENT par harnais : imprévisible d'un test à l'autre.
-            TIME_LIMITED.get()[0] = false;
+            TRACE.get().reset();
             TestResult result = runOne(request.language(), request.code(), testCase, newNonce(),
-                    request.timeoutMs(), request.startCode());
-            if (TIME_LIMITED.get()[0] && !result.passed()) {
+                    request.timeoutMs(), request.startCode())
+                    .withReason(TRACE.get().reason(), null);
+            if (TRACE.get().timeLimited && !result.passed()) {
                 timeLimited.add(results.size());
             }
             results.add(result);
@@ -304,7 +338,7 @@ public class ExecutionService {
                 TestResult r = results.get(i);
                 boolean review = timeLimited.contains(i);
                 cases.add(new NeedsReviewException.CaseReview(r.name(), review,
-                        review ? TIME_LIMIT_REVIEW : (r.passed() ? "" : r.detail())));
+                        review ? TIME_LIMIT_REVIEW : (r.passed() ? "" : r.detail()), r.reason()));
             }
             TestResult first = results.get(timeLimited.get(0));
             log.warn("Notation interprétée à revoir par l'enseignant : temps limite ({})", first.name());
@@ -358,6 +392,7 @@ public class ExecutionService {
         RunnerExec.Stage compile = result.compile();
         noteTimeLimit(compile); // compilation (TypeScript) expirée : même règle
         if (compileFailed(compile)) {
+            TRACE.get().compileFailed = true;
             return new TestResult(testCase.name(), weight, false, compileFailureDetail(compile));
         }
 

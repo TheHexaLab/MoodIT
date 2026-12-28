@@ -1,6 +1,7 @@
 package com.moodit.execution_service.sandbox;
 
 import com.moodit.execution_service.dto.TestCaseInput;
+import com.moodit.execution_service.dto.FailureReason;
 import com.moodit.execution_service.dto.TestResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -532,7 +533,8 @@ public class DockerEvaluator {
                 // la tentative n'est pas notée, et la sonde de publication ne bloque que sur un
                 // diagnostic « Le harnais ne compile pas » (le détail d'un cas réussi est vide).
                 reviewed.add(new NeedsReviewException.CaseReview(result.path("name").asString(""), review,
-                        truncateReason(detail)));
+                        truncateReason(detail), result.path("passed").asBoolean(false) ? null
+                                : knownReason(result.path("raison").asString(null))));
                 if (review && reason == null) {
                     reason = result.path("name").asString("") + " : " + detail;
                 }
@@ -581,7 +583,15 @@ public class DockerEvaluator {
                 detail = "⚠ Incohérence détectée pendant la notation (falsification probable)."
                         + (detail == null || detail.isBlank() ? "" : "\n" + detail);
             }
-            results.add(new TestResult(testCase.name(), testCase.effectiveWeight(), passed, detail));
+            // Raison pour l'étudiant (#116) : celle du superviseur si elle est connue ; une
+            // falsification l'emporte, comme pour le verdict.
+            String reason = canariesInconsistent ? FailureReason.TAMPERING
+                    : node == null ? FailureReason.FAILED
+                    : knownReason(node.path("raison").asString(null));
+            String reasonDetail = FailureReason.COMPILE_ERROR.equals(reason)
+                    && node.path("raison_detail").isString() ? node.path("raison_detail").asString() : null;
+            results.add(new TestResult(testCase.name(), testCase.effectiveWeight(), passed, detail)
+                    .withReason(reason == null ? FailureReason.FAILED : reason, reasonDetail));
         }
         return results;
     }
@@ -590,6 +600,21 @@ public class DockerEvaluator {
      * Ligne témoin que le superviseur écrit sur SON stderr juste avant de prendre en charge le
      * code soumis (miroir de {@code SUBMITTED_CODE_STAGE} dans {@code supervisor.py}).
      */
+    /** Raisons du superviseur montrées à l'étudiant ; toute autre valeur devient null. */
+    private static final java.util.Set<String> KNOWN_REASONS = java.util.Set.of(
+            FailureReason.FAILED, FailureReason.COMPILE_ERROR, FailureReason.CRASH,
+            FailureReason.TIME_LIMIT, FailureReason.BUDGET, FailureReason.NOT_GRADED,
+            FailureReason.TAMPERING, FailureReason.ENVIRONMENT);
+
+    /**
+     * Raison du superviseur si elle est connue, null sinon (image runner d'une autre version,
+     * « platform » d'un job incomplet qui n'arrive pas jusqu'ici). Défense en profondeur : seule
+     * une valeur de la liste atteint l'étudiant.
+     */
+    static String knownReason(String reason) {
+        return reason != null && KNOWN_REASONS.contains(reason) ? reason : null;
+    }
+
     /** Plafond du diagnostic transmis à core (colonne review_reason, affichée à l'enseignant). */
     static final int MAX_REVIEW_REASON = 2000;
 
