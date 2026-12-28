@@ -298,6 +298,22 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertTrue(issue.skipped)
         self.assertIn("saturé", issue.detail)
 
+    def test_lost_outputs_give_an_environment_reason_and_keep_a_review_diagnostic(self):
+        # #116 : sorties perdues sur un espace saturé → raison « environnement », pas « faux » ;
+        # sur un cas déjà à revoir (temps limite), le diagnostic de l'enseignant reste.
+        issue = self._run_case(supervisor.CaseOutcome(False, "Échec du harnais", ran=True), lost=True)
+        self.assertEqual(("environment", None), supervisor.case_reason(issue, "ok"))
+
+        def fake_runner(case_dir, env, timeout_s, case_index):
+            supervisor.EXIT_STATE.lost = True
+            return supervisor.CaseOutcome(False, "x", ran=True, timed_out=True), None
+
+        supervisor.RUNNERS["Java"] = fake_runner
+        expired = supervisor.execute_case("Java", {"index": 0}, 10)[0]
+        self.assertEqual("revoir", expired.cause)
+        self.assertTrue(expired.detail.startswith(supervisor.TIME_LIMIT_REVIEW))
+        self.assertIn("saturé", expired.detail)
+
     def test_passed_case_is_not_contradicted(self):
         # « perdue » est pose des qu'une sortie de compilation ou d'outil (pompes) n'a pu etre
         # ecrite, ou que student.err ne s'est pas ferme, or le verdict a pu conclure « reussi » :

@@ -536,6 +536,37 @@ class ExecutionServiceTest {
             "CREATE TABLE t(n INT);\nINSERT INTO t VALUES(1);\n-- @student\nSELECT (SELECT n FROM t) = 0;";
 
     @Test
+    void sql_time_limit_in_either_phase_goes_to_review_internally() throws Exception {
+        // #116 : le temps limite d'une phase SQL (posé par le superviseur) vaut relecture en
+        // correction, comme pour les autres interprétés ; sans le drapeau, un plantage noté.
+        ExecutionLimiter limiter = new ExecutionLimiter(1, 5000, 5000, 1);
+        ExecutionService svc = new ExecutionService(assembler, runner, limiter, null);
+        for (boolean phaseOne : new boolean[] {true, false}) {
+            runnerRun(files -> {
+                if (files == null) return null; // re-stub : Mockito rappelle l'ancienne réponse
+                String nonce = nonceIn(files);
+                boolean first = files.get(0).content().contains(".dump");
+                if (first == phaseOne) {
+                    return new RunnerExec.Stage("", "", null, "SIGKILL", null, true);
+                }
+                return new RunnerExec.Stage(CodeAssembler.sqlDumpStart(nonce) + "\n"
+                        + "CREATE TABLE t(n INT);\nINSERT INTO t VALUES(0);\n"
+                        + CodeAssembler.sqlDumpEnd(nonce) + "\n", "", 0, null, null);
+            });
+            assertThatThrownBy(() -> limiter.asInternal(
+                    () -> svc.evaluate(oneTest("SQL", "UPDATE t SET n = 0", SQL_MUTATION_HARNESS))))
+                    .as(phaseOne ? "phase 1" : "phase 2")
+                    .isInstanceOfSatisfying(com.moodit.execution_service.sandbox.NeedsReviewException.class,
+                            e -> assertThat(e.cases()).extracting(c -> c.reason())
+                                    .containsExactly(FailureReason.TIME_LIMIT));
+        }
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, false));
+        assertThat(limiter.asInternal(
+                () -> svc.evaluate(oneTest("SQL", "UPDATE t SET n = 0", SQL_MUTATION_HARNESS))))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.CRASH));
+    }
+
+    @Test
     void sql_mutation_runs_two_isolated_phases() {
         // Phase 1 (contient « .dump ») → renvoie un dump encadré ; phase 2 → verdict encadré « 1 ».
         runnerRun(files -> {
@@ -757,6 +788,10 @@ class ExecutionServiceTest {
         assertThat(results.get(0).detail()).isEqualTo(
                 "Non évalué : un autre harnais de cette question est une classe de test du framework.");
         assertThat(results.get(1).detail()).contains("(@Test)");
+        // #116 : faute du harnais, « non corrigé » pour l'étudiant, sans texte (il décrit le harnais).
+        assertThat(results).extracting(TestResult::reason)
+                .containsOnly(FailureReason.NOT_GRADED);
+        assertThat(results).extracting(TestResult::reasonDetail).containsOnlyNulls();
         verifyNoInteractions(docker);
     }
 

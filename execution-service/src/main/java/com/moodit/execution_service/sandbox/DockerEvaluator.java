@@ -189,7 +189,10 @@ public class DockerEvaluator {
                                         + "exemple « return Solution.solution() == 42; » — c'est "
                                         + "le gabarit proposé dans l'éditeur."
                                 : "Non évalué : un autre harnais de cette question est une classe "
-                                        + "de test du framework."))
+                                        + "de test du framework.")
+                        // Faute du HARNAIS, pas du code soumis (#116) : « non corrigé », sans
+                        // texte — il décrit le harnais, caché à l'étudiant.
+                        .withReason(FailureReason.NOT_GRADED, null))
                 .toList();
     }
 

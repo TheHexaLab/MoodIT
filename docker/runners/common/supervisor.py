@@ -1957,6 +1957,9 @@ class CaseOutcome:
         # canari, dont le harnais est fixe, la cause est forcément le générateur de bouchons :
         # cause non concluante, jamais une accusation (cf. inconclusive).
         self.harness_build = harness_build
+        # Sorties perdues sur un espace de travail saturé (execute_case, EXIT_STATE.lost) : raison
+        # « environnement » pour l'étudiant (case_reason), le cas restant noté.
+        self.workspace_lost = False
         # Cause d'un cas qui n'a pas de verdict ordinaire (None sinon). NON IMPUTABLES au code
         # soumis, et seules à rendre le job « incomplet » (cf. grading_incomplete) :
         #   "erreur"       exception de LOGIQUE du superviseur pendant le cas (sauté) ;
@@ -2076,6 +2079,10 @@ def case_reason(outcome, canaries):
     # STUDENT_BUILD_ERROR avec une sortie qui n'est pas celle du code soumis seul.
     if outcome.timed_out:
         return REASON_TIME_LIMIT, None
+    # Sorties perdues sur un espace saturé (cf. execute_case, EXIT_STATE.lost) : ne pas envoyer
+    # l'étudiant chercher un bogue de logique.
+    if outcome.workspace_lost:
+        return REASON_ENVIRONMENT, None
     if cause == "revoir":
         return REASON_NOT_GRADED, None
     if cause == "budget":
@@ -10963,9 +10970,14 @@ def execute_case(language, case, timeout_s):
         # autres chemins de la même condition sont explicites, celui-ci doit l'être aussi.
         # `grader.err` au plafond (note_grader_output_lost) : c'est le HARNAIS qui a trop
         # écrit, pas le code soumis — le dire, sans changer le traitement.
-        outcome.detail = (GRADER_ERR_CAPPED_DETAIL if EXIT_STATE.grader_err_capped else
-                          "Espace de travail saturé : le code écrit trop de fichiers ou trop "
-                          "de sorties — notation impossible")
+        lost_detail = (GRADER_ERR_CAPPED_DETAIL if EXIT_STATE.grader_err_capped else
+                       "Espace de travail saturé : le code écrit trop de fichiers ou trop "
+                       "de sorties — notation impossible")
+        # Cas déjà à revoir (temps limite) : garder son diagnostic, la saturation s'y ajoute.
+        outcome.detail = (outcome.detail + " — " + lost_detail if outcome.cause == "revoir"
+                          and outcome.detail else lost_detail)
+        # Raison montrée à l'étudiant (case_reason) : l'espace de travail, pas un résultat faux.
+        outcome.workspace_lost = not EXIT_STATE.grader_err_capped
     return outcome, elapsed_ms
 
 

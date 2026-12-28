@@ -241,6 +241,26 @@ class QuizServiceVerdictPersistenceTest {
   }
 
   @Test
+  @DisplayName("Quiz formatif à deux cas : chaque raison va à SON cas, un cas réussi devient « non corrigé »")
+  void formative_quiz_reasons_follow_the_case_order() {
+    inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));
+    // Ordre des harnais : a (réussi dans le 502, raison null), puis b (temps limite).
+    java.util.List<String> caseReasons = new java.util.ArrayList<>();
+    caseReasons.add(null);
+    caseReasons.add(CodeVerdict.TIME_LIMIT);
+    when(executionClient.grade(eq("Python"), any(), any(), any(), any()))
+        .thenThrow(new CodeVerificationNeedsReviewException("b : temps limite", caseReasons));
+
+    quizService.gradeAttempt(attemptId);
+    assertThat(reasons()).containsEntry(graded1, CodeVerdict.NOT_GRADED)
+        .containsEntry(graded2, CodeVerdict.TIME_LIMIT);
+    inTx(() -> assertThat(quizService.getAttemptResult(attemptId, "etu@test.ca").getQuestions().get(0).getTests())
+        .containsExactly(
+            new com.moodit.core_service.dto.CodingTestResultDTO("a", false, 1, CodeVerdict.NOT_GRADED, null),
+            new com.moodit.core_service.dto.CodingTestResultDTO("b", false, 1, CodeVerdict.TIME_LIMIT, null)));
+  }
+
+  @Test
   @DisplayName("Notation manuelle : un cas non réussi porte la raison « noté par l'enseignant »")
   void manual_grade_failure_is_marked_as_teacher() {
     quizService.gradeAttempt(attemptId);

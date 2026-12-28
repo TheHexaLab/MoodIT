@@ -125,11 +125,12 @@ public class ExecutionService {
     private static final ThreadLocal<long[]> INTERRUPTED_NS = ThreadLocal.withInitial(() -> new long[1]);
 
     /**
-     * Le harnais en cours a-t-il été arrêté par son temps limite (SIGKILL) ? Posé par runOne,
-     * lu par evaluate : sur le chemin INTERNE, un tel cas va à l'enseignant (#116) — rien ne
-     * distingue un code trop lent d'un serveur chargé. Le runner rapporte aussi une mémoire
-     * épuisée par SIGKILL : au pire une relecture de plus. Un drapeau plutôt que le texte du
-     * détail, que le code soumis peut imiter sur son stderr.
+     * Le harnais en cours a-t-il été arrêté par son temps limite ? Lu sur {@code Stage.timedOut}
+     * (champ {@code temps_depasse}, posé par le SEUL superviseur), jamais sur le nom du signal :
+     * un SIGKILL peut venir du code soumis (même UID que le noteur) ou d'une mémoire épuisée, et
+     * reste alors un plantage, noté. Posé par runOne, lu par evaluate : sur le chemin INTERNE,
+     * un tel cas va à l'enseignant (#116) — rien ne distingue un code trop lent d'un serveur
+     * chargé. Un drapeau plutôt que le texte du détail, que le code soumis peut imiter.
      */
     private static final ThreadLocal<CaseTrace> TRACE = ThreadLocal.withInitial(CaseTrace::new);
 
@@ -153,6 +154,9 @@ public class ExecutionService {
         String reason() {
             if (timeLimited) return FailureReason.TIME_LIMIT;
             if (signaled) return FailureReason.CRASH;
+            // Compilation du programme assemblé (tsc : code soumis ET harnais). Le harnais publié
+            // a passé la sonde de publication : en pratique, l'erreur vient du code soumis. Son
+            // texte, lui, n'est jamais montré (il peut citer le harnais).
             if (compileFailed) return FailureReason.COMPILE_ERROR;
             return FailureReason.FAILED;
         }
