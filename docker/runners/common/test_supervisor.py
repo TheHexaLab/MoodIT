@@ -1061,6 +1061,31 @@ class SignatureFormsTest(unittest.TestCase):
         self.assertEqual({("Perimetre", ("int",)), ("Aire", ())},
                          {(m[1], tuple(m[2])) for m in api["Carre"]})
 
+    def test_go_ambiguous_promoted_methods_are_not_relayed(self):
+        """Même méthode promue par deux champs embarqués au même niveau : Go refuse le sélecteur
+        à l'usage, le serveur généré qui la relaie ne compilait pas (réponse juste → relecture)."""
+        src = ("type Moteur struct{ cv int }\nfunc (m Moteur) Puissance() int { return m.cv }\n"
+               "func (m Moteur) Cylindres() int { return 4 }\n"
+               "type Roues struct{ n int }\nfunc (r Roues) Puissance() int { return r.n }\n"
+               "type Voiture struct {\n\tMoteur\n\tRoues\n}\n"
+               "func NouvelleVoiture() *Voiture { return &Voiture{Moteur{90}, Roues{4}} }\n"
+               "func (v *Voiture) Vitesse() int { return v.Cylindres() * 10 }\n")
+        api = {t: m for t, _c, m in supervisor.go_object_api(src)}
+        self.assertEqual({"Vitesse", "Cylindres"}, {m[1] for m in api["Voiture"]})
+        own = {"A": set(), "B": {"f", "g"}, "C": {"f"}, "D": {"h"}, "E": {"f"}, "P": {"f"}}
+        # Ambigu au niveau le plus faible ; levé par une méthode propre ou un niveau plus faible.
+        self.assertEqual({"A": {"f"}}, supervisor.go_ambiguous_promotions(own, {"A": ["B", "C"]}))
+        self.assertEqual({}, supervisor.go_ambiguous_promotions(
+            dict(own, A={"f"}), {"A": ["B", "C"]}))
+        self.assertEqual({}, supervisor.go_ambiguous_promotions(
+            own, {"A": ["B", "D"], "D": ["E"]}))  # f à 1 (B) avant 2 (E)
+        # Deux chemins vers le même type au même niveau : deux champs, donc ambigu.
+        self.assertEqual({"A": {"h"}}, supervisor.go_ambiguous_promotions(
+            own, {"A": ["X", "Y"], "X": ["D"], "Y": ["D"]}))
+        # Cycle par pointeur : s'arrête.
+        self.assertEqual({}, supervisor.go_ambiguous_promotions(
+            {"P": {"f"}, "Q": set()}, {"P": ["Q"], "Q": ["P"]}))
+
     def test_rust_attribute_before_fn(self):
         self.assertEqual(["doubler", "tripler"], [n for _r, n, _t in supervisor.rust_signatures(
             "#[inline] pub fn doubler(x: i32) -> i32 { 2 * x }\n"
@@ -6958,6 +6983,11 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
             "type (\n\tPile struct {\n\t\tlen int\n\t}\n\tFile int\n)\n", backticks=True)
         self.assertEqual(supervisor.go_package_names(src), ["premiers", "n", "m", "Pile", "File"])
         self.assertEqual(supervisor.go_server_hidden(src), [])
+        # Suite d'une expression binaire, sans parenthèse ouverte.
+        src3 = ("package main\n\nvar (\n\tratio = float64(3) /\n\t\tfloat64(4)\n"
+                "\tvalide = len(\"ab\") > 0 &&\n\t\tlen(\"cd\") > 0\n\tsuite int\n)\n")
+        self.assertEqual(supervisor.go_package_names(src3), ["ratio", "valide", "suite"])
+        self.assertEqual(supervisor.go_server_hidden(src3), [])
         # Un vrai nom de paquet groupé après la suite est toujours vu.
         src2 = "package main\n\nconst (\n\ta = f(\n\t\t1)\n\ttrue = 2\n)\n"
         self.assertEqual(supervisor.go_server_hidden(src2), ["true"])
@@ -8829,6 +8859,26 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertEqual("Solution$MooditDirect", entry)
         # Aucun type du code soumis nommé par le harnais : pas de repli.
         self.assertIsNone(supervisor.direct_nested_source("java", "class A { }", "return true;"))
+
+    def test_nested_direct_source_is_linear_in_declarations(self):
+        # Revue #246 : chaque déclaration testée contre toutes les autres — 11 000 `class a{}`
+        # (un code qui ne compile pas, au choix de l'étudiant) prenaient 21 s par cas réel.
+        flat = "class a{}\n" * 11_000 + "class Solution { static int f() { return 1; } }\n"
+        nested = "class a{" * 5_000 + "}" * 5_000 + "\nclass Solution { }\n"
+        for src_text in (flat, nested):
+            begin = time.perf_counter()
+            _, entry = supervisor.direct_nested_source("java", src_text, "return Solution.f() == 1;")
+            self.assertLess(time.perf_counter() - begin, 2.0)
+            self.assertEqual("Solution$MooditDirect", entry)
+        # Premier niveau seulement : une classe imbriquée du même nom n'est pas l'hôte.
+        _, entry = supervisor.direct_nested_source(
+            "java", "class Hote { static class Solution { } }\nclass Solution { }\n",
+            "return Solution.class != null;")
+        self.assertEqual("Solution$MooditDirect", entry)
+        src, _ = supervisor.direct_nested_source(
+            "java", "class Hote { static class Solution { } }\nclass Solution { }\n",
+            "return Solution.class != null;")
+        self.assertGreater(src.index("MooditDirect"), src.index("class Solution { }"))
 
     def test_header_colliding_helpers_are_renamed_around_the_submitted_code(self):
         # `int pow(int, int)` heurtait <math.h> du harnais : renommée le temps du code soumis,

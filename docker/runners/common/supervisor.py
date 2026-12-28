@@ -3966,8 +3966,12 @@ def go_package_names(source):
     names = list(GO_PACKAGE_DECL.findall(source or ""))
     for body in go_group_bodies(source):
         depth = 0
+        continued = False
         for line in body.splitlines():
-            if depth <= 0:
+            # Ligne qui SUIT un opérateur binaire, une virgule ou un point : Go n'insère pas de
+            # point-virgule après eux, c'est la suite de l'expression (`ratio = a /` puis
+            # `float64(4)`), pas une déclaration.
+            if depth <= 0 and not continued:
                 hit = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", line)
                 if hit:
                     names += [n.strip() for n in hit.group(1).split(",")]
@@ -3976,6 +3980,9 @@ def go_package_names(source):
                     depth += 1
                 elif ch in ")}]":
                     depth -= 1
+            tail = line.rstrip()
+            if tail:
+                continued = tail[-1] in "+-*/%&|^<>=!,."
     return list(dict.fromkeys(names))
 
 
@@ -4081,10 +4088,56 @@ def go_object_api(source):
                for t, embedded in go_embedded_types(source).items()}
     hiding = {t: {m[1] for m in by_type[t][1]} for t in by_type}
     merged = inherit_instance_methods(by_type, parents, hiding)
+    ambiguous = go_ambiguous_promotions(hiding, parents)
     for t in by_type:
-        by_type[t][1][:] = merged[t]
+        by_type[t][1][:] = [m for m in merged[t] if m[1] not in ambiguous.get(t, ())]
     result = [(t, c, m) for t, (c, m) in sorted(by_type.items()) if m and (c or t in field_list)]
     check_field_copies(result, field_list)
+    return result
+
+
+def go_ambiguous_promotions(own_names, parents):
+    """Méthodes AMBIGUËS de chaque type Go : promues à la même profondeur, la plus faible, par
+    plus d'un champ embarqué (`type Voiture struct { Moteur; Roues }`, les deux avec
+    `Puissance()`). FONCTION PURE (testée). → type → noms.
+
+    Go accepte un tel type et ne refuse le sélecteur qu'à l'usage : le code soumis compile, mais
+    le serveur généré, qui relaie chaque méthode (`(*Voiture).Puissance()`), ne compilait pas
+    (« ambiguous selector ») — une composition juste partait en relecture même quand le harnais
+    n'emploie pas ce nom. Ces noms ne sont pas relayés : le harnais qui les emploierait ne
+    compilerait pas non plus chez le prof.
+
+    `own_names` : type → noms de ses méthodes déclarées ; `parents` : type → types embarqués du
+    code soumis. Parcours par niveaux, un chemin compté par champ embarqué (deux chemins vers le
+    même type sont deux champs, donc ambigus), plafonné à 2 : linéaire en ancêtres × méthodes,
+    déjà bornés par inherit_instance_methods appelé avant."""
+    result = {}
+    for name in own_names:
+        decided = set(own_names.get(name, ()))
+        ambiguous = set()
+        seen = {name}
+        level = {}
+        for embedded in parents.get(name, []):
+            level[embedded] = min(2, level.get(embedded, 0) + 1)
+        while level:
+            counts = {}
+            for kind, paths in level.items():
+                for method in own_names.get(kind, ()):
+                    if method not in decided:
+                        counts[method] = min(2, counts.get(method, 0) + paths)
+            for method, count in counts.items():
+                decided.add(method)
+                if count > 1:
+                    ambiguous.add(method)
+            seen |= set(level)
+            following = {}
+            for kind, paths in level.items():
+                for embedded in parents.get(kind, []):
+                    if embedded not in seen:
+                        following[embedded] = min(2, following.get(embedded, 0) + paths)
+            level = following
+        if ambiguous:
+            result[name] = ambiguous
     return result
 
 
@@ -10296,12 +10349,20 @@ def direct_nested_source(language, student_source, harness):
     part reste l'essai principal, qui voit aussi les `using` qu'elle ajoute."""
     src_text = student_source or ""
     blanked = blank_code(src_text)
-    decls = [(m.group(1), m.end() - 1) for m in DIRECT_TYPE_DECL.finditer(blanked)]
-    spans = [(brace, block_end(src_text, brace)) for _, brace in decls]
+    # Types de PREMIER NIVEAU en un passage : les déclarations viennent dans l'ordre du texte et
+    # les blocs s'emboîtent, donc une déclaration est de premier niveau ssi son accolade suit la
+    # fin du dernier bloc de premier niveau. Seuls ces blocs sont mesurés (block_end) : leur
+    # longueur totale est celle du texte. Tester chaque déclaration contre toutes les autres, et
+    # mesurer chaque bloc imbriqué, coûtait O(D²) — 11 000 `class a{}` d'un code qui ne compile
+    # pas : 21 s par cas, hors de tout délai (revue #246).
     top = {}
-    for (name, brace), (b, e) in zip(decls, spans):
-        if not any(ob < b and e <= oe for ob, oe in spans if (ob, oe) != (b, e)):
-            top.setdefault(name, (brace, e))
+    top_end = -1
+    for m in DIRECT_TYPE_DECL.finditer(blanked):
+        brace = m.end() - 1
+        if brace <= top_end:
+            continue
+        top_end = block_end(src_text, brace)
+        top.setdefault(m.group(1), (brace, top_end))
     named = list(dict.fromkeys(ident for ident in re.findall(r"[A-Za-z_]\w*",
                                                              blank_code(harness or ""))))
     candidates = [ident for ident in named if ident in top]
