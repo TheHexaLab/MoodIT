@@ -10530,8 +10530,10 @@ def direct_renames(language, student_source, harness, case_dir, env):
     sortent d'UNE sonde : un groupe refusé (au-delà de C_PROBE_MAX noms) peut y entraîner une
     fonction innocente, renommée alors de façon cohérente — sans effet sur le verdict.
     Même sonde que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur,
-    budget C_PROBE_BUDGET_S), UNE fois pour les deux. Une sonde interrompue ne renomme rien : au
-    pire une relecture, jamais un 0. Autres langages : ((), ())."""
+    budget C_PROBE_BUDGET_S), UNE fois pour les deux. Une sonde interrompue ne renomme rien : le
+    programme direct reste celui qui ne compilait pas (DIRECT_NOBUILD). Le harnais avait rendu
+    faux en RPC : relecture, jamais un 0 (cross_check). Le code soumis ne compilait pas seul : le
+    0 de cette compilation reste — il ne vient pas de la sonde. Autres langages : ((), ())."""
     if language not in ("c", "cpp"):
         return (), ()
     cpp = language == "cpp"
@@ -10539,8 +10541,9 @@ def direct_renames(language, student_source, harness, case_dir, env):
     try:
         signatures = c_signatures(blank_code(student_source or ""), cpp=cpp)
     except SubmissionRefused:
-        # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — une
-        # relecture au pire. Levée, elle traversait le cas : « erreur interne », sans verdict.
+        # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — même
+        # issue qu'une sonde interrompue (cf. docstring). Levée, elle traversait le cas :
+        # « erreur interne », sans verdict.
         return (), ()
     # Fonctions lues par c_signatures, puis tout nom DÉCLARÉ au premier niveau (variable,
     # type, fonction d'un autre type) : `int y1;` heurtait <math.h> du harnais (y1 de Bessel).
