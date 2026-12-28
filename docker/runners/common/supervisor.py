@@ -3955,13 +3955,27 @@ def go_package_names(source):
     """TOUS les noms déclarés au niveau du paquet par le code soumis. FONCTION PURE (testée).
 
     Fonctions de toute signature, types, variables et constantes, formes groupées comprises
-    (`var ( a = 1 ; b, c int )`). Une méthode (`func (r T) f()`) n'est pas un nom de paquet."""
+    (`var ( a = 1 ; b, c int )`). Une méthode (`func (r T) f()`) n'est pas un nom de paquet.
+
+    Dans un groupe, seules les lignes qui COMMENCENT à la profondeur 0 du groupe déclarent : la
+    suite d'un littéral (`premiers = []bool{` puis `false, true,`), d'un appel sur plusieurs
+    lignes ou le champ d'une structure groupée était lue comme un nom de paquet — `false`,
+    `len`, pris pour des noms masquant ceux du serveur, envoyaient une réponse juste en
+    relecture avec un faux message. Source attendue blanchie (blank_code) : les parenthèses
+    des chaînes ne comptent pas. Linéaire."""
     names = list(GO_PACKAGE_DECL.findall(source or ""))
     for body in go_group_bodies(source):
+        depth = 0
         for line in body.splitlines():
-            hit = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", line)
-            if hit:
-                names += [n.strip() for n in hit.group(1).split(",")]
+            if depth <= 0:
+                hit = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", line)
+                if hit:
+                    names += [n.strip() for n in hit.group(1).split(",")]
+            for ch in line:
+                if ch in "({[":
+                    depth += 1
+                elif ch in ")}]":
+                    depth -= 1
     return list(dict.fromkeys(names))
 
 

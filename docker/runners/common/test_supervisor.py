@@ -6949,6 +6949,19 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
         self.assertEqual(supervisor.go_server_hidden(src), ["string", "nil", "int", "true", "len"])
         self.assertEqual(supervisor.go_server_hidden("package main\n\nvar max = 3\n"), [])
 
+    def test_go_package_names_skip_group_continuation_lines(self):
+        """Suite de littéral, appel sur plusieurs lignes, champ de structure groupée : pas des
+        noms de paquet (`false`, `len` y passaient pour masquer le serveur → relecture)."""
+        src = supervisor.blank_code(
+            "package main\n\nvar (\n\tpremiers = []bool{\n\t\tfalse, false, true,\n\t}\n"
+            "\tn = max(1,\n\t\tlen(\"a(b\"))\n\tm int\n)\n"
+            "type (\n\tPile struct {\n\t\tlen int\n\t}\n\tFile int\n)\n", backticks=True)
+        self.assertEqual(supervisor.go_package_names(src), ["premiers", "n", "m", "Pile", "File"])
+        self.assertEqual(supervisor.go_server_hidden(src), [])
+        # Un vrai nom de paquet groupé après la suite est toujours vu.
+        src2 = "package main\n\nconst (\n\ta = f(\n\t\t1)\n\ttrue = 2\n)\n"
+        self.assertEqual(supervisor.go_server_hidden(src2), ["true"])
+
     def test_c_server_includes_no_header_and_names_only_its_own_identifiers(self):
         # Compilé APRÈS le code soumis, dans la même unité : tout en-tête y déclarait des
         # centaines de noms que l'étudiant a le droit de porter (une fonction d'aide `index`,
