@@ -11,6 +11,13 @@ import { QUESTION_TYPE_LABELS, type Question, type Quiz } from '../../types/doma
 import { type QuizMetaDraft } from './editorTypes';
 import { defaultQuizFormLabels, type QuizFormLabels } from './quizFormLabels';
 
+/**
+ * Délai avant d'annoncer la vérification des harnais : un enregistrement ordinaire (aucun harnais
+ * à vérifier) répond bien avant, et n'affiche donc rien (pas de texte furtif ni de sursaut du
+ * panneau, pas d'annonce fausse aux lecteurs d'écran).
+ */
+export const CHECKING_NOTICE_DELAY_MS = 800;
+
 interface QuizFormBodyProps {
   quiz: Quiz;
   /** Quiz en cours de création (libellé du bouton « Créer le quiz »). */
@@ -126,6 +133,17 @@ export function QuizFormBody({
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
+  }, [saving]);
+
+  // État « vérification des harnais » : seulement si l'attente dure (cf. CHECKING_NOTICE_DELAY_MS).
+  const [slowSave, setSlowSave] = useState(false);
+  useEffect(() => {
+    if (!saving) return undefined;
+    const timer = window.setTimeout(() => setSlowSave(true), CHECKING_NOTICE_DELAY_MS);
+    return () => {
+      window.clearTimeout(timer);
+      setSlowSave(false);
+    };
   }, [saving]);
 
   return (
@@ -269,7 +287,7 @@ export function QuizFormBody({
         {/* Toujours présente (région annoncée par les lecteurs d'écran à son remplissage), hors
             de la barre flex : vide, elle ne décale pas les boutons (gap). */}
         <div role="status" className={styles.footerStatus}>
-          {saving && isPublished ? t.checkingHarnesses : ''}
+          {saving && slowSave && isPublished ? t.checkingHarnesses : ''}
         </div>
         <div className={styles.footer}>
           <span className={styles.footerSpacer} />

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
-import { QuizFormBody } from './QuizFormPopup';
+import { render, screen, fireEvent, cleanup, act } from '@testing-library/react';
+import { CHECKING_NOTICE_DELAY_MS, QuizFormBody } from './QuizFormPopup';
 import { EditorShell } from './EditorShell';
 import { defaultQuizFormLabels } from './quizFormLabels';
 import { type Question, type Quiz } from '../../types/domain';
@@ -182,12 +182,21 @@ describe('QuizFormBody — enregistrement en cours (#116 : vérification des har
     expect((screen.getByRole('button', { name: t.cancel }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('quiz publié : état « vérification des harnais » annoncé ; non publié : rien', () => {
-    renderForm({ isPublished: true }, { saving: true });
-    expect(screen.getByRole('status').textContent).toBe(t.checkingHarnesses);
-    cleanup();
-    renderForm({ isPublished: false }, { saving: true });
-    expect(screen.getByRole('status').textContent).toBe('');
+  it('quiz publié : état « vérification des harnais » annoncé seulement si l’attente dure ; non publié : rien', () => {
+    vi.useFakeTimers();
+    try {
+      renderForm({ isPublished: true }, { saving: true });
+      act(() => vi.advanceTimersByTime(CHECKING_NOTICE_DELAY_MS - 1));
+      expect(screen.getByRole('status').textContent).toBe(''); // enregistrement ordinaire : rien
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole('status').textContent).toBe(t.checkingHarnesses);
+      cleanup();
+      renderForm({ isPublished: false }, { saving: true });
+      act(() => vi.advanceTimersByTime(CHECKING_NOTICE_DELAY_MS));
+      expect(screen.getByRole('status').textContent).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('hors enregistrement : corps actif, aucun état', () => {
