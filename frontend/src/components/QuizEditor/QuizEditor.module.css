@@ -609,7 +609,6 @@
        plus sur une ligne → on les fait remplir la largeur, par rangées. */
     .footer { flex-wrap: wrap; }
     .footerSpacer { display: none; }
-    .footerStatus:not(:empty) { flex: 1 1 100%; } /* état sur sa propre ligne */
     .footer .outlineButton,
     .footer .ghostButton,
     .footer .primaryButton {
@@ -893,8 +892,8 @@
 .footerStatus {
     font-size: 0.8125rem;
     color: var(--text-muted);
-    min-width: 0;
 }
+.footerStatus:not(:empty) { margin-bottom: 0.625rem; }
 /* Pas de `display: none` à vide : une région masquée n'est pas annoncée à son remplissage. */
 .ghostButton, .primaryButton {
     display: inline-flex;

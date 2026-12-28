@@ -266,11 +266,12 @@ export function QuizFormBody({
       </div>
 
       <EditorFooter>
+        {/* Toujours présente (région annoncée par les lecteurs d'écran à son remplissage), hors
+            de la barre flex : vide, elle ne décale pas les boutons (gap). */}
+        <div role="status" className={styles.footerStatus}>
+          {saving && isPublished ? t.checkingHarnesses : ''}
+        </div>
         <div className={styles.footer}>
-          {/* Toujours présente (région annoncée par les lecteurs d'écran à son remplissage). */}
-          <span role="status" className={styles.footerStatus}>
-            {saving && isPublished ? t.checkingHarnesses : ''}
-          </span>
           <span className={styles.footerSpacer} />
           <button type="button" className={styles.ghostButton} disabled={saving} onClick={onCancel}>
             {t.cancel}
