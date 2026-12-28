@@ -141,7 +141,9 @@ compile mais pas contre l'API de l'énoncé, harnais de l'enseignant qui ne comp
 l'extraction, nom réservé, membre absent signalé par le serveur C# à réflexion) — et un cas
 arrêté par son **temps limite** (exécution ou compilation, tous les langages : rien ne distingue
 un code trop lent d'un serveur chargé ; dans les interprétés, une mémoire épuisée arrive aussi par
-SIGKILL et suit la même voie) — n'est ni une note
+SIGKILL et suit la même voie ; le temps dépassé y est lu sur le drapeau `temps_depasse` que pose
+le superviseur, jamais sur le seul signal, que le code soumis peut envoyer lui-même au noteur
+sous le même UID) — n'est ni une note
 ni une panne : cause `revoir` dans le superviseur, `a_revoir` dans sa sortie, 502 de cause
 `a_revoir` (avec le diagnostic) sur le chemin interne, et core garde la tentative « à revoir »
 **tout de suite**, sans compter d'échec. L'enseignant y lit le diagnostic, puis relance la

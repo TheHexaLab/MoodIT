@@ -204,10 +204,11 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         supervisor.RUNNERS["Java"] = fake_runner
         return supervisor.execute_case("Java", {"index": 0}, 10)[0]
 
-    def _run_expired(self, case, issue):
+    def _run_expired(self, case, issue, compile_error=None, arm=True):
         def fake_runner(case_dir, env, timeout_s, case_index):
-            supervisor.EXIT_STATE.expired = True
-            return issue, None
+            if arm:
+                supervisor.EXIT_STATE.expired = True
+            return issue, compile_error
 
         supervisor.RUNNERS["Java"] = fake_runner
         return supervisor.execute_case("Java", case, 10)[0]
@@ -221,6 +222,19 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
             self.assertTrue(issue.timed_out)
             self.assertTrue(issue.detail.startswith(supervisor.TIME_LIMIT_REVIEW))
             self.assertIn(detail, issue.detail)
+        # Exécution du COUPLE expirée (run_pair) : le runner rend timed_out=True SANS armer
+        # EXIT_STATE — chemin réel des six langages compilés, qui restait un 0.
+        pair = self._run_expired({"index": 0}, supervisor.CaseOutcome(
+            False, "Interrompu (temps limite dépassé)", ran=True, timed_out=True), arm=False)
+        self.assertEqual("revoir", pair.cause)
+        self.assertTrue(supervisor.job_review("ok", [pair]))
+        self.assertEqual(("time_limit", None), supervisor.case_reason(pair, "ok"))
+        # Compilation du SERVEUR GÉNÉRÉ expirée (préfixe STUDENT_BUILD_ERROR, sortie qui n'est
+        # pas celle du code seul) : relecture, et rien de son texte dans la raison.
+        built = self._run_expired({"index": 0}, None,
+                                  compile_error=supervisor.STUDENT_BUILD_ERROR + " :\nserveur.go:9")
+        self.assertEqual("revoir", built.cause)
+        self.assertEqual(("time_limit", None), supervisor.case_reason(built, "ok"))
         # Canari : traitement inchangé (canary_verdict) ; cause déjà posée : gardée.
         canary = self._run_expired({"index": 1, "canary": True},
                                    supervisor.CaseOutcome(False, "x", ran=True))
@@ -230,6 +244,21 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertEqual("espace", kept.cause)
         # Réussi avant l'expiration d'un autre processus : rien ne change.
         self.assertIsNone(self._run_expired({"index": 0}, supervisor.CaseOutcome(True, None, ran=True)).cause)
+
+    def test_exec_stage_says_time_limit_only_when_the_supervisor_killed_it(self):
+        # #116 : en mode exec, le code soumis partage l'UID du noteur et peut le tuer par un
+        # SIGKILL. Seul le superviseur dit « temps dépassé » ; un SIGKILL venu d'ailleurs, non.
+        with tempfile.TemporaryDirectory() as d:
+            out, err = os.path.join(d, "o"), os.path.join(d, "e")
+            for path in (out, err):
+                open(path, "w").close()
+            expired = supervisor.exec_stage(None, True, out, err)
+            self.assertEqual(("SIGKILL", True), (expired["signal"], expired["temps_depasse"]))
+            killed = supervisor.exec_stage(-9, False, out, err)
+            # « SIGKILL » sous Linux (le runner) ; « SIG9 » là où signal.SIGKILL n'existe pas.
+            self.assertIn(killed["signal"], ("SIGKILL", "SIG9"))
+            self.assertFalse(killed["temps_depasse"])
+            self.assertFalse(supervisor.exec_stage(0, False, out, err)["temps_depasse"])
 
     def test_case_reason_for_the_student_never_carries_the_raw_detail(self):
         # #116 : l'étudiant voit une raison FIXE ; le détail brut peut citer le harnais (assertion,
@@ -251,6 +280,10 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertEqual(("budget", None), reason(O(False, "x", cause="budget", skipped=True), "ok"))
         self.assertEqual(("environment", None), reason(O(False, "x", cause="espace"), "ok"))
         self.assertEqual(("platform", None), reason(O(False, "x", cause="interrompu"), "ok"))
+        # Compilation du NOTEUR expirée : timed_out ET interrompu → panne de plateforme.
+        aborted = O(False, "x", cause="interrompu")
+        aborted.timed_out = True
+        self.assertEqual(("platform", None), reason(aborted, "ok"))
         build = O(False, supervisor.STUDENT_BUILD_ERROR + " :\nseul.cs(3,1): error CS1002", ran=False)
         self.assertEqual(("compile_error", "seul.cs(3,1): error CS1002"), reason(build, "ok"))
         # Le même préfixe sur un cas qui a TOURNÉ (stderr choisi par le code soumis) : pas une

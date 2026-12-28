@@ -344,6 +344,34 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     expect(region.tabIndex).toBe(0);
   });
 
+  it('même erreur de compilation sur tous les cas : un seul bloc, sous la liste', () => {
+    const output = 'seul.c:2: error';
+    renderTests([
+      { name: 'A', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
+      { name: 'B', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
+    ]);
+    expect(screen.getAllByText('Ton code ne compile pas.')).toHaveLength(2);
+    const regions = screen.getAllByRole('region');
+    expect(regions).toHaveLength(1);
+    expect(regions[0].getAttribute('aria-label')).toBe('Erreur de compilation de ton code');
+    expect(regions[0].textContent).toBe(output);
+  });
+
+  it('avis « vaut 0 » surchargeable (popup « Tester » de l’enseignant)', () => {
+    render(
+      <CodingQuestion
+        question={codingQuestion('C')}
+        mode="review"
+        answer={{ kind: 'coding', code: 'x' }}
+        onChange={noop}
+        labels={{ notGradedNotice: 'Avis enseignant' }}
+        result={{ questionId: 1, earned: 0, max: 1, tests: [{ name: 'A', passed: false, weight: 1, reason: 'not_graded' }] }}
+      />
+    );
+    expect(screen.getByText('Avis enseignant')).toBeTruthy();
+    expect(screen.queryByText(/vaut 0 pour ce quiz/)).toBeNull();
+  });
+
   it('question formative non corrigeable : avis « vaut 0 » au-dessus des cas', () => {
     renderTests([
       { name: 'A', passed: false, weight: 1, reason: 'not_graded' },

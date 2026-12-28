@@ -218,6 +218,30 @@ class ExecutionClientTest {
     }
 
     @Test
+    @DisplayName("Raison de chaque cas lue dans la réponse : 200 (verdicts) et 502 « a_revoir » (cases)")
+    void grade_readsCaseReasons() throws Exception {
+        // #116 : la raison montrée à l'étudiant vient d'execution-service ; un champ renommé ou
+        // mal lu retomberait en silence sur « aucune raison ».
+        String url = startStub(200,
+                "[{\"name\":\"cas A\",\"weight\":2,\"passed\":true,\"detail\":null,\"reason\":null},"
+                        + "{\"name\":\"cas B\",\"weight\":1,\"passed\":false,\"detail\":\"brut\","
+                        + "\"reason\":\"compile_error\",\"reasonDetail\":\"seul.c:2: error\"}]", 0);
+        assertThat(client(url, 2_000, 2_000).grade("C", "code", TWO_HARNESSES, null, null)).containsExactly(
+                CodeVerdict.pass(), new CodeVerdict(false, CodeVerdict.COMPILE_ERROR, "seul.c:2: error"));
+        server.stop(0);
+
+        String review = startStub(502, "{\"detail\":\"cas B : temps limite\",\"cause\":\"a_revoir\","
+                + "\"cases\":[{\"name\":\"cas A\",\"review\":false,\"detail\":\"\",\"reason\":null},"
+                + "{\"name\":\"cas B\",\"review\":true,\"detail\":\"x\",\"reason\":\"time_limit\"}]}", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> client(review, 2_000, 2_000).grade("Python", "code", TWO_HARNESSES, null, null))
+                .isInstanceOfSatisfying(com.moodit.core_service.exception.CodeVerificationNeedsReviewException.class,
+                        e -> assertThat(e.getCaseReasons()).containsExactly(null, CodeVerdict.TIME_LIMIT));
+        server.stop(0);
+        server = null;
+    }
+
+    @Test
     @DisplayName("502 de cause « a_revoir » → exception dédiée portant le diagnostic, borné")
     void evaluate_needsReview_carriesReason() throws Exception {
         // #116 : un harnais n'a pas pu tourner. Core garde la tentative pour l'enseignant, avec

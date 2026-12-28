@@ -483,6 +483,14 @@ class ExecutionServiceTest {
         runnerRun(files -> new RunnerExec.Stage("", "Interrompu (signal SIGKILL)", 1, null, null));
         assertThat(limiter.asInternal(() -> svc.evaluate(oneTest("Python", "x", "return True"))))
                 .singleElement().satisfies(t -> assertThat(t.passed()).isFalse());
+        // SIGKILL envoyé par le code soumis lui-même (kill -9 de son parent, le noteur), sans le
+        // drapeau temps_depasse du superviseur : un plantage, noté — pas une relecture.
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, false));
+        assertThat(limiter.asInternal(() -> svc.evaluate(oneTest("Python", "x", "return True"))))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.passed()).isFalse();
+                    assertThat(t.reason()).isEqualTo(FailureReason.CRASH);
+                });
         // Le « Tester » public garde le verdict.
         runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
         assertThat(svc.evaluate(oneTest("Python", "while True: pass", "return True")))

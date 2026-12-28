@@ -658,6 +658,18 @@ describe('QuizView — tentative à revoir par l’enseignant (#116)', () => {
     );
   });
 
+  it('toutes les questions en attente : pas de « les autres questions »', async () => {
+    renderView({
+      quiz: makeQuiz({ allowRetry: false }),
+      attempts: [
+        { id: 9, attemptNo: 1, earned: null, max: 3, status: 'review', reviewQuestionIds: [1, 2, 3] },
+      ],
+    });
+    await waitFor(() =>
+      expect(screen.getByText("Questions en attente de l'enseignant : 1, 2 et 3.")).toBeTruthy()
+    );
+  });
+
   it('plusieurs questions en attente : liste « 1 et 3 »', async () => {
     renderView({
       quiz: makeQuiz({ allowRetry: false }),

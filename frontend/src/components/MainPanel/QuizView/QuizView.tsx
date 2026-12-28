@@ -207,7 +207,9 @@ const QuizView: React.FC<QuizViewProps> = ({
     .map((q, i) => (reviewIds.includes(q.id) ? i + 1 : null))
     .filter((n): n is number => n !== null);
   const reviewQuestionsText =
-    reviewNumbers.length > 0 ? t.awaitingReviewQuestions(reviewNumbers) : null;
+    reviewNumbers.length > 0
+      ? t.awaitingReviewQuestions(reviewNumbers, reviewNumbers.length < questions.length)
+      : null;
 
   // Relance de l'enseignant aboutie sur la tentative AFFICHÉE (même id, message d'attente →
   // résumé) : la barre du message d'attente est démontée, celle du résumé montée. Sans rien de

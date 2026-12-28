@@ -35,8 +35,19 @@ public class RunnerExec {
      * OPTIONNEL du contrat : le superviseur actuel ne l'alimente jamais (il met tout dans
      * {@code stderr}) — il n'est lu qu'en repli par {@code firstNonBlank}. À retirer si le
      * contrat se stabilise sans lui.
+     *
+     * <p>{@code timedOut} : le SUPERVISEUR a tué l'étape à son temps limite (champ
+     * {@code temps_depasse}). Seul ce drapeau dit un temps dépassé (#116) : un {@code SIGKILL}
+     * peut aussi venir du code soumis, qui partage l'UID du noteur en mode exec et peut le tuer.
      */
-    public record Stage(String stdout, String stderr, Integer code, String signal, String message) {}
+    public record Stage(String stdout, String stderr, Integer code, String signal, String message,
+            boolean timedOut) {
+
+        /** Étape dont le temps dépassé se déduit du signal (tests : SIGKILL = temps limite). */
+        public Stage(String stdout, String stderr, Integer code, String signal, String message) {
+            this(stdout, stderr, code, signal, message, "SIGKILL".equals(signal));
+        }
+    }
 
     /** Résultat complet ; {@code compile} est null pour les langages sans compilation. */
     public record Result(Stage compile, Stage run, String message) {}
@@ -167,6 +178,9 @@ public class RunnerExec {
                 node.path("stderr").asString(""),
                 node.path("code").isNumber() ? node.path("code").asInt() : null,
                 node.path("signal").isString() ? node.path("signal").asString() : null,
-                null);
+                null,
+                // Absent (image runner d'une autre version) : pas un temps dépassé — un SIGKILL
+                // seul ne vaut jamais relecture.
+                node.path("temps_depasse").asBoolean(false));
     }
 }

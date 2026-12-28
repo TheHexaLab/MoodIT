@@ -2065,17 +2065,21 @@ def case_reason(outcome, canaries):
         return REASON_TAMPERING, None
     if outcome.passed:
         return None, None
+    cause = outcome.cause
+    # La PLATEFORME d'abord : une compilation du noteur expirée est aussi « timed_out », mais ce
+    # n'est pas le temps limite du code soumis.
+    if cause in ("erreur", "interrompu"):
+        return REASON_PLATFORM, None
+    if cause in ("espace", "environnement"):
+        return REASON_ENVIRONMENT, None
+    # Avant tout texte : une compilation expirée du serveur généré porte le préfixe
+    # STUDENT_BUILD_ERROR avec une sortie qui n'est pas celle du code soumis seul.
     if outcome.timed_out:
         return REASON_TIME_LIMIT, None
-    cause = outcome.cause
     if cause == "revoir":
         return REASON_NOT_GRADED, None
     if cause == "budget":
         return REASON_BUDGET, None
-    if cause in ("espace", "environnement"):
-        return REASON_ENVIRONMENT, None
-    if cause in ("erreur", "interrompu"):
-        return REASON_PLATFORM, None
     detail = outcome.detail or ""
     if not outcome.ran and detail.startswith(STUDENT_BUILD_ERROR + " :\n"):
         # Sortie du compilateur sur le code soumis SEUL (le serveur généré expiré, lui, est
@@ -10915,7 +10919,11 @@ def execute_case(language, case, timeout_s):
                               else "revoir" if review else None)
     if EXIT_STATE.killed_by_signal and not outcome.passed:
         outcome.killed = True
-    if EXIT_STATE.expired and not outcome.passed:
+    # Deux sources : EXIT_STATE.expired (run_proc, compilations) et outcome.timed_out, que les
+    # runners posent eux-mêmes quand le COUPLE noteur/étudiant dépasse son temps limite
+    # (run_pair n'arme pas EXIT_STATE) — sans la seconde, une exécution expirée des compilés
+    # restait un 0.
+    if (EXIT_STATE.expired or outcome.timed_out) and not outcome.passed:
         # Vaut aussi pour une COMPILATION expirée, que les runners rapportent en simple
         # « Échec de compilation » : c'est une cause NON CONCLUANTE, pas un sabotage.
         outcome.timed_out = True
@@ -11060,9 +11068,13 @@ def exec_stage(code, timed_out, out_path, err_path):
         except ValueError:
             signal_name = "SIG" + str(-code)
         code = None
+    # `temps_depasse` : posé par le superviseur SEUL, qui a tué l'étape au temps limite. Le
+    # signal n'y suffit pas : en mode exec, le code soumis partage l'UID du noteur et peut le
+    # tuer lui-même par un SIGKILL — lu comme un temps dépassé, son 0 devenait une relecture
+    # (#116, ExecutionService.noteTimeLimit).
     return {"stdout": bound_json(read_capped(out_path, EXEC_OUTPUT_CAP)),
             "stderr": bound_json(read_capped(err_path, EXEC_OUTPUT_CAP)),
-            "code": code, "signal": signal_name}
+            "code": code, "signal": signal_name, "temps_depasse": bool(timed_out)}
 
 
 def exec_env(work):

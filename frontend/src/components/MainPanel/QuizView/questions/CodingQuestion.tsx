@@ -90,6 +90,14 @@ function TestResults({
   const totalWeight = tests.reduce((sum, test) => sum + test.weight, 0);
   // Quiz formatif : la question non corrigeable vaut 0 (#116) — le dire une fois, au-dessus.
   const notGraded = tests.some((t) => !t.passed && t.reason === 'not_graded');
+  // Erreur de compilation du code seul (#116) : la même pour chaque cas, puisque c'est le même
+  // code. Montrée UNE fois sous la liste quand tous les cas qui en portent une ont la même ;
+  // sinon sous chaque cas.
+  const shownDetails = tests.filter((t) => !t.passed && !t.detail && t.reasonDetail);
+  const sharedDetail =
+    shownDetails.length > 1 && shownDetails.every((t) => t.reasonDetail === shownDetails[0].reasonDetail)
+      ? shownDetails[0].reasonDetail
+      : null;
 
   return (
     <div className={styles.testsBlock}>
@@ -121,7 +129,7 @@ function TestResults({
             {!t.passed && t.reason && labels.failureReasons[t.reason] && (
               <span className={styles.testReason}>{labels.failureReasons[t.reason]}</span>
             )}
-            {!t.passed && !t.detail && t.reasonDetail && (
+            {!t.passed && !t.detail && t.reasonDetail && !sharedDetail && (
               <pre
                 className={[styles.testDetail, styles.testDetailOutput].join(' ')}
                 tabIndex={0}
@@ -152,6 +160,16 @@ function TestResults({
           </div>
         ))}
       </div>
+      {sharedDetail && (
+        <pre
+          className={[styles.testDetail, styles.testDetailOutput, styles.testDetailShared].join(' ')}
+          tabIndex={0}
+          role="region"
+          aria-label={labels.sharedReasonDetailAria}
+        >
+          {sharedDetail}
+        </pre>
+      )}
     </div>
   );
 }

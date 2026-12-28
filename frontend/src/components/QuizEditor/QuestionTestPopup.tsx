@@ -131,6 +131,7 @@ export function QuestionTestBody({
             result={result ?? undefined}
             onChange={setAnswer}
             onRunCode={onRunCode}
+            labels={{ notGradedNotice: t.notGradedNotice }}
           />
         </QuestionCard>
       </div>

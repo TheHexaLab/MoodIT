@@ -134,13 +134,17 @@ public class DockerEvaluator {
      * À appeler AVANT de prendre une place du sandbox (aucun conteneur n'est nécessaire —
      * sous saturation, le rejet explicite vaut mieux qu'un 429).
      */
+    private static final String RESERVED_MARKER_REFUSAL =
+            "Marqueur réservé « __MOODIT_ » dans le code soumis — retire-le pour être corrigé.";
+
     public static List<TestResult> reservedMarkerRejection(String code, List<TestCaseInput> cases) {
         if (code == null || !code.contains(RESERVED_MARKER)) {
             return null;
         }
         return cases.stream()
-                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false,
-                        "Marqueur réservé « __MOODIT_ » dans le code soumis — retire-le pour être corrigé."))
+                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false, RESERVED_MARKER_REFUSAL)
+                        // Motif montré à l'étudiant (#116) : texte fixe, sans rien du harnais.
+                        .withReason(FailureReason.REFUSED, RESERVED_MARKER_REFUSAL))
                 .toList();
     }
 
@@ -235,8 +239,10 @@ public class DockerEvaluator {
         } else {
             return null;
         }
+        // Motif montré à l'étudiant (#116) : il ne cite que SON code (nom de classe) et du texte fixe.
         return cases.stream()
-                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false, detail))
+                .map(c -> new TestResult(c.name(), c.effectiveWeight(), false, detail)
+                        .withReason(FailureReason.REFUSED, detail))
                 .toList();
     }
 
@@ -596,10 +602,6 @@ public class DockerEvaluator {
         return results;
     }
 
-    /**
-     * Ligne témoin que le superviseur écrit sur SON stderr juste avant de prendre en charge le
-     * code soumis (miroir de {@code SUBMITTED_CODE_STAGE} dans {@code supervisor.py}).
-     */
     /** Raisons du superviseur montrées à l'étudiant ; toute autre valeur devient null. */
     private static final java.util.Set<String> KNOWN_REASONS = java.util.Set.of(
             FailureReason.FAILED, FailureReason.COMPILE_ERROR, FailureReason.CRASH,
@@ -622,6 +624,10 @@ public class DockerEvaluator {
         return reason.length() <= MAX_REVIEW_REASON ? reason : reason.substring(0, MAX_REVIEW_REASON);
     }
 
+    /**
+     * Ligne témoin que le superviseur écrit sur SON stderr juste avant de prendre en charge le
+     * code soumis (miroir de {@code SUBMITTED_CODE_STAGE} dans {@code supervisor.py}).
+     */
     static final String SUBMITTED_CODE_STAGE = "moodit-supervisor: submitted-code-stage";
 
     /**

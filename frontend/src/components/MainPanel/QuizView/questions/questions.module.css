@@ -420,6 +420,15 @@
     overflow-wrap: break-word;
 }
 
+/* Erreur de compilation commune à tous les cas (#116), une fois sous la liste : sans le
+   retrait d'un cas, puisqu'elle n'appartient à aucun. */
+.testDetailShared {
+    display: block;
+    width: 100%;
+    margin-top: 0.5rem;
+    padding-left: 0;
+}
+
 /* Question formative non corrigeable (#116) : avis au-dessus des cas. */
 .testNotice {
     margin: 0.25rem 0 0.5rem;

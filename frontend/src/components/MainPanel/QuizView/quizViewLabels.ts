@@ -68,7 +68,7 @@ export interface QuizViewLabels {
    * Questions qui attendent l'enseignant (#116), par leur numéro dans le quiz ; les autres
    * gardent leur correction automatique.
    */
-  awaitingReviewQuestions: (numbers: number[]) => string;
+  awaitingReviewQuestions: (numbers: number[], othersGraded: boolean) => string;
   /** Annonce (lecteur d'écran) quand la relance de l'enseignant aboutit sur la tentative affichée. */
   reviewGraded: string;
   /** Titre du popup d'erreur de soumission. */
@@ -129,10 +129,11 @@ export const defaultQuizViewLabels: QuizViewLabels = {
   awaitingReviewTitle: 'Tentative transmise à votre enseignant',
   awaitingReview:
     "La correction automatique de votre code n'a pas abouti (par exemple, temps limite dépassé). Votre tentative est enregistrée et votre enseignant va la corriger : vous recevrez votre résultat ici.",
-  awaitingReviewQuestions: (numbers) =>
-    numbers.length === 1
-      ? `Question en attente de l'enseignant : ${numbers[0]}. Les autres questions sont corrigées automatiquement.`
-      : `Questions en attente de l'enseignant : ${numbers.slice(0, -1).join(', ')} et ${numbers[numbers.length - 1]}. Les autres questions sont corrigées automatiquement.`,
+  awaitingReviewQuestions: (numbers, othersGraded) =>
+    (numbers.length === 1
+      ? `Question en attente de l'enseignant : ${numbers[0]}.`
+      : `Questions en attente de l'enseignant : ${numbers.slice(0, -1).join(', ')} et ${numbers[numbers.length - 1]}.`) +
+    (othersGraded ? ' Les autres questions sont corrigées automatiquement.' : ''),
   reviewGraded: 'Votre tentative a été corrigée : son résultat est affiché.',
   errorTitle: 'Soumission impossible',
   pendingTitle: 'Correction en cours',

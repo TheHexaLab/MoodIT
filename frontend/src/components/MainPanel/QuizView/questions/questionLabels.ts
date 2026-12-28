@@ -35,6 +35,8 @@ export interface QuestionLabels {
    * (formatif) : elle vaut 0 (#116).
    */
   notGradedNotice: string;
+  /** aria-label de l'erreur de compilation commune à tous les cas, montrée une fois. */
+  sharedReasonDetailAria: string;
   /** aria-label de l'erreur de compilation du code soumis (bloc défilant). */
   reasonDetailAria: (testName: string) => string;
   /** aria-label du diagnostic de plusieurs lignes d'un harnais en échec (bloc défilant). */
@@ -71,6 +73,7 @@ export const defaultQuestionLabels: QuestionLabels = {
   },
   notGradedNotice:
     'Cette question n’a pas pu être corrigée automatiquement : elle vaut 0 pour ce quiz.',
+  sharedReasonDetailAria: 'Erreur de compilation de ton code',
   reasonDetailAria: (testName) => `Erreur de compilation de ton code (« ${testName} »)`,
   testDetailAria: (testName) => `Diagnostic du harnais « ${testName} »`,
   codeAria: (language) => `Éditeur de code (${language})`,

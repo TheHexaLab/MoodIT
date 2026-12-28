@@ -163,12 +163,12 @@ public class ExecutionService {
             + "trop lent ou serveur chargé, à trancher par l'enseignant";
 
     private static void noteTimeLimit(RunnerExec.Stage run) {
-        if (run != null && run.signal() != null) {
-            if ("SIGKILL".equals(run.signal())) {
-                TRACE.get().timeLimited = true;
-            } else {
-                TRACE.get().signaled = true;
-            }
+        // Temps dépassé lu sur le drapeau du SUPERVISEUR, pas sur le nom du signal : un SIGKILL
+        // envoyé par le code soumis au noteur (même UID en mode exec) est un plantage, noté.
+        if (run != null && run.timedOut()) {
+            TRACE.get().timeLimited = true;
+        } else if (run != null && run.signal() != null) {
+            TRACE.get().signaled = true;
         }
     }
 

@@ -117,6 +117,16 @@ class RunnerExecTest {
                 List.of(new RunnerExec.File("main.py", "x")), null, null);
         assertThat(killed.run().code()).isNull();
         assertThat(killed.run().signal()).isEqualTo("SIGKILL");
+        // #116 : un SIGKILL SANS le drapeau du superviseur n'est pas un temps dépassé — le code
+        // soumis peut tuer le noteur lui-même (même UID en mode exec).
+        assertThat(killed.run().timedOut()).isFalse();
+
+        supervisorReturns("""
+                {"v":1,"compile":null,
+                 "run":{"stdout":"","stderr":"","code":null,"signal":"SIGKILL","temps_depasse":true}}
+                """);
+        assertThat(runner.execute("python", List.of(new RunnerExec.File("main.py", "x")), null, null)
+                .run().timedOut()).isTrue();
     }
 
     @Test

@@ -482,7 +482,17 @@ class DockerEvaluatorTest {
         });
         // Témoin : la même règle s'applique bien en Java.
         assertThat(DockerEvaluator.reservedNameRejection("Java", "public class MooditCalcul { }", cases))
-                .singleElement().satisfies(r -> assertThat(r.detail()).contains("réservé"));
+                .singleElement().satisfies(r -> {
+                    assertThat(r.detail()).contains("réservé");
+                    // #116 : le motif (son code + texte fixe) va à l'étudiant.
+                    assertThat(r.reason()).isEqualTo(FailureReason.REFUSED);
+                    assertThat(r.reasonDetail()).isEqualTo(r.detail());
+                });
+        assertThat(DockerEvaluator.reservedMarkerRejection("int __MOODIT_x;", cases))
+                .singleElement().satisfies(r -> {
+                    assertThat(r.reason()).isEqualTo(FailureReason.REFUSED);
+                    assertThat(r.reasonDetail()).contains("__MOODIT_");
+                });
     }
 
     @Test
