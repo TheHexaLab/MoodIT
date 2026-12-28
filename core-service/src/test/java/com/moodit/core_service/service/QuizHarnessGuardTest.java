@@ -257,7 +257,7 @@ class QuizHarnessGuardTest {
     }
 
     @Test
-    @DisplayName("Exécuteur arrêté (fermeture) → 503 « impossible », rien de bloqué")
+    @DisplayName("Exécuteur arrêté (fermeture) : la lecture des tâches est refusée → 503 « impossible »")
     void executeurArrete() {
         tasks(task(1, harness("a")));
         guard.shutdown();
@@ -341,23 +341,103 @@ class QuizHarnessGuardTest {
         verify(client, times(QuizHarnessGuard.MAX_RESULTS + 1)).probe(any(), any(), any(), any(), anyLong());
     }
 
+    /** Lance {@code requirePublishable} sur un fil à part ; rend ce fil, l'issue dans {@code thrown}
+     *  et l'état du drapeau d'interruption à la sortie dans {@code interruptedAfter}. */
+    private Thread publishInThread(QuizHarnessGuard target, AtomicReference<Throwable> thrown,
+            AtomicReference<Boolean> interruptedAfter) {
+        return Thread.ofPlatform().start(() -> {
+            try {
+                target.requirePublishable(7, dto, USER);
+            } catch (Throwable e) {
+                thrown.set(e);
+            }
+            interruptedAfter.set(Thread.currentThread().isInterrupted());
+        });
+    }
+
     @Test
-    @DisplayName("Requête interrompue en attente → 503 « impossible », drapeau d'interruption rétabli")
+    @DisplayName("Requête interrompue PENDANT l'attente de la sonde → 503 « impossible », drapeau rétabli")
     void attenteInterrompue() throws Exception {
+        QuizHarnessGuard patient = new QuizHarnessGuard(quizService, client, executor, 10_000, now::get);
         tasks(task(1, harness("a")));
+        CountDownLatch inProbe = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         when(client.probe(any(), any(), any(), any(), anyLong())).thenAnswer(inv -> {
+            inProbe.countDown();
             release.await(10, TimeUnit.SECONDS);
             return List.of();
         });
-        Thread.currentThread().interrupt();
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        AtomicReference<Boolean> interruptedAfter = new AtomicReference<>();
+        Thread caller = publishInThread(patient, thrown, interruptedAfter);
         try {
-            assertThatThrownBy(() -> guard.requirePublishable(7, dto, null))
-                    .isInstanceOfSatisfying(HarnessCheckUnavailableException.class, e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
-            assertThat(Thread.interrupted()).isTrue();
+            assertThat(inProbe.await(5, TimeUnit.SECONDS)).isTrue(); // la requête attend la sonde
+            caller.interrupt();
+            caller.join(5_000);
+            assertThat(thrown.get()).isInstanceOfSatisfying(HarnessCheckUnavailableException.class,
+                    e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
+            assertThat(interruptedAfter.get()).isTrue();
+        } finally {
+            release.countDown();
+            patient.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("Requête interrompue PENDANT la lecture des tâches → 503 « impossible », drapeau rétabli")
+    void lectureInterrompue() throws Exception {
+        CountDownLatch inRead = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(quizService.harnessProbeTasks(7, dto)).thenAnswer(inv -> {
+            inRead.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return List.of();
+        });
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        AtomicReference<Boolean> interruptedAfter = new AtomicReference<>();
+        Thread caller = publishInThread(guard, thrown, interruptedAfter);
+        try {
+            assertThat(inRead.await(5, TimeUnit.SECONDS)).isTrue();
+            caller.interrupt();
+            caller.join(5_000);
+            assertThat(thrown.get()).isInstanceOfSatisfying(HarnessCheckUnavailableException.class,
+                    e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
+            assertThat(interruptedAfter.get()).isTrue();
         } finally {
             release.countDown();
         }
+    }
+
+    @Test
+    @DisplayName("Sonde refusée par l'exécuteur (lecture acceptée) → 503 « impossible », sonde retirée : le nouvel essai en relance une")
+    void sondeRefuseeParLExecuteur() {
+        java.util.concurrent.atomic.AtomicInteger executions = new java.util.concurrent.atomic.AtomicInteger();
+        ExecutorService rejectsSecond = new java.util.concurrent.AbstractExecutorService() {
+            @Override public void execute(Runnable command) {
+                if (executions.incrementAndGet() == 2) {
+                    throw new java.util.concurrent.RejectedExecutionException("plein");
+                }
+                executor.execute(command);
+            }
+            @Override public void shutdown() { executor.shutdown(); }
+            @Override public List<Runnable> shutdownNow() { return executor.shutdownNow(); }
+            @Override public boolean isShutdown() { return executor.isShutdown(); }
+            @Override public boolean isTerminated() { return executor.isTerminated(); }
+            @Override public boolean awaitTermination(long t, TimeUnit u) throws InterruptedException {
+                return executor.awaitTermination(t, u);
+            }
+        };
+        QuizHarnessGuard fragile = new QuizHarnessGuard(quizService, client, rejectsSecond, 2_000, now::get);
+        tasks(task(1, harness("a")));
+        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+        // 1 : lecture acceptée ; 2 : sonde refusée.
+        assertThatThrownBy(() -> fragile.requirePublishable(7, dto, USER))
+                .isInstanceOfSatisfying(HarnessCheckUnavailableException.class,
+                        e -> assertThat(e.state()).isEqualTo(HarnessCheckUnavailableException.State.UNAVAILABLE));
+        verify(client, never()).probe(any(), any(), any(), any(), anyLong());
+        // Nouvel essai : la sonde refusée ne bloque pas la place, une nouvelle part.
+        assertThatCode(() -> fragile.requirePublishable(7, dto, USER)).doesNotThrowAnyException();
+        verify(client, times(1)).probe(any(), any(), any(), any(), anyLong());
     }
 
     @Test
