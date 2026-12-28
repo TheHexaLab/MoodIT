@@ -766,7 +766,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             verify(realtimePublisher).quizAttemptGraded(3L, 4L, ATTEMPT_ID);
             verify(attemptRepository, never()).delete(any(Attempt.class));
             // Correction aboutie : le compte des échecs sans verdict repart de zéro (#116, S4).
-            verify(gradingFailureRepository).deleteById(new GradingFailure.Key(4, 3));
+            verify(gradingFailureRepository).resetFor(4, 3);
         }
 
         @Test
@@ -1067,6 +1067,29 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             when(attemptRepository.findByIdForUpdate(ATTEMPT_ID)).thenReturn(Optional.of(attempt));
         }
 
+        /** Aucun échec compté (ni incrément ni insertion). */
+        private void verifyNoCount() {
+            verify(gradingFailureRepository, never()).incrementFor(any(), any(), any());
+            verify(gradingFailureRepository, never()).insertFirst(any(), any(), any());
+        }
+
+        @Test
+        @DisplayName("Compte effacé entre la lecture et l'incrément (notation manuelle concurrente) → repart de 1, sans erreur")
+        void noVerdict_countResetConcurrently_restartsAtOne() {
+            service.setMaxNoVerdictFailures(3);
+            failsWithoutVerdict();
+            // Lu à 2, mais la ligne a disparu avant l'incrément : 0 ligne touchée.
+            when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
+                    .thenReturn(Optional.of(failures(2)));
+            when(gradingFailureRepository.incrementFor(eq(4), eq(3), any())).thenReturn(0);
+
+            service.gradeAttempt(ATTEMPT_ID);
+
+            verify(gradingFailureRepository).insertFirst(eq(4), eq(3), any());
+            // 1 < 3 : sous le plafond, supprimée (et non gardée sur le 3 de la lecture périmée).
+            verify(attemptRepository).delete(attempt);
+        }
+
         private static GradingFailure failures(int count) {
             GradingFailure f = new GradingFailure();
             f.setQuizId(4);
@@ -1082,12 +1105,9 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
 
             service.gradeAttempt(ATTEMPT_ID);
 
-            ArgumentCaptor<GradingFailure> saved = ArgumentCaptor.forClass(GradingFailure.class);
-            verify(gradingFailureRepository).save(saved.capture());
-            assertThat(saved.getValue().getQuizId()).isEqualTo(4);
-            assertThat(saved.getValue().getUserId()).isEqualTo(3);
-            assertThat(saved.getValue().getNoVerdictCount()).isEqualTo(1);
-            assertThat(saved.getValue().getLastFailureAt()).isNotNull();
+            // Pas encore de compte : premier échec inséré, rien à incrémenter.
+            verify(gradingFailureRepository).insertFirst(eq(4), eq(3), any());
+            verify(gradingFailureRepository, never()).incrementFor(any(), any(), any());
             verify(attemptRepository).delete(attempt);
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, null);
         }
@@ -1098,15 +1118,16 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             failsWithoutVerdict();
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failures(2)));
+            when(gradingFailureRepository.incrementFor(eq(4), eq(3), any())).thenReturn(1);
 
             service.gradeAttempt(ATTEMPT_ID);
 
             assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
             verify(attemptRepository).save(attempt);
             verify(attemptRepository, never()).delete(any(Attempt.class));
-            ArgumentCaptor<GradingFailure> saved = ArgumentCaptor.forClass(GradingFailure.class);
-            verify(gradingFailureRepository).save(saved.capture());
-            assertThat(saved.getValue().getNoVerdictCount()).isEqualTo(3);
+            // 2 + 1 = 3 : au plafond, incrémenté en place (pas d'insertion).
+            verify(gradingFailureRepository).incrementFor(eq(4), eq(3), any());
+            verify(gradingFailureRepository, never()).insertFirst(any(), any(), any());
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
             verifyNoInteractions(submissionTestCaseRepository);
         }
@@ -1126,7 +1147,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             assertThat(attempt.getReviewReason()).isEqualTo("Question 1 — cas 1 : API absente");
             verify(attemptRepository, never()).delete(any(Attempt.class));
             // Pas un échec sans verdict : le compte de l'étudiant ne bouge pas.
-            verify(gradingFailureRepository, never()).save(any());
+            verifyNoCount();
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
             verifyNoInteractions(submissionTestCaseRepository);
         }
@@ -1206,7 +1227,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
                     .containsExactlyInAnyOrder(org.assertj.core.groups.Tuple.tuple(31, false),
                             org.assertj.core.groups.Tuple.tuple(32, false));
             verify(realtimePublisher).quizAttemptGraded(anyLong(), anyLong(), anyLong());
-            verify(gradingFailureRepository, never()).save(any());
+            verifyNoCount();
         }
 
         @Test
@@ -1245,7 +1266,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
 
             service.gradeAttempt(ATTEMPT_ID);
 
-            verify(gradingFailureRepository, never()).save(any());
+            verifyNoCount();
             verify(attemptRepository).delete(attempt);
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, null);
         }
@@ -1266,7 +1287,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
 
             assertThat(attempt.getStatus()).isEqualTo(QuizService.REVIEW);
             verify(attemptRepository, never()).delete(any(Attempt.class));
-            verify(gradingFailureRepository, never()).save(any());
+            verifyNoCount();
             verify(realtimePublisher).quizAttemptFailed(3L, 4L, ATTEMPT_ID, QuizService.REVIEW);
         }
 
@@ -1293,6 +1314,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             failsWithoutVerdict();
             when(gradingFailureRepository.findById(new GradingFailure.Key(4, 3)))
                     .thenReturn(Optional.of(failures(2)));
+            when(gradingFailureRepository.incrementFor(eq(4), eq(3), any())).thenReturn(1);
 
             service.gradeAttempt(ATTEMPT_ID);
 
@@ -1433,7 +1455,7 @@ class QuizServiceSubmissionTest extends QuizServiceTestSupport {
             verify(submissionTestCaseRepository).save(verdict.capture());
             assertThat(verdict.getValue().getTestCase().getId()).isEqualTo(90);
             assertThat(verdict.getValue().getPassed()).isTrue();
-            verify(gradingFailureRepository).deleteById(new GradingFailure.Key(4, 3));
+            verify(gradingFailureRepository).resetFor(4, 3);
             ArgumentCaptor<String> summary = ArgumentCaptor.forClass(String.class);
             verify(auditLogService).record(eq("QUIZ_MANUAL_GRADE"), eq("QUIZ"), eq(4), summary.capture(), any());
             assertThat(summary.getValue()).contains("Tentative 2").contains("Éva Test").contains("à la main");

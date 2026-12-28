@@ -894,24 +894,27 @@ public class QuizService {
     /**
      * Échecs SANS VERDICT de l'auteur sur ce quiz, celui-ci compris s'il en est un (il est alors
      * enregistré). Appelée dans la transaction qui verrouille la tentative : un seul pending existe
-     * par (quiz, étudiant), donc deux échecs du même étudiant ne se croisent pas ici.
+     * par (quiz, étudiant), donc deux échecs du même étudiant ne se croisent pas ici. Une notation
+     * manuelle d'une AUTRE tentative peut en revanche remettre le compte à zéro en même temps :
+     * l'écriture passe par des requêtes directes (cf. GradingFailureRepository), et un compte
+     * effacé entre la lecture et l'incrément repart de 1.
      */
     private int noVerdictFailuresAfter(Attempt attempt, boolean noVerdict) {
-        GradingFailure.Key key = new GradingFailure.Key(attempt.getQuiz().getId(), attempt.getUser().getId());
-        GradingFailure failure = gradingFailureRepository.findById(key).orElse(null);
+        Integer quizId = attempt.getQuiz().getId();
+        Integer userId = attempt.getUser().getId();
+        GradingFailure failure = gradingFailureRepository.findById(new GradingFailure.Key(quizId, userId))
+                .orElse(null);
         if (!noVerdict) {
             return failure == null ? 0 : failure.getNoVerdictCount();
         }
-        if (failure == null) {
-            failure = new GradingFailure();
-            failure.setQuizId(attempt.getQuiz().getId());
-            failure.setUserId(attempt.getUser().getId());
-            failure.setNoVerdictCount(0);
+        LocalDateTime now = LocalDateTime.now();
+        if (failure != null && gradingFailureRepository.incrementFor(quizId, userId, now) > 0) {
+            // Ligne verrouillée par l'incrément jusqu'à la fin de la transaction : la lecture
+            // ci-dessus est à jour (seuls les échecs de l'unique pending l'incrémentent).
+            return failure.getNoVerdictCount() + 1;
         }
-        failure.setNoVerdictCount(failure.getNoVerdictCount() + 1);
-        failure.setLastFailureAt(LocalDateTime.now());
-        gradingFailureRepository.save(failure);
-        return failure.getNoVerdictCount();
+        gradingFailureRepository.insertFirst(quizId, userId, now);
+        return 1;
     }
 
     /**
@@ -1203,8 +1206,7 @@ public class QuizService {
         attemptRepository.save(attempt);
         // Correction ABOUTIE : les échecs sans verdict passés de l'étudiant sur ce quiz ne
         // comptent plus (#116, S4) — le plafond vise une série d'échecs, pas un cumul à vie.
-        gradingFailureRepository.deleteById(
-                new GradingFailure.Key(attempt.getQuiz().getId(), attempt.getUser().getId()));
+        gradingFailureRepository.resetFor(attempt.getQuiz().getId(), attempt.getUser().getId());
         return true;
     }
 
