@@ -9523,6 +9523,10 @@ def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, stu
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
             # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            # Expirée : même traitement qu'un code soumis trop long à l'exécution (timed_out,
+            # execute_case), PAS « interrompu » — cette compilation contient le code soumis, qui
+            # peut la faire durer (compilé seul juste sous le délai) : une interruption sans
+            # note lui offrirait des essais gratuits (cf. platform_aborted).
             if expired:
                 return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
             return None, api_mismatch_message(stderr_text)
@@ -9617,6 +9621,10 @@ def rust_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, extra
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
             # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            # Expirée : même traitement qu'un code soumis trop long à l'exécution (timed_out,
+            # execute_case), PAS « interrompu » — cette compilation contient le code soumis, qui
+            # peut la faire durer (compilé seul juste sous le délai) : une interruption sans
+            # note lui offrirait des essais gratuits (cf. platform_aborted).
             if expired:
                 return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
             return None, api_mismatch_message(stderr_text)
@@ -9950,6 +9958,10 @@ def c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext, stud
             # Le code soumis compile SEUL (run_c_rpc) : c'est le serveur généré depuis l'API
             # qui ne compile pas — à revoir, jamais un 0. Expirée, la compilation garde son
             # traitement (timed_out, cause non concluante).
+            # Expirée : même traitement qu'un code soumis trop long à l'exécution (timed_out,
+            # execute_case), PAS « interrompu » — cette compilation contient le code soumis, qui
+            # peut la faire durer (compilé seul juste sous le délai) : une interruption sans
+            # note lui offrirait des essais gratuits (cf. platform_aborted).
             if expired:
                 return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
             return None, api_mismatch_message(stderr_text)
@@ -10157,6 +10169,10 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
                 return None, grader_build_failure(expired, code, "contre le code soumis",
                                                   stderr_text)
             # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
+            # Expirée : même traitement qu'un code soumis trop long à l'exécution (timed_out,
+            # execute_case), PAS « interrompu » — cette compilation contient le code soumis, qui
+            # peut la faire durer (compilé seul juste sous le délai) : une interruption sans
+            # note lui offrirait des essais gratuits (cf. platform_aborted).
             if expired:
                 return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
             return None, api_mismatch_message(stderr_text)
