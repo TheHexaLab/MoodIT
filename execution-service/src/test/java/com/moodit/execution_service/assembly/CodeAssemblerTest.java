@@ -531,6 +531,44 @@ class CodeAssemblerTest {
                 .startsWith("// @ts-nocheck\nconst __moodit_shadow=[\"parseInt\"]");
     }
 
+    /** Exécute le noteur Bash assemblé dans un vrai bash (sauté s'il n'y en a pas). → code de sortie. */
+    private int runBashGrader(Path dir, String student, String harness) throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(bashAvailable(), "bash absent");
+        Path caseDir = Files.createTempDirectory(dir, "cas");
+        for (RunnerExec.File f : assembler.assemble("bash", student, harness, "N").files()) {
+            Files.writeString(caseDir.resolve(f.name()), f.content());
+        }
+        Process p = new ProcessBuilder("bash", "grader.sh").directory(caseDir.toFile())
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        assertThat(p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        return p.exitValue();
+    }
+
+    private static boolean bashAvailable() {
+        try {
+            return new ProcessBuilder("bash", "-c", "true").start().waitFor() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @Test
+    void bash_function_output_reaches_the_harness_exactly(@TempDir Path dir) throws Exception {
+        // `$(…)` retirait les sauts de ligne finaux et le noteur en rajoutait un : une liste vide
+        // comptait 1 ligne — réponse juste notée 0 (revue #246).
+        String student = "pairs() { for n in \"$@\"; do [ $((n%2)) -eq 0 ] && echo $n; done; return 0; }\n"
+                + "raw() { printf 'a\\n\\n\\n'; }\nnonl() { printf 'x.7'; }\nst() { echo hi; return 3; }\n";
+        assertThat(runBashGrader(dir, student, "[ \"$(pairs 1 3 | wc -l)\" -eq 0 ]")).isZero();
+        assertThat(runBashGrader(dir, student, "[ \"$(pairs 1 3 | wc -c)\" -eq 0 ]")).isZero();
+        assertThat(runBashGrader(dir, student, "[ \"$(pairs 1 3 | wc -l)\" -eq 1 ]")).isEqualTo(1);
+        assertThat(runBashGrader(dir, student, "[ \"$(pairs 2 4 | wc -l)\" -eq 2 ]")).isZero();
+        assertThat(runBashGrader(dir, student, "[ \"$(raw | wc -l)\" -eq 3 ]")).isZero();
+        assertThat(runBashGrader(dir, student, "[ \"$(nonl | wc -c)\" -eq 3 ] && [ \"$(nonl)\" = x.7 ]")).isZero();
+        // Le statut voyage toujours avec la valeur.
+        assertThat(runBashGrader(dir, student, "st >/dev/null; [ $? -eq 3 ]")).isZero();
+        assertThat(runBashGrader(dir, student, "[ \"$(st)\" = hi ]")).isZero();
+    }
+
     @Test
     void bash_refuses_names_that_shadow_a_command_and_propagates_the_status() {
         var a = assembler.assemble("Bash", "test() { :; }\nest_pair() { return 1; }",

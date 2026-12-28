@@ -849,13 +849,22 @@ public class CodeAssembler {
                 + "for __moodit_a in $__moodit_rest; do"
                 + " __moodit_e=$(printf '%s' \"${__moodit_a#x}\" | sed 's/../\\\\x&/g');"
                 + " __moodit_x=$(printf '%b.' \"$__moodit_e\"); __moodit_args+=(\"${__moodit_x%.}\"); done\n"
+                // SORTIE EXACTE : une substitution `$(…)` retire tous les sauts de ligne finaux,
+                // et le noteur en rajoutait un — une sortie vide devenait une ligne, `f | wc -l`
+                // comptait 1 pour une liste vide (réponse juste notée 0). Une sentinelle `.statut`
+                // suit la sortie DANS la substitution : rien de la sortie n'est en fin de texte,
+                // rien n'en est retiré.
                 + "__moodit_val=$(unset __moodit_id;"
                 + " . ./solution.sh >/dev/null 2>&1;"
-                + " \"$__moodit_name\" \"${__moodit_args[@]}\")\n"
-                // STATUT de l'appel réel (celui de la substitution) : il voyage avec la valeur.
-                // Le mandataire renvoyait toujours 0 — `if est_pair 3` était vrai pour toute
-                // réponse, et une réponse juste qui renvoie 1 était notée fausse.
+                + " \"$__moodit_name\" \"${__moodit_args[@]}\"; printf '.%s' \"$?\")\n"
+                // STATUT de l'appel réel : il voyage avec la valeur. Le mandataire renvoyait
+                // toujours 0 — `if est_pair 3` était vrai pour toute réponse, et une réponse
+                // juste qui renvoie 1 était notée fausse. Lu dans la sentinelle ; sans elle (la
+                // fonction a fait `exit`), c'est celui du sous-shell.
                 + "__moodit_st=$?\n"
+                + "__moodit_end=${__moodit_val##*.}\n"
+                + "case \"$__moodit_val\" in *.*) case \"$__moodit_end\" in ''|*[!0-9]*) ;;"
+                + " *) __moodit_st=$__moodit_end; __moodit_val=${__moodit_val%.*};; esac;; esac\n"
                 // En-tête « id|statut|longueur en octets », puis la valeur BRUTE : le noteur lit
                 // l'en-tête (ligne courte), puis exactement `longueur` octets par `head -c`, qui
                 // lit par blocs. La valeur passait en hexadécimal sur la ligne de l'en-tête, lue
@@ -879,14 +888,14 @@ public class CodeAssembler {
                 + " __q=\"$__q x$(printf '%s' \"$__a\" | od -An -vtx1 | tr -d ' \\n')\"; done;"
                 + " printf '%s\\n' \"$__q\" | bash -c \"$__moodit_srv\" 2>/dev/null"
                 // En-tête « id|statut|longueur » de CET appel, puis exactement `longueur`
-                // octets de valeur, et le saut de ligne qu'une sortie de commande porte ; le
-                // dernier élément du tube SORT avec le statut de l'appel réel — celui du tube,
-                // donc du mandataire. En-tête illisible ou absent → 1, jamais 0.
+                // octets de valeur, TELS QUELS (sauts de ligne finaux compris, rien d'ajouté) ;
+                // le dernier élément du tube SORT avec le statut de l'appel réel — celui du
+                // tube, donc du mandataire. En-tête illisible ou absent → 1, jamais 0.
                 + " | { while IFS= read -r __l; do case \"$__l\" in \"$__id|\"*)"
                 + " __l=\"${__l#*|}\"; __s=\"${__l%%|*}\"; __z=\"${__l#*|}\";"
                 + " case \"$__s\" in ''|*[!0-9]*) exit 1;; esac;"
                 + " case \"$__z\" in ''|*[!0-9]*) exit 1;; esac;"
-                + " head -c \"$__z\"; printf '\\n'; exit \"$__s\";;"
+                + " head -c \"$__z\"; exit \"$__s\";;"
                 + " esac; done; exit 1; }; }\n"
                 + SHADOW_SLOT
                 + proxies
