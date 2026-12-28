@@ -215,12 +215,13 @@ class ExecutionServiceTest {
     }
 
     @Test
-    void budget_exhausted_by_interrupted_harness_stays_a_grade() throws Exception {
+    void budget_exhausted_by_interrupted_harness_goes_to_review() throws Exception {
         // VRAIE contention (place occupee 500 ms par une autre correction, budget 1000 ms) ET un
         // harnais qui boucle jusqu'a son delai (800 ms, puis tue). Le travail mesure tient dans le
         // budget, mais l'etudiant a consomme PLUS que l'attente : c'est sa boucle, pas la charge,
         // qui a fait deborder. Sans ce garde-fou, une solution qui boucle dans une file chargee
-        // partait en 502 — un essai de plus. Avec, c'est une note.
+        // partait en 502 — un essai de plus. Avec, ce n'est pas un 502 : le harnais arrêté par son
+        // temps limite envoie la tentative à l'enseignant (#116 : temps limite → relecture).
         ExecutionLimiter limiter = new ExecutionLimiter(1, 5000, 5000, 1);
         ExecutionService svc = new ExecutionService(assembler, runner, limiter, null);
         svc.interpretedBudgetMs = 1000;
@@ -230,16 +231,17 @@ class ExecutionServiceTest {
         });
         Thread other = holdSlot(limiter, 500);
 
-        List<TestResult> r = limiter.asInternal(() -> svc.evaluate(twoPythonCases()));
+        assertThatThrownBy(() -> limiter.asInternal(() -> svc.evaluate(twoPythonCases())))
+                .isInstanceOfSatisfying(com.moodit.execution_service.sandbox.NeedsReviewException.class, e -> {
+                    assertThat(e.getMessage()).contains(ExecutionService.TIME_LIMIT_REVIEW);
+                    assertThat(e.cases()).extracting(c -> c.review()).containsExactly(true, false);
+                    assertThat(e.cases().get(1).detail()).contains("budget d'évaluation dépassé");
+                });
         other.join();
-        assertThat(r).hasSize(2);
-        assertThat(r.get(0).detail()).startsWith("Interrompu");
-        assertThat(r.get(1).passed()).isFalse();
-        assertThat(r.get(1).detail()).contains("budget d'évaluation dépassé");
     }
 
     @Test
-    void budget_exhausted_by_killed_compilation_stays_a_grade() throws Exception {
+    void budget_exhausted_by_killed_compilation_goes_to_review() throws Exception {
         // Variante TypeScript (job avec une étape de compilation tsc) : c'est la COMPILATION qui
         // est tuée après 800 ms (signal, sans code, aucune étape run). Son temps compte comme
         // une interruption due au code soumis, au même titre qu'une exécution tuée : sinon
@@ -256,16 +258,14 @@ class ExecutionServiceTest {
         });
         Thread other = holdSlot(limiter, 500);
 
-        List<TestResult> r = limiter.asInternal(() -> svc.evaluate(new EvaluateRequest(
+        EvaluateRequest request = new EvaluateRequest(
                 "TypeScript", null, "function solution(): number { return 5; }",
                 List.of(new TestCaseInput("a", "return true;", 1),
-                        new TestCaseInput("b", "return true;", 2)))));
+                        new TestCaseInput("b", "return true;", 2)));
+        assertThatThrownBy(() -> limiter.asInternal(() -> svc.evaluate(request)))
+                .isInstanceOfSatisfying(com.moodit.execution_service.sandbox.NeedsReviewException.class,
+                        e -> assertThat(e.cases()).extracting(c -> c.review()).containsExactly(true, false));
         other.join();
-        assertThat(r).hasSize(2);
-        assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).startsWith("Interrompu à la compilation");
-        assertThat(r.get(1).passed()).isFalse();
-        assertThat(r.get(1).detail()).contains("budget d'évaluation dépassé");
     }
 
     @Test
@@ -422,6 +422,35 @@ class ExecutionServiceTest {
     void fails_on_timeout_signal() {
         runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
         assertThat(verdict(oneTest("Python", "while True: pass", "return True"))).isFalse();
+    }
+
+    @Test
+    void internal_timeout_goes_to_review_other_signals_and_imitations_stay_a_grade() throws Exception {
+        // #116 : un harnais arrêté par son temps limite (SIGKILL) n'est pas un 0 en correction :
+        // à l'enseignant (core met 0 sur un quiz formatif). Un plantage (SIGSEGV) reste une note,
+        // et un stderr qui IMITE le texte de l'interruption aussi (lu sur le signal).
+        ExecutionLimiter limiter = new ExecutionLimiter(1, 5000, 5000, 1);
+        ExecutionService svc = new ExecutionService(assembler, runner, limiter, null);
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        assertThatThrownBy(() -> limiter.asInternal(
+                () -> svc.evaluate(oneTest("Python", "while True: pass", "return True"))))
+                .isInstanceOfSatisfying(com.moodit.execution_service.sandbox.NeedsReviewException.class, e -> {
+                    assertThat(e.getMessage()).isEqualTo("t : " + ExecutionService.TIME_LIMIT_REVIEW);
+                    assertThat(e.cases()).singleElement().satisfies(c -> {
+                        assertThat(c.review()).isTrue();
+                        assertThat(c.detail()).isEqualTo(ExecutionService.TIME_LIMIT_REVIEW);
+                    });
+                });
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGSEGV", null));
+        assertThat(limiter.asInternal(() -> svc.evaluate(oneTest("Python", "x", "return True"))))
+                .singleElement().satisfies(t -> assertThat(t.passed()).isFalse());
+        runnerRun(files -> new RunnerExec.Stage("", "Interrompu (signal SIGKILL)", 1, null, null));
+        assertThat(limiter.asInternal(() -> svc.evaluate(oneTest("Python", "x", "return True"))))
+                .singleElement().satisfies(t -> assertThat(t.passed()).isFalse());
+        // Le « Tester » public garde le verdict.
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        assertThat(svc.evaluate(oneTest("Python", "while True: pass", "return True")))
+                .singleElement().satisfies(t -> assertThat(t.passed()).isFalse());
     }
 
     /** Sortie SQL = verdict encadré par les sentinelles au nonce (comme le produit main.sql). */

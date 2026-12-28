@@ -204,6 +204,33 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         supervisor.RUNNERS["Java"] = fake_runner
         return supervisor.execute_case("Java", {"index": 0}, 10)[0]
 
+    def _run_expired(self, case, issue):
+        def fake_runner(case_dir, env, timeout_s, case_index):
+            supervisor.EXIT_STATE.expired = True
+            return issue, None
+
+        supervisor.RUNNERS["Java"] = fake_runner
+        return supervisor.execute_case("Java", case, 10)[0]
+
+    def test_time_limit_on_a_real_case_goes_to_review(self):
+        # Rien ne distingue un code trop lent d'un hôte chargé : à l'enseignant (core met 0 sur un
+        # quiz formatif). Exécution comme compilation expirée.
+        for detail in ("Le harnais a renvoyé faux", "Échec de compilation"):
+            issue = self._run_expired({"index": 0}, supervisor.CaseOutcome(False, detail, ran=True))
+            self.assertEqual("revoir", issue.cause)
+            self.assertTrue(issue.timed_out)
+            self.assertTrue(issue.detail.startswith(supervisor.TIME_LIMIT_REVIEW))
+            self.assertIn(detail, issue.detail)
+        # Canari : traitement inchangé (canary_verdict) ; cause déjà posée : gardée.
+        canary = self._run_expired({"index": 1, "canary": True},
+                                   supervisor.CaseOutcome(False, "x", ran=True))
+        self.assertIsNone(canary.cause)
+        kept = self._run_expired({"index": 0}, supervisor.CaseOutcome(
+            False, "x", ran=True, cause="espace"))
+        self.assertEqual("espace", kept.cause)
+        # Réussi avant l'expiration d'un autre processus : rien ne change.
+        self.assertIsNone(self._run_expired({"index": 0}, supervisor.CaseOutcome(True, None, ran=True)).cause)
+
     def test_failed_case_becomes_not_imputable_and_states_cause(self):
         issue = self._run_case(supervisor.CaseOutcome(
             False, "Échec du harnais", ran=True), lost=True)

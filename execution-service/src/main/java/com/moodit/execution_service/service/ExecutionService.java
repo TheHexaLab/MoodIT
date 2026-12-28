@@ -8,6 +8,7 @@ import com.moodit.execution_service.dto.TestCaseInput;
 import com.moodit.execution_service.dto.TestResult;
 
 import com.moodit.execution_service.sandbox.DockerEvaluator;
+import com.moodit.execution_service.sandbox.NeedsReviewException;
 import com.moodit.execution_service.sandbox.NoVerdictException;
 import com.moodit.execution_service.sandbox.RunnerExec;
 import com.moodit.execution_service.sandbox.SandboxException;
@@ -122,6 +123,25 @@ public class ExecutionService {
     /** Temps des executions interrompues (delai, memoire) pendant l'evaluation en cours (ns). */
     private static final ThreadLocal<long[]> INTERRUPTED_NS = ThreadLocal.withInitial(() -> new long[1]);
 
+    /**
+     * Le harnais en cours a-t-il été arrêté par son temps limite (SIGKILL) ? Posé par runOne,
+     * lu par evaluate : sur le chemin INTERNE, un tel cas va à l'enseignant (#116) — rien ne
+     * distingue un code trop lent d'un serveur chargé. Le runner rapporte aussi une mémoire
+     * épuisée par SIGKILL : au pire une relecture de plus. Un drapeau plutôt que le texte du
+     * détail, que le code soumis peut imiter sur son stderr.
+     */
+    private static final ThreadLocal<boolean[]> TIME_LIMITED = ThreadLocal.withInitial(() -> new boolean[1]);
+
+    /** Détail d'un cas arrêté par son temps limite, gardé à revoir (même texte que le superviseur). */
+    static final String TIME_LIMIT_REVIEW = "Temps limite dépassé (exécution ou compilation) : code "
+            + "trop lent ou serveur chargé, à trancher par l'enseignant";
+
+    private static void noteTimeLimit(RunnerExec.Stage run) {
+        if (run != null && "SIGKILL".equals(run.signal())) {
+            TIME_LIMITED.get()[0] = true;
+        }
+    }
+
     private static boolean interrupted(RunnerExec.Result result) {
         // Jamais null : RunnerExec.execute rend un résultat ou lève (sortie illisible, muette).
         RunnerExec.Stage compile = result.compile();
@@ -219,6 +239,7 @@ public class ExecutionService {
         WAIT_NS.get()[0] = 0;
         INTERRUPTED_NS.get()[0] = 0;
         List<TestResult> results = new ArrayList<>();
+        List<Integer> timeLimited = new ArrayList<>();
         boolean exhausted = false;
         for (TestCaseInput testCase : request.testCases()) {
             // Le PREMIER harnais part toujours : un budget mal configuré (0, négatif) doit
@@ -267,8 +288,27 @@ public class ExecutionService {
                 continue;
             }
             // Un nonce DIFFÉRENT par harnais : imprévisible d'un test à l'autre.
-            results.add(runOne(request.language(), request.code(), testCase, newNonce(),
-                    request.timeoutMs(), request.startCode()));
+            TIME_LIMITED.get()[0] = false;
+            TestResult result = runOne(request.language(), request.code(), testCase, newNonce(),
+                    request.timeoutMs(), request.startCode());
+            if (TIME_LIMITED.get()[0] && !result.passed()) {
+                timeLimited.add(results.size());
+            }
+            results.add(result);
+        }
+        // Chemin INTERNE : un cas arrêté par son temps limite n'est pas un 0 mais une relecture
+        // (core met 0 sur un quiz formatif). Le « Tester » de l'enseignant garde les verdicts.
+        if (limiter.isInternal() && !timeLimited.isEmpty()) {
+            List<NeedsReviewException.CaseReview> cases = new ArrayList<>();
+            for (int i = 0; i < results.size(); i++) {
+                TestResult r = results.get(i);
+                boolean review = timeLimited.contains(i);
+                cases.add(new NeedsReviewException.CaseReview(r.name(), review,
+                        review ? TIME_LIMIT_REVIEW : (r.passed() ? "" : r.detail())));
+            }
+            TestResult first = results.get(timeLimited.get(0));
+            log.warn("Notation interprétée à revoir par l'enseignant : temps limite ({})", first.name());
+            throw new NeedsReviewException(first.name() + " : " + TIME_LIMIT_REVIEW, cases);
         }
         return results;
     }
@@ -316,11 +356,13 @@ public class ExecutionService {
 
         // Échec de compilation (ex. TypeScript) → test échoué, message = stderr de compilation.
         RunnerExec.Stage compile = result.compile();
+        noteTimeLimit(compile); // compilation (TypeScript) expirée : même règle
         if (compileFailed(compile)) {
             return new TestResult(testCase.name(), weight, false, compileFailureDetail(compile));
         }
 
         RunnerExec.Stage run = result.run();
+        noteTimeLimit(run);
 
         // SQL : le verdict se lit sur la SORTIE (dernière ligne == 1), pas via l'exit code — SQLite
         // renvoie 0 même pour un booléen faux. Un exit non-zéro = vraie erreur SQL (syntaxe, table
@@ -374,6 +416,7 @@ public class ExecutionService {
         String dumpNonce = newNonce();
         CodeAssembler.Assembled p1 = assembler.assembleSqlPhase1(code, testCase.harnessCode(), dumpNonce);
         RunnerExec.Stage run1 = execute("sqlite3", p1.files(), null, timeoutMs).run();
+        noteTimeLimit(run1);
         if (run1 == null || run1.signal() != null) {
             return new TestResult(testCase.name(), weight, false,
                     "Interrompu en phase 1 (dépassement de temps ou de mémoire probable)");
@@ -412,6 +455,7 @@ public class ExecutionService {
         // fuit pas son stderr (structure des tables de référence) à l'étudiant.
         CodeAssembler.Assembled p2 = assembler.assembleSqlPhase2(data, testCase.harnessCode(), nonce);
         RunnerExec.Stage run2 = execute("sqlite3", p2.files(), null, timeoutMs).run();
+        noteTimeLimit(run2);
         if (run2 != null && run2.signal() != null) {
             return new TestResult(testCase.name(), weight, false,
                     "Interrompu en phase 2 (dépassement de temps ou de mémoire probable)");

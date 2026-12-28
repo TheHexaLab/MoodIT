@@ -2038,6 +2038,11 @@ def api_absent_message(member):
             "a pas cette signature)." % member)
 
 
+# Détail d'un cas réel arrêté par son temps limite (exécution ou compilation), gardé à revoir.
+TIME_LIMIT_REVIEW = ("Temps limite dépassé (exécution ou compilation) : code trop lent ou serveur "
+                     "chargé, à trancher par l'enseignant")
+
+
 def needs_review(detail):
     """Un échec SANS exécution du harnais va-t-il à l'enseignant ? FONCTION PURE (testée).
 
@@ -10870,6 +10875,14 @@ def execute_case(language, case, timeout_s):
         # Vaut aussi pour une COMPILATION expirée, que les runners rapportent en simple
         # « Échec de compilation » : c'est une cause NON CONCLUANTE, pas un sabotage.
         outcome.timed_out = True
+        # Cas RÉEL : à revoir par l'enseignant, pas un 0 — rien ne distingue un code trop lent
+        # d'un hôte chargé, et lui voit le code. Core met quand même 0 sur un quiz formatif
+        # (sans relecture). Pas « interrompu » : la compilation ou l'exécution expirée vient du
+        # code soumis, qui peut la provoquer — une relecture ne lui rend pas un essai. Les
+        # canaris gardent leur traitement (canary_verdict).
+        if not case.get("canary") and outcome.cause is None:
+            outcome.cause = "revoir"
+            outcome.detail = TIME_LIMIT_REVIEW + (" — " + outcome.detail if outcome.detail else "")
     if EXIT_STATE.grader_lost and not outcome.passed:
         # Saturation du tmpfs du NOTEUR (note_grader_fs_full) : panne de PLATEFORME, que le code
         # soumis ne peut pas provoquer — il n'y écrit pas. Cas INTERROMPU, sans note (job
