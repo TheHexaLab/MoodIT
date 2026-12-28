@@ -115,7 +115,8 @@ public class QuizHarnessGuard {
      * {@code user} : courriel de l'enseignant (en-tête du gateway), clé de la limite.
      */
     public void requirePublishable(Integer quizId, QuizDetailDTO dto, String user) {
-        List<QuizService.HarnessProbeTask> tasks = quizService.harnessProbeTasks(quizId, dto);
+        List<QuizService.HarnessProbeTask> tasks = outsideRequestSession(
+                () -> quizService.harnessProbeTasks(quizId, dto));
         if (tasks.isEmpty()) return;
         String owner = user == null ? "" : user;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
@@ -159,6 +160,34 @@ public class QuizHarnessGuard {
             }
         } finally {
             if (registered) waiting.computeIfPresent(owner, (k, n) -> n <= 1 ? null : n - 1);
+        }
+    }
+
+    /**
+     * Lecture des tâches HORS de la session JPA de la requête. Open-in-view lie un EntityManager
+     * au fil de la requête, et Hibernate garde alors la connexion prise par une transaction
+     * jusqu'à la FIN de la requête : attendre la sonde (jusqu'à PUBLISH_WAIT_MS) tenait une
+     * connexion du pool (10) — une dizaine d'enseignants qui publient l'épuisaient pour tous.
+     * Sur un fil de l'exécuteur, la transaction ouvre sa propre session et rend sa connexion.
+     * Les refus de validation (InvalidQuizException…) remontent tels quels.
+     */
+    private List<QuizService.HarnessProbeTask> outsideRequestSession(
+            java.util.function.Supplier<List<QuizService.HarnessProbeTask>> read) {
+        CompletableFuture<List<QuizService.HarnessProbeTask>> future;
+        try {
+            future = CompletableFuture.supplyAsync(read, executor);
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.UNAVAILABLE);
+        }
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RuntimeException re) throw re;
+            if (e.getCause() instanceof Error err) throw err;
+            throw new IllegalStateException(e.getCause());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new HarnessCheckUnavailableException(HarnessCheckUnavailableException.State.UNAVAILABLE);
         }
     }
 

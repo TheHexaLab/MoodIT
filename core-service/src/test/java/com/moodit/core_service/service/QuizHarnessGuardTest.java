@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -235,6 +236,24 @@ class QuizHarnessGuardTest {
         } finally {
             patient.shutdown();
         }
+    }
+
+    @Test
+    @DisplayName("Tâches lues HORS du fil de la requête (sa session JPA tiendrait une connexion pendant l'attente) ; refus de validation tels quels")
+    void tachesLuesHorsDuFilDeLaRequete() {
+        Thread caller = Thread.currentThread();
+        AtomicReference<Thread> reader = new AtomicReference<>();
+        when(quizService.harnessProbeTasks(7, dto)).thenAnswer(inv -> {
+            reader.set(Thread.currentThread());
+            return List.of();
+        });
+        guard.requirePublishable(7, dto, USER);
+        assertThat(reader.get()).isNotNull().isNotSameAs(caller);
+        org.mockito.Mockito.doThrow(new InvalidQuizException("Question 1 : trop long")).when(quizService).harnessProbeTasks(7, dto);
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER))
+                .isInstanceOf(InvalidQuizException.class).hasMessage("Question 1 : trop long");
+        org.mockito.Mockito.doThrow(new StackOverflowError()).when(quizService).harnessProbeTasks(7, dto);
+        assertThatThrownBy(() -> guard.requirePublishable(7, dto, USER)).isInstanceOf(StackOverflowError.class);
     }
 
     @Test
