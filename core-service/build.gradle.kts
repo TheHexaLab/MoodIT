@@ -2,7 +2,7 @@ plugins {
 	java
 	jacoco
 	id("info.solidsoft.pitest") version "1.19.0"
-	id("org.springframework.boot") version "4.0.9"
+	id("org.springframework.boot") version "4.0.11"
 	id("io.spring.dependency-management") version "1.1.7"
 }
 
@@ -38,15 +38,15 @@ dependencies {
 	implementation("org.springframework.boot:spring-boot-starter-validation")
 
 	// Documentation API
-	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0")
+	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.3.1")
 
 	// Lombok
 	compileOnly("org.projectlombok:lombok")
 	annotationProcessor("org.projectlombok:lombok")
 
 	// MapStruct
-	implementation("org.mapstruct:mapstruct:1.6.3")
-	annotationProcessor("org.mapstruct:mapstruct-processor:1.6.3")
+	implementation("org.mapstruct:mapstruct:1.7.0")
+	annotationProcessor("org.mapstruct:mapstruct-processor:1.7.0")
 	annotationProcessor("org.projectlombok:lombok-mapstruct-binding:0.2.0")
 
 	// Tests
