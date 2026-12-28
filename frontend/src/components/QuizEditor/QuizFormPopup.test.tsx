@@ -171,3 +171,57 @@ describe('QuizFormBody — liste des questions', () => {
     expect(actions().className).not.toContain('rowActionsRevealed');
   });
 });
+
+describe('QuizFormBody — enregistrement en cours (#116 : vérification des harnais, longue)', () => {
+  it('corps inerte et « Annuler » désactivé : rien ne peut changer pendant l’attente', () => {
+    renderForm({ isPublished: true, questions: [question(1)] }, { saving: true });
+    const body = titleField().closest('[inert]');
+    expect(body).not.toBeNull();
+    expect(body?.contains(screen.getByRole('button', { name: t.editQuestionAria, hidden: true }))).toBe(true);
+    expect(body?.contains(screen.getByRole('button', { name: t.deleteQuestionAria, hidden: true }))).toBe(true);
+    expect((screen.getByRole('button', { name: t.cancel }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('quiz publié : état « vérification des harnais » annoncé ; non publié : rien', () => {
+    renderForm({ isPublished: true }, { saving: true });
+    expect(screen.getByRole('status').textContent).toBe(t.checkingHarnesses);
+    cleanup();
+    renderForm({ isPublished: false }, { saving: true });
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('hors enregistrement : corps actif, aucun état', () => {
+    renderForm({ isPublished: true });
+    expect(titleField().closest('[inert]')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('quitter la page pendant l’enregistrement demande confirmation, plus après', () => {
+    const quiz = { id: 1, title: 'Quiz A', questions: [] } as unknown as Quiz;
+    const props = {
+      quiz,
+      onCancel: vi.fn(),
+      onSaveMeta: vi.fn(),
+      onAddQuestion: vi.fn(),
+      onEditQuestion: vi.fn(),
+      onDeleteQuestion: vi.fn(),
+      onReorderQuestions: vi.fn(),
+    };
+    const view = render(
+      <EditorShell title="Quiz" onClose={() => {}}>
+        <QuizFormBody {...props} saving />
+      </EditorShell>
+    );
+    const during = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(during);
+    expect(during.defaultPrevented).toBe(true);
+    view.rerender(
+      <EditorShell title="Quiz" onClose={() => {}}>
+        <QuizFormBody {...props} saving={false} />
+      </EditorShell>
+    );
+    const after = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(after);
+    expect(after.defaultPrevented).toBe(false);
+  });
+});

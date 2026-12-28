@@ -37,6 +37,8 @@ export interface QuizFormLabels {
   create: string;
   /** Bouton enregistrer en édition. */
   save: string;
+  /** État pendant l'enregistrement d'un quiz publié (vérification des harnais, #116). */
+  checkingHarnesses: string;
 }
 
 /** Textes par défaut (FR) du formulaire de quiz. */
@@ -58,4 +60,6 @@ export const defaultQuizFormLabels: QuizFormLabels = {
   cancel: 'Annuler',
   create: 'Créer',
   save: 'Enregistrer',
+  checkingHarnesses:
+    'Vérification des harnais contre le code de départ… Cela peut prendre quelques minutes : ne quittez pas cette page.',
 };

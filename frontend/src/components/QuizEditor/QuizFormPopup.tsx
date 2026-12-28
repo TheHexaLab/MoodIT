@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import styles from './QuizEditor.module.css';
 import { EditorFooter } from './EditorShell';
 import { usePointerReorder } from '../../hooks/usePointerReorder';
@@ -116,142 +116,163 @@ export function QuizFormBody({
   const totalPoints = questions.reduce((s, q) => s + q.totalScore, 0);
   const canSave = title.trim() !== '';
 
+  // Enregistrement en cours : il peut durer plusieurs minutes (vérification des harnais d'un
+  // quiz publié, #116). Quitter la page n'annule pas l'écriture côté serveur — un nouvel essai
+  // de création ferait un doublon : le navigateur demande confirmation.
+  useEffect(() => {
+    if (!saving) return undefined;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [saving]);
+
   return (
     <>
-      <label className={styles.field}>
-        <span className={styles.fieldLabel}>{t.titleLabel}</span>
-        <input
-          className={styles.input}
-          value={title}
-          maxLength={128}
-          placeholder={t.titlePlaceholder}
-          onChange={(e) => {
-            onDirty?.();
-            setTitle(e.target.value);
-          }}
-        />
-      </label>
+      {/* Inerte pendant l'enregistrement : une modification faite pendant l'attente (titre,
+          question ouverte, supprimée, réordonnée) était écrasée sans avertissement par la
+          réponse, qui remet la liste à la version envoyée et revient à la liste. */}
+      <div className={styles.formBody} inert={saving} aria-busy={saving || undefined}>
+        <label className={styles.field}>
+          <span className={styles.fieldLabel}>{t.titleLabel}</span>
+          <input
+            className={styles.input}
+            value={title}
+            maxLength={128}
+            placeholder={t.titlePlaceholder}
+            onChange={(e) => {
+              onDirty?.();
+              setTitle(e.target.value);
+            }}
+          />
+        </label>
 
-      <div className={styles.toggles}>
-        <Toggle
-          label={t.published}
-          on={isPublished}
-          onToggle={() => {
-            onDirty?.();
-            setIsPublished((v) => !v);
-          }}
-        />
-        <Toggle
-          label={t.daily}
-          on={isDaily}
-          onToggle={() => {
-            onDirty?.();
-            setIsDaily((v) => !v);
-          }}
-        />
-        <Toggle
-          label={t.allowRetry}
-          on={allowRetry}
-          onToggle={() => {
-            onDirty?.();
-            setAllowRetry((v) => !v);
-          }}
-        />
-        <Toggle
-          label={t.manualReview}
-          hint={t.manualReviewHint}
-          on={manualReview}
-          onToggle={() => {
-            onDirty?.();
-            setManualReview((v) => !v);
-          }}
-        />
-      </div>
+        <div className={styles.toggles}>
+          <Toggle
+            label={t.published}
+            on={isPublished}
+            onToggle={() => {
+              onDirty?.();
+              setIsPublished((v) => !v);
+            }}
+          />
+          <Toggle
+            label={t.daily}
+            on={isDaily}
+            onToggle={() => {
+              onDirty?.();
+              setIsDaily((v) => !v);
+            }}
+          />
+          <Toggle
+            label={t.allowRetry}
+            on={allowRetry}
+            onToggle={() => {
+              onDirty?.();
+              setAllowRetry((v) => !v);
+            }}
+          />
+          <Toggle
+            label={t.manualReview}
+            hint={t.manualReviewHint}
+            on={manualReview}
+            onToggle={() => {
+              onDirty?.();
+              setManualReview((v) => !v);
+            }}
+          />
+        </div>
 
-      <hr className={styles.divider} />
+        <hr className={styles.divider} />
 
-      <div className={styles.sectionBar}>
-        <span className={styles.sectionTitle}>
-          {t.questionsSection} <span className={styles.sectionMeta}>{t.points(totalPoints)}</span>
-        </span>
-        <button type="button" className={styles.addLinkButton} onClick={() => leaveToQuestion(onAddQuestion)}>
-          <Plus width={14} height={14} /> {t.addQuestion}
-        </button>
-      </div>
+        <div className={styles.sectionBar}>
+          <span className={styles.sectionTitle}>
+            {t.questionsSection} <span className={styles.sectionMeta}>{t.points(totalPoints)}</span>
+          </span>
+          <button type="button" className={styles.addLinkButton} onClick={() => leaveToQuestion(onAddQuestion)}>
+            <Plus width={14} height={14} /> {t.addQuestion}
+          </button>
+        </div>
 
-      <div className={[styles.list, styles.questionList].join(' ')}>
-        {ordered.map((question) => (
-          <div
-            key={question.id}
-            data-reorder-id={question.id}
-            className={[
-              styles.listRow,
-              draggingId === question.id ? styles.listRowDragging : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            onPointerDown={(e) => onRowPointerDown(e, question.id)}
-            // Mobile : tap sur la ligne pour révéler/masquer ses actions.
-            onClick={() => setRevealedId((id) => (id === question.id ? null : question.id))}
-          >
-            <span
-              className={styles.grip}
-              aria-hidden
-              onPointerDown={(e) => onGripPointerDown(e, question.id)}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <GripVertical width={16} height={16} />
-            </span>
-            <div className={styles.rowBody}>
-              <div className={styles.rowTitleLine}>
-                <span className={[styles.badge, styles.badgeType].join(' ')}>
-                  {QUESTION_TYPE_LABELS[question.qType]}
-                </span>
-                <span className={[styles.badge, styles.badgePoints].join(' ')}>
-                  {t.points(question.totalScore)}
-                </span>
-              </div>
-              <span className={styles.rowSub}>{firstLine(question.prompt, t.noPrompt)}</span>
-            </div>
+        <div className={[styles.list, styles.questionList].join(' ')}>
+          {ordered.map((question) => (
             <div
+              key={question.id}
+              data-reorder-id={question.id}
               className={[
-                styles.rowActions,
-                revealedId === question.id ? styles.rowActionsRevealed : '',
+                styles.listRow,
+                draggingId === question.id ? styles.listRowDragging : '',
               ]
                 .filter(Boolean)
                 .join(' ')}
+              onPointerDown={(e) => onRowPointerDown(e, question.id)}
+              // Mobile : tap sur la ligne pour révéler/masquer ses actions.
+              onClick={() => setRevealedId((id) => (id === question.id ? null : question.id))}
             >
-              <button
-                type="button"
-                className={styles.iconButton}
-                aria-label={t.editQuestionAria}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  leaveToQuestion(() => onEditQuestion(question));
-                }}
+              <span
+                className={styles.grip}
+                aria-hidden
+                onPointerDown={(e) => onGripPointerDown(e, question.id)}
+                onClick={(e) => e.stopPropagation()}
               >
-                <Pencil width={15} height={15} />
-              </button>
-              <button
-                type="button"
-                className={[styles.iconButton, styles.iconButtonDanger].join(' ')}
-                aria-label={t.deleteQuestionAria}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteQuestion(question);
-                }}
+                <GripVertical width={16} height={16} />
+              </span>
+              <div className={styles.rowBody}>
+                <div className={styles.rowTitleLine}>
+                  <span className={[styles.badge, styles.badgeType].join(' ')}>
+                    {QUESTION_TYPE_LABELS[question.qType]}
+                  </span>
+                  <span className={[styles.badge, styles.badgePoints].join(' ')}>
+                    {t.points(question.totalScore)}
+                  </span>
+                </div>
+                <span className={styles.rowSub}>{firstLine(question.prompt, t.noPrompt)}</span>
+              </div>
+              <div
+                className={[
+                  styles.rowActions,
+                  revealedId === question.id ? styles.rowActionsRevealed : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
               >
-                <TrashCan width={15} height={15} />
-              </button>
+                <button
+                  type="button"
+                  className={styles.iconButton}
+                  aria-label={t.editQuestionAria}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    leaveToQuestion(() => onEditQuestion(question));
+                  }}
+                >
+                  <Pencil width={15} height={15} />
+                </button>
+                <button
+                  type="button"
+                  className={[styles.iconButton, styles.iconButtonDanger].join(' ')}
+                  aria-label={t.deleteQuestionAria}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteQuestion(question);
+                  }}
+                >
+                  <TrashCan width={15} height={15} />
+                </button>
+              </div>
             </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </div>
 
       <EditorFooter>
         <div className={styles.footer}>
+          {/* Toujours présente (région annoncée par les lecteurs d'écran à son remplissage). */}
+          <span role="status" className={styles.footerStatus}>
+            {saving && isPublished ? t.checkingHarnesses : ''}
+          </span>
           <span className={styles.footerSpacer} />
-          <button type="button" className={styles.ghostButton} onClick={onCancel}>
+          <button type="button" className={styles.ghostButton} disabled={saving} onClick={onCancel}>
             {t.cancel}
           </button>
           <button
