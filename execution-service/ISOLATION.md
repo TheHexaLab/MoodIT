@@ -134,7 +134,10 @@ Modèle de menace complet, statut par langage, limites assumées, protocole et s
 ### Un 0 seulement si le harnais a tourné (#116)
 
 Une note de 0 n'est mise que dans deux cas : le harnais a **tourné** et rendu faux (ou le code
-soumis a planté à l'exécution : signal, mémoire épuisée), ou le code soumis ne
+soumis a planté à l'exécution : signal, mémoire épuisée ; ou le **harnais** lui-même s'est
+arrêté sur une exception ou un signal — `assert`, division par zéro sur une mauvaise réponse :
+rien ne le distingue d'un harnais défectueux, et le traitement est le même dans tous les
+langages, une exception du harnais Python valant déjà 0), ou le code soumis ne
 compile pas **seul** — il est compilé à part d'abord (`seul.*`), et son erreur est alors prouvée
 par le vrai compilateur. Toute autre issue où le harnais n'a pas pu tourner (le code soumis
 compile mais pas contre l'API de l'énoncé, harnais de l'enseignant qui ne compile pas, refus de

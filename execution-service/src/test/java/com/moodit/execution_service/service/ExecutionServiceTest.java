@@ -452,6 +452,16 @@ class ExecutionServiceTest {
                     // tsc compile AUSSI le harnais : sa sortie n'est pas montrée à l'étudiant.
                     assertThat(t.reasonDetail()).isNull();
                 });
+        // Compilation tsc arrêtée : le temps limite (ou le plantage) l'emporte sur « ne compile
+        // pas » — le code compile peut-être, trop lentement sur un serveur chargé.
+        when(runner.execute(anyString(), any(), any(), any())).thenReturn(new RunnerExec.Result(
+                new RunnerExec.Stage("", "", null, "SIGKILL", null, true), null, null));
+        assertThat(service.evaluate(oneTest("TypeScript", "x", "return true;")))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.TIME_LIMIT));
+        when(runner.execute(anyString(), any(), any(), any())).thenReturn(new RunnerExec.Result(
+                new RunnerExec.Stage("", "", null, "SIGKILL", null, false), null, null));
+        assertThat(service.evaluate(oneTest("TypeScript", "x", "return true;")))
+                .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.CRASH));
         runnerRun(files -> new RunnerExec.Stage(nonceIn(files), nonceIn(files), 0, null, null));
         assertThat(service.evaluate(oneTest("Python", "x", "return True")))
                 .singleElement().satisfies(t -> assertThat(t.reason()).isNull());
