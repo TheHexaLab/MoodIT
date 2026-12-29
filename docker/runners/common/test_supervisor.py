@@ -313,6 +313,21 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertEqual("revoir", expired.cause)
         self.assertTrue(expired.detail.startswith(supervisor.TIME_LIMIT_REVIEW))
         self.assertIn("saturé", expired.detail)
+        # `grader.err` du harnais au plafond : verdict perdu par sa faute → à revoir, pas un 0.
+        def capped_runner(case_dir, env, timeout_s, case_index):
+            supervisor.EXIT_STATE.lost = True
+            supervisor.EXIT_STATE.grader_err_capped = True
+            return supervisor.CaseOutcome(False, "x", ran=True), None
+
+        supervisor.RUNNERS["Java"] = capped_runner
+        capped = supervisor.execute_case("Java", {"index": 0}, 10)[0]
+        self.assertEqual("revoir", capped.cause)
+        self.assertEqual(supervisor.GRADER_ERR_CAPPED_DETAIL, capped.detail)
+        self.assertEqual(("not_graded", None), supervisor.case_reason(capped, "ok"))
+        # Un canari n'est pas touché (son harnais fixe ne peut pas y arriver).
+        canary = supervisor.execute_case("Java", {"index": 0, "canary": True}, 10)[0]
+        self.assertIsNone(canary.cause)
+
         # Cas à revoir pour une autre raison (API différente) : reste « non corrigé ».
         review = self._run_case(supervisor.CaseOutcome(
             False, "API différente", ran=False, skipped=True, cause="revoir"), lost=True)
@@ -5568,7 +5583,7 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertNotIn("code écrit", outcome.detail)
         self.assertIn("harnais", outcome.detail)
         self.assertTrue(outcome.skipped)
-        self.assertIsNone(outcome.cause)                # même traitement qu'avant
+        self.assertEqual("revoir", outcome.cause)       # #116 : verdict perdu → à revoir, pas 0
         self.assertEqual("espace_sature", supervisor.EVENTS[-1]["type"])
 
         # Noteur SORTI EN 1 (Rust : `eprintln!` panique sur EFBIG ; C# : IOException) avec
@@ -5584,7 +5599,7 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertFalse(outcome.passed)
         self.assertEqual(supervisor.GRADER_ERR_CAPPED_DETAIL, outcome.detail)
         self.assertTrue(outcome.skipped)
-        self.assertIsNone(outcome.cause)                # imputable, comme au code 0
+        self.assertEqual("revoir", outcome.cause)       # comme au code 0 : à revoir (#116)
 
         # Perte sur /box (sorties du code soumis) : le détail d'avant.
         def box_runner(case_dir, env, timeout_s, case_index):

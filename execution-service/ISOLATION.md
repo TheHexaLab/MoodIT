@@ -144,8 +144,9 @@ un code trop lent d'un serveur chargé ; dans les interprétés, le temps dépas
 drapeau `temps_depasse` que pose le superviseur, jamais sur le seul signal SIGKILL, que le code
 soumis peut envoyer lui-même au noteur sous le même UID — une mémoire épuisée y reste donc un
 plantage, noté) — n'est ni une note
-ni une panne : cause `revoir` dans le superviseur, `a_revoir` dans sa sortie, 502 de cause
-`a_revoir` (avec le diagnostic) sur le chemin interne, et core garde la tentative « à revoir »
+ni une panne : cause `revoir` dans le superviseur et `a_revoir` dans sa sortie (compilés) —
+pour les interprétés, c'est execution-service qui le constate à partir de `temps_depasse` —, puis
+502 de cause `a_revoir` (avec le diagnostic) sur le chemin interne, et core garde la tentative « à revoir »
 **tout de suite**, sans compter d'échec. L'enseignant y lit le diagnostic, puis relance la
 correction (après avoir corrigé le harnais ou le code de départ) ou **note à la main** (cas par
 cas). Le « Tester » garde les verdicts et leur message.

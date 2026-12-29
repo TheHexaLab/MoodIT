@@ -2230,7 +2230,8 @@ def note_grader_output_lost(code, passed, err_path=None):
     tous les noteurs sortir en 0 : en Rust, `eprintln!` panique (catch_unwind rend faux, sortie 1), en C# `Console.Error.WriteLine` leve
     une IOException (mesure : sortie 1 sous mono) — et limite a la sortie 0, le cas sortait
     « Le harnais a renvoye faux » ou le stderr de l'etudiant. Fail-closed : seul un cas SANS
-    jeton est touche, il reste en echec et imputable (detail seul change, cf. execute_case).
+    jeton est touche, jamais « reussi » ; sur un cas reel, il part A REVOIR (#116 : rien ne dit
+    que le harnais a rendu faux, cf. execute_case), sur un canari il reste en echec.
     Les canaris n'en sont pas affectes : leur harnais, fixe, n'appelle aucune fonction soumise
     et n'ecrit rien qui en vienne ; le code soumis ne peut pas pousser leur `grader.err` au
     plafond. Sous le plafond, seule une sortie 0 sans jeton (grader_output_lost) dit une ecriture perdue
@@ -10982,6 +10983,11 @@ def execute_case(language, case, timeout_s):
         # Raison montrée à l'étudiant (case_reason) : l'espace de travail, pas un résultat faux —
         # sauf sur un cas déjà à revoir, qui reste « non corrigé ».
         outcome.workspace_lost = not EXIT_STATE.grader_err_capped and outcome.cause is None
+        # `grader.err` au plafond sur un cas RÉEL : verdict PERDU par la faute du harnais (le
+        # code soumis seul ne peut pas l'y pousser) — rien ne dit qu'il a rendu faux, donc pas de
+        # 0 : à revoir (#116), « non corrigé » pour l'étudiant, détail pour l'enseignant.
+        if EXIT_STATE.grader_err_capped and outcome.cause is None and not case.get("canary"):
+            outcome.cause = "revoir"
     return outcome, elapsed_ms
 
 
