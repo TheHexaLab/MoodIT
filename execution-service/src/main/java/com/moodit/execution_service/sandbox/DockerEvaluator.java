@@ -129,13 +129,15 @@ public class DockerEvaluator {
      */
     private static final String RESERVED_MARKER = "__MOODIT_";
 
+    /** Motif du refus d'un code qui contient le marqueur réservé (montré à l'étudiant). */
+    private static final String RESERVED_MARKER_REFUSAL =
+            "Marqueur réservé « __MOODIT_ » dans le code soumis — retire-le pour être corrigé.";
+
     /**
      * Verdicts de rejet si {@code code} contient le marqueur réservé, sinon {@code null}.
      * À appeler AVANT de prendre une place du sandbox (aucun conteneur n'est nécessaire —
      * sous saturation, le rejet explicite vaut mieux qu'un 429).
      */
-    private static final String RESERVED_MARKER_REFUSAL =
-            "Marqueur réservé « __MOODIT_ » dans le code soumis — retire-le pour être corrigé.";
 
     public static List<TestResult> reservedMarkerRejection(String code, List<TestCaseInput> cases) {
         if (code == null || !code.contains(RESERVED_MARKER)) {

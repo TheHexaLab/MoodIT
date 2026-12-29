@@ -144,24 +144,30 @@ class ExecutionControllersTest {
         org.mockito.Mockito.doThrow(new com.moodit.execution_service.sandbox.NeedsReviewException(
                 "cas 1 : API absente", List.of(
                         new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 1", true, "API absente"),
-                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 2", false, "faux"))))
+                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 2", false, "faux", "failed"))))
                 .when(service).evaluate(any());
         mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
                         .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
                 .andExpect(status().isBadGateway())
                 .andExpect(jsonPath("$.cases[0].name").value("cas 1"))
                 .andExpect(jsonPath("$.cases[0].review").value(true))
-                .andExpect(jsonPath("$.cases[1].detail").value("faux"));
+                .andExpect(jsonPath("$.cases[1].detail").value("faux"))
+                // Contrat lu par core (ExecutionClient.reviewCaseReasons) : nom du champ compris.
+                .andExpect(jsonPath("$.cases[1].reason").value("failed"));
     }
 
     @Test
     void interne_avec_le_bon_jeton_evalue() throws Exception {
-        when(service.evaluate(any())).thenReturn(List.of(new TestResult("t1", 2, true, null)));
+        when(service.evaluate(any())).thenReturn(List.of(new TestResult("t1", 2, true, null),
+                new TestResult("t2", 1, false, "x", "compile_error", "seul.c:1: error")));
 
         mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
                         .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].passed").value(true));
+                .andExpect(jsonPath("$[0].passed").value(true))
+                // Contrat lu par core (ExecutionClient.Verdict) : noms des champs de la raison.
+                .andExpect(jsonPath("$[1].reason").value("compile_error"))
+                .andExpect(jsonPath("$[1].reasonDetail").value("seul.c:1: error"));
     }
 
     @Test

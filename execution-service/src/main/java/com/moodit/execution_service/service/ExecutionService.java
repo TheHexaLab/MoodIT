@@ -200,6 +200,10 @@ public class ExecutionService {
      */
     static final String SUPERVISOR_TRUNCATION_MARKER = "(sortie tronquée au milieu";
 
+    /** Motif du refus d'un code qui contient un octet NUL (montré à l'étudiant : raison refused). */
+    private static final String NUL_REFUSAL = "Le code soumis contient un caractère nul (octet 0), "
+            + "refusé à la correction : le retirer, puis resoumettre.";
+
     /**
      * Verdicts de refus si le code soumis contient un octet NUL, sinon {@code null}. Refusé avant
      * tout conteneur, dans tous les langages : les programmes générés le reçoivent tel quel, et
@@ -209,8 +213,6 @@ public class ExecutionService {
      * sortait de la vue qui confine la réponse, avant le harnais (verdict forgé, #23). Aucun
      * code légitime n'en contient.
      */
-    private static final String NUL_REFUSAL = "Le code soumis contient un caractère nul (octet 0), "
-            + "refusé à la correction : le retirer, puis resoumettre.";
 
     static List<TestResult> nulRejection(String code, List<TestCaseInput> cases) {
         if (code == null || code.indexOf(0) < 0) {
