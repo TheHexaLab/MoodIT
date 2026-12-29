@@ -228,7 +228,7 @@ class ExecutionServiceTest {
         svc.interpretedBudgetMs = 1000;
         runnerRun(files -> {
             sleep(800);
-            return new RunnerExec.Stage("", "", null, "SIGKILL", null);
+            return new RunnerExec.Stage("", "", null, "SIGKILL", null, true);
         });
         Thread other = holdSlot(limiter, 500);
 
@@ -237,6 +237,9 @@ class ExecutionServiceTest {
                     assertThat(e.getMessage()).contains(ExecutionService.TIME_LIMIT_REVIEW);
                     assertThat(e.cases()).extracting(c -> c.review()).containsExactly(true, false);
                     assertThat(e.cases().get(1).detail()).contains("budget d'évaluation dépassé");
+                    // Raison de CHAQUE cas, montrée à l'étudiant d'un quiz formatif (core).
+                    assertThat(e.cases()).extracting(c -> c.reason())
+                            .containsExactly(FailureReason.TIME_LIMIT, FailureReason.BUDGET);
                 });
         other.join();
     }
@@ -255,7 +258,7 @@ class ExecutionServiceTest {
         when(runner.execute(anyString(), any(), any(), any())).thenAnswer(inv -> {
             sleep(800);
             return new RunnerExec.Result(
-                    new RunnerExec.Stage("", "", null, "SIGKILL", null), null, null);
+                    new RunnerExec.Stage("", "", null, "SIGKILL", null, true), null, null);
         });
         Thread other = holdSlot(limiter, 500);
 
@@ -280,7 +283,7 @@ class ExecutionServiceTest {
         svc.interpretedBudgetMs = 800;
         runnerRun(files -> {
             sleep(150);
-            return new RunnerExec.Stage("", "", null, "SIGKILL", null);
+            return new RunnerExec.Stage("", "", null, "SIGKILL", null, true);
         });
         Thread other = holdSlot(limiter, 900);
 
@@ -421,7 +424,7 @@ class ExecutionServiceTest {
 
     @Test
     void fails_on_timeout_signal() {
-        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, true));
         assertThat(verdict(oneTest("Python", "while True: pass", "return True"))).isFalse();
     }
 
@@ -438,7 +441,7 @@ class ExecutionServiceTest {
         runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGSEGV", null));
         assertThat(service.evaluate(oneTest("Python", "x", "return True")))
                 .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.CRASH));
-        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, true));
         assertThat(service.evaluate(oneTest("Python", "x", "return True")))
                 .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.TIME_LIMIT));
         when(runner.execute(anyString(), any(), any(), any())).thenReturn(new RunnerExec.Result(
@@ -467,7 +470,7 @@ class ExecutionServiceTest {
         // et un stderr qui IMITE le texte de l'interruption aussi (lu sur le signal).
         ExecutionLimiter limiter = new ExecutionLimiter(1, 5000, 5000, 1);
         ExecutionService svc = new ExecutionService(assembler, runner, limiter, null);
-        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, true));
         assertThatThrownBy(() -> limiter.asInternal(
                 () -> svc.evaluate(oneTest("Python", "while True: pass", "return True"))))
                 .isInstanceOfSatisfying(com.moodit.execution_service.sandbox.NeedsReviewException.class, e -> {
@@ -492,7 +495,7 @@ class ExecutionServiceTest {
                     assertThat(t.reason()).isEqualTo(FailureReason.CRASH);
                 });
         // Le « Tester » public garde le verdict.
-        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null));
+        runnerRun(files -> new RunnerExec.Stage("", "", null, "SIGKILL", null, true));
         assertThat(svc.evaluate(oneTest("Python", "while True: pass", "return True")))
                 .singleElement().satisfies(t -> assertThat(t.passed()).isFalse());
     }

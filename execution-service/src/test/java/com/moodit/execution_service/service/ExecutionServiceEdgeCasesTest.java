@@ -645,7 +645,7 @@ class ExecutionServiceEdgeCasesTest {
         // Phase 2 INTERROMPUE par signal : meme prefixe « Interrompu » que les autres
         // interruptions, pour le prof. (La boucle d'evaluation, elle, lit le SIGNAL de l'etape
         // pour savoir que l'etudiant a consomme le budget — cf.
-        // ExecutionServiceTest.budget_exhausted_by_interrupted_harness_stays_a_grade.)
+        // ExecutionServiceTest.budget_exhausted_by_interrupted_harness_goes_to_review.)
         runnerRun(f -> isPhase1(f)
                 ? stage(dump(f, ""), "", 0, null, null)
                 : stage("", "", null, "SIGKILL", null));

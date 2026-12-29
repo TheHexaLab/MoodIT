@@ -66,7 +66,9 @@ public class ExecutionService {
      * et sans borne : des heures de conteneurs enchaînés longtemps après que l'appelant a renoncé,
      * et un délai de lecture du même ordre à budgéter côté core (ExecutionClient, #216). Passé
      * l'échéance, les harnais restants ne sont plus LANCÉS et reçoivent un verdict explicite —
-     * mêmes verdicts partiels que ceux que le superviseur rend au mur de son conteneur.
+     * mêmes verdicts partiels que ceux que le superviseur rend au mur de son conteneur (sur le
+     * chemin interne, un harnais arrêté par son temps limite envoie toutefois la tentative à
+     * l'enseignant, #116).
      * Visibilité paquet : les tests l'abaissent pour exercer l'échéance sans attendre.
      */
     @Value("${app.exec.interpreted-budget-ms:900000}")

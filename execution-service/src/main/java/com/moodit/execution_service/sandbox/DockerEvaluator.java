@@ -595,7 +595,8 @@ public class DockerEvaluator {
             // Raison pour l'étudiant (#116) : celle du superviseur si elle est connue ; une
             // falsification l'emporte, comme pour le verdict.
             String reason = canariesInconsistent ? FailureReason.TAMPERING
-                    : node == null ? FailureReason.FAILED
+                    // Cas absent de la sortie : pas un résultat faux, une notation incomplète.
+                    : node == null ? FailureReason.NOT_GRADED
                     : knownReason(node.path("raison").asString(null));
             String reasonDetail = FailureReason.COMPILE_ERROR.equals(reason)
                     && node.path("raison_detail").isString() ? node.path("raison_detail").asString() : null;

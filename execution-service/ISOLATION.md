@@ -200,7 +200,8 @@ chemins sur des formes connues.
   pire cas croissait donc linéairement et sans borne. Passé l'échéance, les harnais restants ne sont
   pas lancés et reçoivent un verdict « Non évalué » avec leur poids conservé — mêmes verdicts
   partiels que ceux rendus au mur d'un conteneur compilé — quand c'est le code soumis qui a
-  consommé le budget (harnais interrompus au temps limite). Si c'est l'ATTENTE d'une place qui l'a
+  consommé le budget par son travail (un harnais arrêté par son temps limite envoie, lui, la
+  tentative à l'enseignant, cf. #116 ci-dessus). Si c'est l'ATTENTE d'une place qui l'a
   mangé, en correction interne, la correction lève au contraire un 502 de cause `sans_verdict`,
   compté par core (règle détaillée dans `deploy/DEPLOY.md`). Variable lue par execution-service **et**
   par core-service (son miroir de délai de lecture, #216) : ne jamais la régler d'un seul côté.

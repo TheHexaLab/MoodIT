@@ -61,7 +61,7 @@ export const defaultQuestionLabels: QuestionLabels = {
   failureReasons: {
     failed: 'Résultat incorrect, ou erreur pendant l’exécution.',
     compile_error: 'Ton code ne compile pas.',
-    crash: 'Ton programme s’est arrêté brutalement (plantage ou mémoire épuisée).',
+    crash: 'Arrêt brutal pendant l’exécution (plantage ou mémoire épuisée).',
     time_limit: 'Temps limite dépassé : ton code est trop lent ou ne se termine pas.',
     budget: 'Non évalué : le temps total de correction était épuisé.',
     not_graded: 'Non corrigé automatiquement.',
@@ -73,8 +73,8 @@ export const defaultQuestionLabels: QuestionLabels = {
   },
   notGradedNotice:
     'Cette question n’a pas pu être corrigée automatiquement : elle vaut 0 pour ce quiz.',
-  sharedReasonDetailAria: 'Erreur de compilation de ton code',
-  reasonDetailAria: (testName) => `Erreur de compilation de ton code (« ${testName} »)`,
+  sharedReasonDetailAria: 'Message du correcteur sur ton code',
+  reasonDetailAria: (testName) => `Message du correcteur sur ton code (« ${testName} »)`,
   testDetailAria: (testName) => `Diagnostic du harnais « ${testName} »`,
   codeAria: (language) => `Éditeur de code (${language})`,
   runCode: 'Exécuter',

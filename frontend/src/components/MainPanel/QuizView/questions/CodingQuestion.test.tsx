@@ -339,13 +339,13 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
       { name: 'Cas', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
     ]);
     expect(screen.getByText('Ton code ne compile pas.')).toBeTruthy();
-    const region = screen.getByRole('region', { name: 'Erreur de compilation de ton code (« Cas »)' });
+    const region = screen.getByRole('region', { name: 'Message du correcteur sur ton code (« Cas »)' });
     expect(region.textContent).toBe(output);
     expect(region.tabIndex).toBe(0);
   });
 
   it('même erreur de compilation sur tous les cas : un seul bloc, sous la liste', () => {
-    const output = 'seul.c:2: error';
+    const output = 'seul.c:2: error\nseul.c:3: error';
     renderTests([
       { name: 'A', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
       { name: 'B', passed: false, weight: 1, reason: 'compile_error', reasonDetail: output },
@@ -353,8 +353,17 @@ describe('CodingQuestion — mode review (lecture seule + TestResults)', () => {
     expect(screen.getAllByText('Ton code ne compile pas.')).toHaveLength(2);
     const regions = screen.getAllByRole('region');
     expect(regions).toHaveLength(1);
-    expect(regions[0].getAttribute('aria-label')).toBe('Erreur de compilation de ton code');
+    expect(regions[0].getAttribute('aria-label')).toBe('Message du correcteur sur ton code');
     expect(regions[0].textContent).toBe(output);
+  });
+
+  it('motif d’un refus (une phrase) : enroulé aux espaces, sans région défilante', () => {
+    const motif = 'Le nom de classe « MooditX » est réservé par la notation. Renommer la classe.';
+    renderTests([{ name: 'A', passed: false, weight: 1, reason: 'refused', reasonDetail: motif }]);
+    expect(screen.getByText('Code refusé à la correction.')).toBeTruthy();
+    const detail = screen.getByText(motif);
+    expect(detail.className).not.toMatch(/testDetailOutput/);
+    expect(screen.queryByRole('region')).toBeNull();
   });
 
   it('avis « vaut 0 » surchargeable (popup « Tester » de l’enseignant)', () => {

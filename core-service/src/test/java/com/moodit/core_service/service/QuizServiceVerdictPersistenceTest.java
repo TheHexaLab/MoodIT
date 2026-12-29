@@ -261,6 +261,28 @@ class QuizServiceVerdictPersistenceTest {
   }
 
   @Test
+  @DisplayName("Erreur de compilation du code seul : texte gardé en base et relu pour l'étudiant")
+  void compile_error_detail_round_trips_through_the_database() {
+    when(executionClient.grade(eq("Python"), any(), any(), any(), any()))
+        .thenReturn(java.util.List.of(CodeVerdict.pass(),
+            new CodeVerdict(false, CodeVerdict.COMPILE_ERROR, "x.c:1: error")));
+
+    quizService.gradeAttempt(attemptId);
+    assertThat(submissionTestCaseRepository.findAll())
+        .filteredOn(v -> v.getTestCase().getId().equals(graded2))
+        .singleElement()
+        .satisfies(v -> {
+          assertThat(v.getReason()).isEqualTo(CodeVerdict.COMPILE_ERROR);
+          assertThat(v.getReasonDetail()).isEqualTo("x.c:1: error");
+        });
+    // Question 2 (Go) encore à revoir : on la note à la main pour lire le résultat.
+    quizService.gradeAttemptManually(quizId, attemptId, Map.of());
+    inTx(() -> assertThat(quizService.getAttemptResult(attemptId, "etu@test.ca").getQuestions().get(0).getTests())
+        .contains(new com.moodit.core_service.dto.CodingTestResultDTO(
+            "b", false, 1, CodeVerdict.COMPILE_ERROR, "x.c:1: error")));
+  }
+
+  @Test
   @DisplayName("Notation manuelle : un cas non réussi porte la raison « noté par l'enseignant »")
   void manual_grade_failure_is_marked_as_teacher() {
     quizService.gradeAttempt(attemptId);

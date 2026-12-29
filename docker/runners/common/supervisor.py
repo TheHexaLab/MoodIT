@@ -2051,7 +2051,10 @@ TIME_LIMIT_REVIEW = ("Temps limite dépassé (exécution ou compilation) : code 
 # Seule exception : l'erreur de compilation du code soumis SEUL (seul.*), qui ne contient que lui.
 REASON_FAILED = "failed"              # harnais faux, ou exception pendant l'appel
 REASON_COMPILE = "compile_error"      # le code soumis ne compile pas seul
-REASON_CRASH = "crash"                # arrêté par un signal (plantage, mémoire)
+REASON_CRASH = "crash"                # arrêt brutal par un signal pendant la notation. En RPC
+                                      # (compilés), c'est le NOTEUR tué (mémoire) : un plantage
+                                      # du code soumis, lui, rend « failed » (noteur qui relaie
+                                      # « processus etudiant termine »). Libellé neutre côté front.
 REASON_TIME_LIMIT = "time_limit"      # temps limite dépassé (exécution ou compilation)
 REASON_BUDGET = "budget"              # non évalué : budget de la notation épuisé
 REASON_NOT_GRADED = "not_graded"      # le harnais n'a pas pu tourner (relecture)
@@ -10976,8 +10979,9 @@ def execute_case(language, case, timeout_s):
         # Cas déjà à revoir (temps limite) : garder son diagnostic, la saturation s'y ajoute.
         outcome.detail = (outcome.detail + " — " + lost_detail if outcome.cause == "revoir"
                           and outcome.detail else lost_detail)
-        # Raison montrée à l'étudiant (case_reason) : l'espace de travail, pas un résultat faux.
-        outcome.workspace_lost = not EXIT_STATE.grader_err_capped
+        # Raison montrée à l'étudiant (case_reason) : l'espace de travail, pas un résultat faux —
+        # sauf sur un cas déjà à revoir, qui reste « non corrigé ».
+        outcome.workspace_lost = not EXIT_STATE.grader_err_capped and outcome.cause is None
     return outcome, elapsed_ms
 
 

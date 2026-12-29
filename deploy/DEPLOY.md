@@ -666,8 +666,10 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   harnais restants ne sont pas lancés. Ce qui suit dépend de la CAUSE, sur une soumission
   d'étudiant (le « Tester » public garde toujours ses verdicts « non évalué ») :
   - **note partielle** (harnais restants « non évalué ») quand la cause est imputable au code
-    soumis : solution lente qui épuise le budget par son propre travail, harnais interrompu
-    (timeout, `SIGKILL`), panne d'environnement (`OSError` : disque, processus) ;
+    soumis : solution lente qui épuise le budget par son propre travail, harnais tué par un
+    signal SANS temps dépassé du superviseur (plantage), panne d'environnement (`OSError` :
+    disque, processus). Un harnais arrêté par son TEMPS LIMITE (`temps_depasse`) envoie, lui,
+    la tentative à l'enseignant (#116 : relecture en examen, 0 sur un quiz formatif) ;
   - **502, tentative supprimée, l'étudiant resoumet** (sauf relance de l'enseignant, ou
     plafond atteint : voir ci-dessous) quand elle ne lui est pas imputable avec certitude (le
     code soumis a pu y jouer un rôle, ou non) : budget épuisé

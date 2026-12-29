@@ -43,9 +43,9 @@ public class RunnerExec {
     public record Stage(String stdout, String stderr, Integer code, String signal, String message,
             boolean timedOut) {
 
-        /** Étape dont le temps dépassé se déduit du signal (tests : SIGKILL = temps limite). */
+        /** Étape que le superviseur n'a PAS tuée à son temps limite (quel que soit le signal). */
         public Stage(String stdout, String stderr, Integer code, String signal, String message) {
-            this(stdout, stderr, code, signal, message, "SIGKILL".equals(signal));
+            this(stdout, stderr, code, signal, message, false);
         }
     }
 

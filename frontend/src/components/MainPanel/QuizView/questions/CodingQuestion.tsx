@@ -130,14 +130,7 @@ function TestResults({
               <span className={styles.testReason}>{labels.failureReasons[t.reason]}</span>
             )}
             {!t.passed && !t.detail && t.reasonDetail && !sharedDetail && (
-              <pre
-                className={[styles.testDetail, styles.testDetailOutput].join(' ')}
-                tabIndex={0}
-                role="region"
-                aria-label={labels.reasonDetailAria(t.name)}
-              >
-                {t.reasonDetail}
-              </pre>
+              <ReasonDetail text={t.reasonDetail} label={labels.reasonDetailAria(t.name)} />
             )}
             {/* Diagnostic du serveur (« Tester » seulement) : sans lui, un harnais refusé ne
                 montrait qu'une croix, sans dire quelle forme écrire. */}
@@ -161,15 +154,38 @@ function TestResults({
         ))}
       </div>
       {sharedDetail && (
-        <pre
-          className={[styles.testDetail, styles.testDetailOutput, styles.testDetailShared].join(' ')}
-          tabIndex={0}
-          role="region"
-          aria-label={labels.sharedReasonDetailAria}
-        >
-          {sharedDetail}
-        </pre>
+        <ReasonDetail text={sharedDetail} label={labels.sharedReasonDetailAria} shared />
       )}
     </div>
+  );
+}
+
+/**
+ * Texte d'une raison montré à l'étudiant (#116) : sortie du compilateur (plusieurs lignes, jamais
+ * enroulée, bloc défilant donc focalisable) ou motif d'un refus (une phrase, enroulée aux espaces
+ * et lue avec la ligne du cas, sans région à part) — même règle que le diagnostic du « Tester ».
+ */
+function ReasonDetail({
+  text,
+  label,
+  shared = false,
+}: {
+  text: string;
+  label: string;
+  shared?: boolean;
+}): React.ReactElement {
+  const sharedClass = shared ? styles.testDetailShared : '';
+  if (!text.trimEnd().includes('\n')) {
+    return <pre className={[styles.testDetail, sharedClass].join(' ')}>{text}</pre>;
+  }
+  return (
+    <pre
+      className={[styles.testDetail, styles.testDetailOutput, sharedClass].join(' ')}
+      tabIndex={0}
+      role="region"
+      aria-label={label}
+    >
+      {text}
+    </pre>
   );
 }

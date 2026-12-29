@@ -313,6 +313,10 @@ class ExecuteCaseSaturationTest(unittest.TestCase):
         self.assertEqual("revoir", expired.cause)
         self.assertTrue(expired.detail.startswith(supervisor.TIME_LIMIT_REVIEW))
         self.assertIn("saturé", expired.detail)
+        # Cas à revoir pour une autre raison (API différente) : reste « non corrigé ».
+        review = self._run_case(supervisor.CaseOutcome(
+            False, "API différente", ran=False, skipped=True, cause="revoir"), lost=True)
+        self.assertEqual(("not_graded", None), supervisor.case_reason(review, "ok"))
 
     def test_passed_case_is_not_contradicted(self):
         # « perdue » est pose des qu'une sortie de compilation ou d'outil (pompes) n'a pu etre
