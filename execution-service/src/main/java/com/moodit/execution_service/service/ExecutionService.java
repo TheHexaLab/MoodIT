@@ -213,7 +213,6 @@ public class ExecutionService {
      * sortait de la vue qui confine la réponse, avant le harnais (verdict forgé, #23). Aucun
      * code légitime n'en contient.
      */
-
     static List<TestResult> nulRejection(String code, List<TestCaseInput> cases) {
         if (code == null || code.indexOf(0) < 0) {
             return null;

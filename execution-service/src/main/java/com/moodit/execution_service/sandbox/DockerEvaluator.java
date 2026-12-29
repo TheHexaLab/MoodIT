@@ -138,7 +138,6 @@ public class DockerEvaluator {
      * À appeler AVANT de prendre une place du sandbox (aucun conteneur n'est nécessaire —
      * sous saturation, le rejet explicite vaut mieux qu'un 429).
      */
-
     public static List<TestResult> reservedMarkerRejection(String code, List<TestCaseInput> cases) {
         if (code == null || !code.contains(RESERVED_MARKER)) {
             return null;
@@ -615,8 +614,9 @@ public class DockerEvaluator {
             FailureReason.TAMPERING, FailureReason.ENVIRONMENT);
 
     /**
-     * Raison du superviseur si elle est connue, null sinon (image runner d'une autre version,
-     * « platform » d'un job incomplet qui n'arrive pas jusqu'ici). Défense en profondeur : seule
+     * Raison du superviseur si elle est connue, null sinon (image runner d'une autre version ;
+     * « platform » d'un job incomplet, qui n'arrive ici que sur le « Tester » public — en interne,
+     * il lève avant — et y est ramenée à failed, l'enseignant lisant le détail). Défense en profondeur : seule
      * une valeur de la liste atteint l'étudiant.
      */
     static String knownReason(String reason) {
