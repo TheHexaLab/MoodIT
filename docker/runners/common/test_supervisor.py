@@ -1410,6 +1410,12 @@ class InheritanceTest(unittest.TestCase):
         self.assertEqual("Outer.Base", supervisor.java_superclass(
             "public final class Outer$Inner extends Outer$Base implements X {\n}\n"))
         self.assertIsNone(supervisor.java_superclass("class Forme {\n  int aire();\n}\n"))
+        # Classe GÉNÉRIQUE : sa mère est lue, sa borne de type n'en est pas une.
+        self.assertEqual("java.util.ArrayList", supervisor.java_superclass(
+            "class Compteur<T> extends java.util.ArrayList<T> {\n}\n"))
+        self.assertEqual("Base", supervisor.java_superclass(
+            "class B<T extends java.lang.Comparable<T>> extends Base {\n}\n"))
+        self.assertIsNone(supervisor.java_superclass("class B<T extends Base2> {\n}\n"))
 
     def test_csharp_inherited_methods(self):
         src = ("class Forme { protected int c; public Forme(int c) { this.c = c; }"

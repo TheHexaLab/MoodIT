@@ -2849,7 +2849,12 @@ def java_class_api(javap_output):
     return binary_name.replace("$", "."), ctors, method_list
 
 
-JAVAP_EXTENDS = re.compile(r"^[\w ]*?\bclass\s+([\w.$]+)\s+extends\s+([\w.$]+)", re.M)
+# Paramètres de type tolérés entre le nom et `extends` (`class Compteur<T> extends
+# java.util.ArrayList<T>`, forme de javap) : sans eux, une classe générique perdait sa mère —
+# membres hérités absents du bouchon, et égalité de valeur héritée du JDK jamais contre-vérifiée.
+# Paresseux, sur la ligne : `class B<T extends Base2> {` (borne, pas d'héritage) ne correspond pas.
+JAVAP_EXTENDS = re.compile(
+    r"^[\w ]*?\bclass\s+([\w.$]+)(?:<[^\n{]*?>)?\s+extends\s+([\w.$]+)", re.M)
 
 
 JAVAP_INTERFACE = re.compile(r"^[\w ]*?\binterface\s+([\w.$]+)", re.M)
