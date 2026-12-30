@@ -4772,6 +4772,19 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
     return "\n\n".join(pieces)
 
 
+def harness_catches(harness, language):
+    """Le harnais ATTRAPE-t-il une erreur (`catch` en Java, `recover` en Go) ? PURE (testée).
+
+    Sur le pont, tout échec d'un appel arrive au harnais comme une exception attrapable :
+    `StackOverflowError` ou `System.exit` du code soumis, mort de son processus, erreur fatale
+    Go. En direct, ces cas ne sont pas attrapés par `catch (RuntimeException e)` ni par
+    `recover()`. Un harnais `try { fact(-1); return false; } catch (RuntimeException e) {…}`
+    réussissait donc par RPC sur une récursion sans garde, que le direct note fausse : ses
+    réussites sont contre-vérifiées (ExitState.verify_pass). Large exprès."""
+    word = {"java": r"\bcatch\b", "go": r"\brecover\b"}[language]
+    return bool(re.search(word, blank_code(harness or "", backticks=(language == "go"))))
+
+
 def go_compares_handles(grader_objects, field_list, harness):
     """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) que le harnais
     compare (`==`, `!=`, reflect.DeepEqual), déréférence (`*e`) ou affiche (`fmt.`), ou qui se construit en
@@ -9769,7 +9782,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     shells = [(name, None, None) for name in class_statics
               if name not in {o[0] for o in obj_list}]
     stubbed = {o[0] for o in obj_list} | ({klass} if own_ctors and own_instance else set())
-    if stubbed & java_equality_classes(blocks, superclasses, interface_blocks):
+    if (stubbed & java_equality_classes(blocks, superclasses, interface_blocks)
+            or harness_catches(harness, "java")):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [name for name, _, _ in obj_list + shells if "." not in name], harness)
@@ -10587,7 +10601,7 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     # Type relayé PAR POIGNÉE (champs non capturés) que le harnais peut comparer (`==`, `!=`,
     # reflect.DeepEqual) : deux bouchons se comparent par poignée, pas par valeur — `a != b`
     # réussissait pour toute soumission. Les réussites sont contre-vérifiées (verify_pass).
-    if go_compares_handles(grader_objects, field_list, harness):
+    if go_compares_handles(grader_objects, field_list, harness) or harness_catches(harness, "go"):
         EXIT_STATE.verify_pass = True
 
     # Deux modules Go indépendants : le harnais n'est NI compilé avec le code étudiant, NI

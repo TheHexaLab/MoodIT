@@ -7148,6 +7148,14 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(found("public bool Equals<T>(T o) { return true; }"))
         self.assertFalse(found("public bool Egal(int x) { return x == 1; }"))
 
+    def test_harness_that_catches_flags_cross_checking(self):
+        java = "try { Solution.fact(-1); return false; } catch (RuntimeException e) { return true; }"
+        self.assertTrue(supervisor.harness_catches(java, "java"))
+        self.assertFalse(supervisor.harness_catches('return Solution.f("catch") == 1;', "java"))
+        go = "defer func() { recover() }()\nreturn Fact(5) == 120"
+        self.assertTrue(supervisor.harness_catches(go, "go"))
+        self.assertFalse(supervisor.harness_catches("q := `recover`\nreturn Fact(5) == 120", "go"))
+
     def test_go_handle_comparison_flags_cross_checking(self):
         objects = [("Pile", [("NouvellePile", [], True)], [("int", "Taille", [])])]
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "return a != b"))
