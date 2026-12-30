@@ -68,7 +68,7 @@ public class ExecutionService {
      * l'échéance, les harnais restants ne sont plus LANCÉS et reçoivent un verdict explicite —
      * mêmes verdicts partiels que ceux que le superviseur rend au mur de son conteneur (sur le
      * chemin interne, un harnais arrêté par son temps limite envoie toutefois la tentative à
-     * l'enseignant, #116).
+     * l'enseignant, #116 ; et en examen, core envoie en relecture une question à cas non lancés).
      * Visibilité paquet : les tests l'abaissent pour exercer l'échéance sans attendre.
      */
     @Value("${app.exec.interpreted-budget-ms:900000}")
@@ -145,17 +145,28 @@ public class ExecutionService {
         boolean timeLimited;
         boolean signaled;
         boolean compileFailed;
+        /** Motif d'un refus « Nom réservé » du noteur assemblé (ne cite que le code soumis). */
+        String refusal;
 
         void reset() {
             timeLimited = false;
             signaled = false;
             compileFailed = false;
+            refusal = null;
+        }
+
+        /** Texte de la raison : seulement le motif d'un refus. */
+        String reasonDetail() {
+            return timeLimited || signaled ? null : refusal;
         }
 
         /** Raison d'un échec de ce harnais, pour l'étudiant. */
         String reason() {
             if (timeLimited) return FailureReason.TIME_LIMIT;
             if (signaled) return FailureReason.CRASH;
+            // Nom soumis qui masque une fonction intégrée (Python, JS/TS, Bash) : refus motivé,
+            // comme reservedNameRejection des compilés — pas un « résultat faux ».
+            if (refusal != null) return FailureReason.REFUSED;
             // Compilation du programme assemblé (tsc : code soumis ET harnais). Le harnais publié
             // a passé la sonde de publication : en pratique, l'erreur vient du code soumis. Son
             // texte, lui, n'est jamais montré (il peut citer le harnais).
@@ -176,6 +187,20 @@ public class ExecutionService {
         } else if (run != null && run.signal() != null) {
             TRACE.get().signaled = true;
         }
+    }
+
+    /**
+     * Refus « Nom réservé » écrit par le noteur assemblé AVANT de lancer le serveur de l'étudiant
+     * (sortie 1, sans signal) : sa première ligne, qui ne cite que le nom soumis. Un code soumis
+     * qui l'imiterait ne trompe que son propre affichage : son cas est déjà en échec.
+     */
+    private static void noteShadowRefusal(RunnerExec.Stage run) {
+        if (run == null || run.signal() != null || !Integer.valueOf(1).equals(run.code())
+                || run.stderr() == null || !run.stderr().startsWith(CodeAssembler.SHADOW_PREFIX)) {
+            return;
+        }
+        String line = run.stderr().lines().findFirst().orElse("");
+        TRACE.get().refusal = line.length() > 500 ? line.substring(0, 500) : line;
     }
 
     private static boolean interrupted(RunnerExec.Result result) {
@@ -331,7 +356,7 @@ public class ExecutionService {
             TRACE.get().reset();
             TestResult result = runOne(request.language(), request.code(), testCase, newNonce(),
                     request.timeoutMs(), request.startCode())
-                    .withReason(TRACE.get().reason(), null);
+                    .withReason(TRACE.get().reason(), TRACE.get().reasonDetail());
             if (TRACE.get().timeLimited && !result.passed()) {
                 timeLimited.add(results.size());
             }
@@ -405,6 +430,7 @@ public class ExecutionService {
 
         RunnerExec.Stage run = result.run();
         noteTimeLimit(run);
+        noteShadowRefusal(run);
 
         // SQL : le verdict se lit sur la SORTIE (dernière ligne == 1), pas via l'exit code — SQLite
         // renvoie 0 même pour un booléen faux. Un exit non-zéro = vraie erreur SQL (syntaxe, table

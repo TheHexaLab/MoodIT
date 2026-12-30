@@ -6785,7 +6785,11 @@ class Review246eTest(unittest.TestCase):
             ("Calculatrice", [[]], [("int", "additionner", ["int", "int"])]),
             ("Base", [["int"]], [("int", "g", [])]),
             ("Derivee", [[]], [("int", "h", []), ("int", "g", [])])])
-        self.assertIn("    Calculatrice() {", supervisor.cpp_object_stub(obj_list))
+        stub = supervisor.cpp_object_stub(obj_list)
+        self.assertIn("    Calculatrice() {", stub)
+        # Pas de copie de la poignée : elle partageait l'objet de l'étudiant (faux « réussi »).
+        self.assertIn("    Calculatrice(const Calculatrice&) = delete;", stub)
+        self.assertIn("    Calculatrice& operator=(const Calculatrice&) = delete;", stub)
         stacks, branches = supervisor.cpp_object_dispatch(obj_list)
         self.assertIn("::Calculatrice *moodit_o = moodit_cree< ::Calculatrice >();", branches)
         self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
@@ -8959,6 +8963,24 @@ class DirectCrossCheckTest(unittest.TestCase):
     """#116 : contre-vérification DIRECTE. Un 0 n'est mis que si le chemin sans pont l'accorde ;
     son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant."""
 
+    def test_execute_case_cross_checks_real_cases_only(self):
+        # Garde de execute_case : un canari ne passe JAMAIS par le chemin direct (falsifiable :
+        # le harnais y tourne dans le processus étudiant) ; un cas réel, si.
+        calls = []
+
+        def fake_cross_check(language, case_dir, env, timeout_s, index, outcome, compile_error):
+            calls.append(index)
+            return outcome, compile_error
+
+        def runner(case_dir, env, timeout_s, case_index):
+            return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
+
+        with unittest.mock.patch.object(supervisor, "cross_check", fake_cross_check), \
+                unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
+            supervisor.execute_case("essai", {"index": 3, "canary": "fail"}, 5)
+            supervisor.execute_case("essai", {"index": 4}, 5)
+        self.assertEqual([4], calls)
+
     def test_nested_direct_class_reaches_private_members(self):
         # Méthode privée (défaut en C#) : la classe directe à part n'y a pas accès ; imbriquée
         # dans le type que le harnais nomme, elle y a accès. mcs veut `Hôte+Imbriqué`.
@@ -9327,6 +9349,19 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertEqual(supervisor.go_capture_fields(student),
                          supervisor.go_merged_capture_fields(student, student))
 
+    def test_merged_go_fields_drop_the_api_capture_of_a_type_the_submission_redeclares(self):
+        # Le code soumis ajoute `hist []int` (non transportable) à un type à récepteur pointeur :
+        # go_capture_fields l'écarte, et la capture de l'énoncé ne doit pas revenir à sa place
+        # (l'objet, reconstruit sans `hist`, rendait faux sur une réponse juste).
+        api = ("package main\ntype Compteur struct {\n\tTotal int\n}\n"
+               "func NewCompteur() *Compteur { return &Compteur{} }\n"
+               "func (c *Compteur) Ajouter(n int) int { return 0 }\n")
+        student = ("package main\ntype Compteur struct {\n\tTotal int\n\thist []int\n}\n"
+                   "func NewCompteur() *Compteur { return &Compteur{} }\n"
+                   "func (c *Compteur) Ajouter(n int) int { c.hist = append(c.hist, n); return n }\n")
+        self.assertNotIn("Compteur", supervisor.go_capture_fields(student))
+        self.assertNotIn("Compteur", supervisor.go_merged_capture_fields(api, student))
+
 
 class ApiFromStartCodeTest(unittest.TestCase):
     """#116 : API lue dans le code de départ ; seul un harnais qui a TOURNÉ (ou un code soumis
@@ -9409,6 +9444,35 @@ class ApiFromStartCodeTest(unittest.TestCase):
         attempt, _ = self.attempts({True: first, False: (None, "Échec de compilation :\nx")})
         self.assertEqual((None, "Échec de compilation :\nx"),
                          supervisor.run_with_api_sources(attempt))
+
+    def test_first_attempt_flags_do_not_leak_into_the_second(self):
+        # Compilation du serveur de l'énoncé tuée (OOM) puis « API différente » : la seconde
+        # tentative part d'un état propre, sinon son « faux » passait pour un cas tué.
+        supervisor.START_CODE = "int f(int);"
+        supervisor.EXIT_STATE = supervisor.ExitState()
+        seen = []
+
+        def attempt(from_start):
+            if from_start:
+                supervisor.EXIT_STATE.killed_by_signal = True
+                supervisor.EXIT_STATE.expired = True
+                return None, supervisor.api_mismatch_message("e")
+            seen.append((supervisor.EXIT_STATE.expired, supervisor.EXIT_STATE.killed_by_signal))
+            return "graded", None
+
+        self.assertEqual(("graded", None), supervisor.run_with_api_sources(attempt))
+        self.assertEqual([(False, False)], seen)
+        self.assertFalse(supervisor.EXIT_STATE.killed_by_signal)
+        # Les deux à revoir : la première sort, avec SES drapeaux.
+        supervisor.EXIT_STATE = supervisor.ExitState()
+
+        def both_review(from_start):
+            if from_start:
+                supervisor.EXIT_STATE.killed_by_signal = True
+            return None, supervisor.api_mismatch_message("e")
+
+        supervisor.run_with_api_sources(both_review)
+        self.assertTrue(supervisor.EXIT_STATE.killed_by_signal)
 
     def test_refusal_is_a_review_outcome(self):
         supervisor.START_CODE = ""

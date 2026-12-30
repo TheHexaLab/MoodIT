@@ -150,7 +150,8 @@ plantage, noté) — n'est ni une note
 ni une panne : cause `revoir` dans le superviseur et `a_revoir` dans sa sortie (compilés) —
 pour les interprétés, c'est execution-service qui le constate à partir de `temps_depasse` —, puis
 502 de cause `a_revoir` (avec le diagnostic) sur le chemin interne, et core garde la tentative « à revoir »
-**tout de suite**, sans compter d'échec. L'enseignant y lit le diagnostic, puis relance la
+**tout de suite**, sans compter d'échec — sauf sur un quiz **sans relecture** (formatif,
+`Quiz.manual_review = false`, V9), où la question vaut 0 et la tentative est notée. L'enseignant y lit le diagnostic, puis relance la
 correction (après avoir corrigé le harnais ou le code de départ) ou **note à la main** (cas par
 cas). Le « Tester » garde les verdicts et leur message.
 
@@ -205,7 +206,8 @@ chemins sur des formes connues.
   pas lancés et reçoivent un verdict « Non évalué » avec leur poids conservé — mêmes verdicts
   partiels que ceux rendus au mur d'un conteneur compilé — quand c'est le code soumis qui a
   consommé le budget par son travail (un harnais arrêté par son temps limite envoie, lui, la
-  tentative à l'enseignant, cf. #116 ci-dessus). Si c'est l'ATTENTE d'une place qui l'a
+  tentative à l'enseignant, cf. #116 ci-dessus ; en examen, core envoie aussi en relecture une
+  question dont des cas n'ont pas été lancés, qui n'ont pas de verdict). Si c'est l'ATTENTE d'une place qui l'a
   mangé, en correction interne, la correction lève au contraire un 502 de cause `sans_verdict`,
   compté par core (règle détaillée dans `deploy/DEPLOY.md`). Variable lue par execution-service **et**
   par core-service (son miroir de délai de lecture, #216) : ne jamais la régler d'un seul côté.

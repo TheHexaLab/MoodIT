@@ -423,11 +423,11 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 >   ```bash
 >   git switch -c fix/116-retour-arriere origin/main
 >   git revert -m 1 --no-commit <commit de fusion>   # après un squash : sans -m 1
->   git checkout HEAD -- db     # migrations (V4 à V9) et démo telles que sur main
+>   git checkout HEAD -- db     # migrations (V4 à V10) et démo telles que sur main
 >   git commit                   # titre conventionnel, ex. « revert(execution): … (#116) »
 >   ```
 >
->   Un `git revert` simple supprimerait `V4` à `V9` : le job CI `schema` refuse une migration
+>   Un `git revert` simple supprimerait `V4` à `V10` : le job CI `schema` refuse une migration
 >   supprimée ou modifiée, et CLAUDE.md l'interdit. La prod les a déjà appliquées : sans leurs
 >   fichiers, Flyway les tiendrait pour des versions « futures » et les ignorerait, mais une
 >   migration suivante pourrait reprendre leur numéro, et les bases neuves n'auraient plus le
@@ -504,7 +504,7 @@ docker exec moodit_postgres pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" > backup-
 >
 > Tant que la purge ci-dessous n'est pas faite, l'ancienne version retrouve Piston tel quel : son
 > image et son volume (qui porte ses paquets) sont encore là, et le compose recrée ses conteneurs.
-> `V4`, `V6`, `V7`, `V8` et `V9` sont additives (colonnes nullables, nouvelle table, colonnes à
+> `V4`, `V6`, `V7`, `V8`, `V9` et `V10` (`Submission_Test_Case.reason` / `reason_detail`) sont additives (colonnes nullables, nouvelle table, colonnes à
 > valeur par défaut) : l'ancien core, en `ddl-auto=validate`, démarre avec elles — la validation
 > d'Hibernate vérifie que les tables et colonnes de SES entités existent, et ignore celles en
 > plus (`Question.exec_timeout_ms`, `Attempt.regrade`, `Attempt.review_reason`,
@@ -665,8 +665,9 @@ Si le modèle est injoignable ou la clé absente, `mcp-service` produit une anal
   plafond que le mur d'un conteneur compilé ; 4 min pour un « Tester » public). Au-delà, les
   harnais restants ne sont pas lancés. Ce qui suit dépend de la CAUSE, sur une soumission
   d'étudiant (le « Tester » public garde toujours ses verdicts « non évalué ») :
-  - **note partielle** (harnais restants « non évalué ») quand la cause est imputable au code
-    soumis : solution lente qui épuise le budget par son propre travail, harnais tué par un
+  - **note partielle** (harnais restants « non évalué ») en quiz formatif — en examen
+    (`manual_review`), core envoie la question à l'enseignant, puisque ces cas n'ont pas de
+    verdict (#116) — quand la cause est imputable au code soumis : solution lente qui épuise le budget par son propre travail, harnais tué par un
     signal SANS temps dépassé du superviseur (plantage), panne d'environnement (`OSError` :
     disque, processus). Un harnais arrêté par son TEMPS LIMITE (`temps_depasse`) envoie, lui,
     la tentative à l'enseignant (#116 : relecture en examen, 0 sur un quiz formatif) ;

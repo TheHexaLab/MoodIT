@@ -578,6 +578,63 @@ describe('ReviewAttemptsBody — diagnostic et notation manuelle (#116)', () => 
     expect(screen.queryByText('Éva Test')).toBeNull();
   });
 
+  it('Échap dans le panneau le referme sans fermer l’éditeur ni noter', async () => {
+    const onManualGrade = vi.fn();
+    const parentKeyDown = vi.fn();
+    render(
+      <div onKeyDown={parentKeyDown}>
+        <ReviewAttemptsBody
+          quizId={7}
+          onFetch={async () => [GRADABLE, BOB]}
+          onRegrade={vi.fn()}
+          onManualGrade={onManualGrade}
+          onRegraded={vi.fn()}
+          onError={vi.fn()}
+        />
+      </div>,
+    );
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    const box = screen.getByLabelText(reviewT.testCaseLabel('cas 1', 2));
+    fireEvent.click(box);
+    fireEvent.keyDown(box, { key: 'Escape' });
+    expect(screen.queryByText(reviewT.manualSave)).toBeNull();
+    // Échap s'arrête au panneau : la coquille (Popup) ne le reçoit pas.
+    expect(parentKeyDown).not.toHaveBeenCalled();
+    expect(onManualGrade).not.toHaveBeenCalled();
+  });
+
+  it('relance en cours : la notation manuelle attend, et la ligne relancée ne réapparaît pas', async () => {
+    let finishRegrade: () => void = () => {};
+    const onRegrade = vi.fn(
+      () =>
+        new Promise<void>((r) => {
+          finishRegrade = r;
+        }),
+    );
+    const onManualGrade = vi.fn(async () => undefined);
+    render(
+      <ReviewAttemptsBody
+        quizId={7}
+        onFetch={async () => [GRADABLE, BOB]}
+        onRegrade={onRegrade}
+        onManualGrade={onManualGrade}
+        onRegraded={vi.fn()}
+        onError={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByLabelText(reviewT.manualGradeAria('Éva Test', 2)));
+    fireEvent.click(screen.getByLabelText(reviewT.regradeAria('Bob Test', 1)));
+    // Pendant la relance de Bob, « Enregistrer » sur Éva est ignoré (une opération à la fois).
+    fireEvent.click(screen.getByLabelText(reviewT.manualSave));
+    expect(onManualGrade).not.toHaveBeenCalled();
+    finishRegrade();
+    await waitFor(() => expect(screen.queryByText('Bob Test')).toBeNull());
+    fireEvent.click(screen.getByLabelText(reviewT.manualSave));
+    await waitFor(() => expect(screen.queryByText('Éva Test')).toBeNull());
+    // Bob, retiré par la relance, ne revient pas avec la liste de la notation.
+    expect(screen.queryByText('Bob Test')).toBeNull();
+  });
+
   it('Annuler referme le panneau sans noter', async () => {
     const onManualGrade = vi.fn();
     renderGradable(onManualGrade);

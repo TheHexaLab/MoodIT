@@ -31,7 +31,19 @@ export function ManualGradePanel({
   const [verdicts, setVerdicts] = useState<Record<number, boolean>>({});
 
   return (
-    <div className={styles.manualGrade} id={id}>
+    // Échap ferme le PANNEAU (saisie non enregistrée) et pas tout l'éditeur : sans ce
+    // gestionnaire interne, la coquille fermait sans confirmation et les cases cochées étaient
+    // perdues (CLAUDE.md : un Échap interne appelle stopPropagation()).
+    <div
+      className={styles.manualGrade}
+      id={id}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape') return;
+        e.stopPropagation();
+        e.preventDefault();
+        if (!saving) onCancel();
+      }}
+    >
       <p className={styles.fieldHint}>{t.manualIntro}</p>
       {questions.map((question, index) => (
         <fieldset key={question.questionId} className={styles.manualQuestion}>

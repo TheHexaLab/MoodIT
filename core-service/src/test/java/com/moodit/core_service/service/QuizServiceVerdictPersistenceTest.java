@@ -224,6 +224,27 @@ class QuizServiceVerdictPersistenceTest {
   }
 
   @Test
+  @DisplayName("Examen : des cas jamais lancés (budget épuisé) envoient la question à l'enseignant, pas un 0")
+  void exam_unrun_cases_go_to_review_formative_keeps_zero() {
+    when(executionClient.grade(eq("Python"), any(), any(), any(), any()))
+        .thenReturn(java.util.List.of(CodeVerdict.pass(), CodeVerdict.fail(CodeVerdict.BUDGET)));
+
+    quizService.gradeAttempt(attemptId);
+    Attempt review = attemptRepository.findById(attemptId).orElseThrow();
+    assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
+    assertThat(review.getReviewReason()).contains("Question 1 — 1 cas non évalué(s)");
+    // Aucun verdict gardé pour la question 1 (ni pour la 2, bloquée) : l'enseignant les donne.
+    assertThat(verdicts()).isEmpty();
+
+    // Quiz formatif : le cas non lancé vaut 0, avec sa raison, et la tentative est notée.
+    quizService.regradeAttempt(quizId, attemptId);
+    inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));
+    quizService.gradeAttempt(attemptId);
+    assertThat(attemptRepository.findById(attemptId).orElseThrow().getStatus()).isEqualTo("done");
+    assertThat(reasons()).containsEntry(graded1, null).containsEntry(graded2, CodeVerdict.BUDGET);
+  }
+
+  @Test
   @DisplayName("Quiz formatif : un temps limite dépassé est dit à l'étudiant, relu depuis la base")
   void formative_quiz_time_limit_reason_reaches_the_student() {
     inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));

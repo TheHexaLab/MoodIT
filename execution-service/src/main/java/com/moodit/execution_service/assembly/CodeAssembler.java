@@ -336,7 +336,7 @@ public class CodeAssembler {
     }
 
     /** Début du diagnostic d'un nom soumis qui masque une fonction intégrée (suivi du nom). */
-    static final String SHADOW_PREFIX = "Nom réservé : « ";
+    public static final String SHADOW_PREFIX = "Nom réservé : « ";
 
     /**
      * Le harnais emploie-t-il ce nom ? Seuls les symboles soumis que le harnais NOMME reçoivent

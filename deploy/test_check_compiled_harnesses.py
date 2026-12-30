@@ -444,6 +444,44 @@ _CODE_ASSEMBLER = os.path.join(_ROOT, "execution-service", "src", "main", "java"
                                "execution_service", "assembly", "CodeAssembler.java")
 
 
+_CLASSIFIER = os.path.join(_ROOT, "core-service", "src", "main", "java", "com", "moodit",
+                           "core_service", "service", "HarnessProbeClassifier.java")
+
+
+class JavaClassifierDriftTest(unittest.TestCase):
+    """Les règles BLOQUANT sont portées À LA MAIN dans HarnessProbeClassifier (core, sonde de
+    publication) : sans ce test, un motif changé d'un seul côté divergeait en silence — un quiz
+    juste refusé, ou un harnais cassé publié. Revue #246."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(_CLASSIFIER, encoding="utf-8") as f:
+            cls.java = f.read()
+
+    def java_expression(self, name):
+        """Valeur d'une constante Java : littéraux concaténés (`+`) et constante `Q` remplacée."""
+        start = self.java.index(" %s = " % name) + len(" %s = " % name)
+        end = self.java.index(";", start)
+        expr = self.java[start:end]
+        if "Pattern.compile(" in expr:
+            expr = expr[expr.index("Pattern.compile(") + len("Pattern.compile("):]
+            expr = re.split(r",\s*Pattern\.", expr)[0]
+        out = []
+        for literal, ident in re.findall(r'"((?:[^"\\]|\\.)*)"|\b(Q)\b', expr):
+            if ident:
+                out.append(self.java_expression("Q"))
+            else:
+                out.append(re.sub(r"\\(.)", r"\1", literal))
+        return "".join(out)
+
+    def test_prefixes_and_patterns_equal_the_script(self):
+        for name in ("HARNESS_BUILD_ERROR", "HARNESS_BUILD_ABORTED", "TOOL_ABORTED"):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(chk, name), self.java_expression(name))
+        self.assertEqual(chk.TOOL_KILLED.pattern, self.java_expression("TOOL_KILLED"))
+        self.assertEqual(chk.UNDEFINED_NAME.pattern, self.java_expression("UNDEFINED_NAME"))
+
+
 class SupervisorDriftTest(unittest.TestCase):
     """Les libellés que le script reconnaît sont COPIÉS du superviseur et de CodeAssembler : s'ils
     y changent, le script ne les reconnaît plus, en silence (un harnais qui tourne sortirait À

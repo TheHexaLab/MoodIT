@@ -115,17 +115,21 @@ export function ReviewAttemptsBody({
 
   /** Retire une ligne traitée (relancée ou notée) et place le focus sur la voisine. */
   const removeRow = (attempt: ReviewAttempt) => {
-    const list = attempts ?? [];
-    const index = list.findIndex((a) => a.attemptId === attempt.attemptId);
-    const neighbour = list[index + 1] ?? list[index - 1];
-    focusAfterRef.current =
-      neighbour && neighbour.attemptId !== attempt.attemptId ? neighbour.attemptId : 'intro';
-    setAttempts(list.filter((a) => a.attemptId !== attempt.attemptId));
+    // Depuis l'état COURANT, pas la liste capturée au clic : une relance et une notation
+    // manuelle qui se croisent faisaient réapparaître la ligne retirée par la première.
+    setAttempts((prev) => {
+      const list = prev ?? [];
+      const index = list.findIndex((a) => a.attemptId === attempt.attemptId);
+      const neighbour = index < 0 ? undefined : (list[index + 1] ?? list[index - 1]);
+      focusAfterRef.current = neighbour ? neighbour.attemptId : 'intro';
+      return list.filter((a) => a.attemptId !== attempt.attemptId);
+    });
     onRegraded(attempt.attemptId);
   };
 
   const saveGrade = async (attempt: ReviewAttempt, verdicts: Record<number, boolean>) => {
-    if (!onManualGrade || savingGrade) return;
+    // Pas pendant une relance (et réciproquement, cf. regrade) : une opération à la fois.
+    if (!onManualGrade || savingGrade || regrading != null) return;
     setSavingGrade(true);
     try {
       await onManualGrade(quizId, attempt.attemptId, verdicts);
@@ -242,7 +246,7 @@ export function ReviewAttemptsBody({
             <ManualGradePanel
               id={`manual-grade-${attempt.attemptId}`}
               questions={attempt.codeQuestions}
-              saving={savingGrade}
+              saving={savingGrade || regrading != null}
               labels={t}
               onCancel={() => {
                 // Le bouton cliqué disparaît avec le panneau : le focus revient à celui qui l'a

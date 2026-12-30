@@ -462,6 +462,22 @@ class ExecutionServiceTest {
                 new RunnerExec.Stage("", "", null, "SIGKILL", null, false), null, null));
         assertThat(service.evaluate(oneTest("TypeScript", "x", "return true;")))
                 .singleElement().satisfies(t -> assertThat(t.reason()).isEqualTo(FailureReason.CRASH));
+        // Nom soumis qui masque une fonction intégrée : refus motivé (première ligne seule).
+        runnerRun(files -> new RunnerExec.Stage("",
+                "Nom réservé : « abs » est réservé : il masque une fonction intégrée.\nsuite", 1, null, null));
+        assertThat(service.evaluate(oneTest("Python", "def abs(x): return 0", "return True")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.REFUSED);
+                    assertThat(t.reasonDetail())
+                            .isEqualTo("Nom réservé : « abs » est réservé : il masque une fonction intégrée.");
+                });
+        // Même texte mais tué par un signal : plantage, pas refus.
+        runnerRun(files -> new RunnerExec.Stage("", "Nom réservé : « abs »", null, "SIGSEGV", null));
+        assertThat(service.evaluate(oneTest("Python", "x", "return True")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.CRASH);
+                    assertThat(t.reasonDetail()).isNull();
+                });
         runnerRun(files -> new RunnerExec.Stage(nonceIn(files), nonceIn(files), 0, null, null));
         assertThat(service.evaluate(oneTest("Python", "x", "return True")))
                 .singleElement().satisfies(t -> assertThat(t.reason()).isNull());

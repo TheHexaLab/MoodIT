@@ -1191,9 +1191,19 @@ public class QuizService {
                 throw new CodeVerificationUnavailableException();
             }
             Map<Integer, CodeVerdict> byTestCase = new HashMap<>();
+            long unrun = 0;
             for (int i = 0; i < task.testCaseIds().size(); i++) {
                 CodeVerdict verdict = verdicts.get(i);
+                if (verdict != null && isUnrun(verdict)) unrun++;
                 byTestCase.put(task.testCaseIds().get(i), verdict == null ? CodeVerdict.of(false) : verdict);
+            }
+            if (manualReview && unrun > 0) {
+                // Cas jamais lancés (budget de correction épuisé, cas absent de la sortie) : aucun
+                // verdict, donc pas de 0 en examen — la question va à l'enseignant (#116), comme un
+                // temps limite. En formatif, ils restent à 0 avec leur raison.
+                reviewReasons.add(task.label() + " — " + unrun + " cas non évalué(s) : budget de "
+                        + "correction épuisé ou cas sans verdict (code soumis trop lent ?)");
+                continue;
             }
             verdictsByQuestion.put(task.questionId(), byTestCase);
         }
@@ -1203,6 +1213,12 @@ public class QuizService {
             throw new CodeVerificationNeedsReviewException(reason, verdictsByQuestion);
         }
         return verdictsByQuestion;
+    }
+
+    /** Cas rendu sans verdict par execution-service (jamais lancé) : budget épuisé, cas absent. */
+    private static boolean isUnrun(CodeVerdict verdict) {
+        return !verdict.passed() && (CodeVerdict.BUDGET.equals(verdict.reason())
+                || CodeVerdict.NOT_GRADED.equals(verdict.reason()));
     }
 
     /** Plafond de Attempt.review_reason (colonne VARCHAR(2000), V8). */

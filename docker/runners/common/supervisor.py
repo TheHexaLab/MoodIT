@@ -2149,8 +2149,14 @@ def run_with_api_sources(attempt, case_dir=None):
     event("api_enonce_inutilisable", case=EXIT_STATE.case)
     if case_dir is not None:
         reset_student_areas(case_dir)
+    # Drapeaux de la PREMIÈRE tentative (compilation du serveur de l'énoncé tuée ou expirée) :
+    # ils ne doivent pas déteindre sur la seconde, sans quoi un « faux » de celle-ci passait pour
+    # un cas tué (raison crash, contre-vérification sautée). Rendus si c'est la première qui sort.
+    first_flags = (EXIT_STATE.expired, EXIT_STATE.killed_by_signal)
+    EXIT_STATE.expired = EXIT_STATE.killed_by_signal = False
     second = guarded(False)
     if second[0] is None and second[1] is not None and needs_review(second[1]):
+        EXIT_STATE.expired, EXIT_STATE.killed_by_signal = first_flags
         return first
     return second
 
@@ -4379,7 +4385,14 @@ def go_merged_capture_fields(api_source, student_source):
     """Champs capturables : ceux du CODE SOUMIS d'abord (un champ ajouté par l'étudiant survit
     entre deux appels), ceux de l'API pour un type qu'il ne déclare pas en structure (alias).
     FONCTION PURE (testée)."""
-    merged = dict(go_capture_fields(api_source)) if api_source != student_source else {}
+    if api_source == student_source:
+        return dict(go_capture_fields(student_source))
+    # Repli sur l'API SEULEMENT pour un type que le code soumis ne déclare pas en structure : un
+    # type qu'il déclare mais que go_capture_fields écarte (champ non transportable + récepteur
+    # pointeur) gardait sinon la capture de l'énoncé, et l'objet perdait ses champs à chaque appel.
+    student_structs = {typ for typ, _ in GO_STRUCT_BODY.findall(go_type_view(student_source))}
+    merged = {typ: fields for typ, fields in go_capture_fields(api_source).items()
+              if typ not in student_structs}
     merged.update(go_capture_fields(student_source))
     return merged
 
@@ -6373,7 +6386,15 @@ def cpp_object_stub(obj_list):
     d'un membre, une méthode soumise du même nom l'emportait sur la fonction globale."""
     pieces = []
     for klass, ctors, method_list in obj_list:
-        body = ["class %s {" % klass, "    int __h;", "public:"]
+        # Copie et affectation SUPPRIMÉES : implicites, elles copiaient la seule poignée — deux
+        # variables du harnais désignaient le même objet chez l'étudiant, sans jamais appeler son
+        # constructeur de copie ni son operator= (une copie fausse réussissait, une juste
+        # échouait). Un harnais qui copie ne compile plus : diagnostic pour l'enseignant (sonde
+        # de publication) et cas à revoir, jamais un faux verdict. C++20 : `K a = K(2);` reste
+        # permis (élision garantie).
+        body = ["class %s {" % klass, "    int __h;", "public:",
+                "    %s(const %s&) = delete;" % (klass, klass),
+                "    %s& operator=(const %s&) = delete;" % (klass, klass)]
         for types in ctors:
             params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
             fmt = "".join("|" + C_TYPES[t] for t in types)
@@ -10147,6 +10168,10 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     # Un type que le code soumis ne déclare pas en structure (alias `type Point = Base`) garde la
     # disposition de l'API : sans elle, `Point{X: 1}` ne compilait plus dans le noteur.
     field_list = go_merged_capture_fields(extraction, student_extraction)
+    # Borne recomptée sur les champs FUSIONNÉS, ceux que le code généré recopie : go_object_api
+    # ne l'a vérifiée que sur l'API (code de départ en première tentative), et un code soumis à
+    # 20 000 champs y échappait — noteur démesuré, compilation interrompue, essai rejoué.
+    check_field_copies(obj_list, field_list)
     harness = harness_rpc_body(case_dir) or ""
     # Avant « Aucune fonction exploitable » : une pile sans constructeur est souvent le seul type
     # du code soumis, et ce message-là ne disait pas quoi écrire.
@@ -10914,11 +10939,11 @@ def execute_case(language, case, timeout_s):
         # Contre-vérification DIRECTE (cf. cross_check) : un 0 sur la preuve d'un seul chemin
         # devient une relecture si l'autre chemin n'est pas d'accord. Jamais sur un canari : son
         # harnais n'appelle pas le code soumis, il n'y a pas de pont à vérifier.
-        try:
-            outcome, compile_error = cross_check(language, case_dir, env, timeout_s,
-                                                 case["index"], outcome, compile_error)
-        except BoxExhausted:
-            pass        # /box rempli par le code soumis pendant la contre-vérification : le 0 reste
+        # Pas de try/except BoxExhausted : rien sur ce chemin ne la lève (require_box_room n'y
+        # est pas appelé) ; une saturation pendant le chemin direct reste dans SON ExitState et
+        # donne « sans verdict », donc une relecture.
+        outcome, compile_error = cross_check(language, case_dir, env, timeout_s,
+                                             case["index"], outcome, compile_error)
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if compile_error is not None:
         # Le préfixe est NOTRE texte (le message du compilateur ne vient qu'après) : le code
