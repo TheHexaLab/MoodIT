@@ -7178,6 +7178,10 @@ class Review246eTest(unittest.TestCase):
         self.assertIn(cs, supervisor.cs_grader_source([], cs, "N", "Solution"))
         java = 'String a = "x\u2028y";\nreturn a.length() == 3;'
         self.assertIn(java, supervisor.java_grader_source(java, "N"))
+        self.assertIn(java, supervisor.direct_java_source(java))
+        self.assertIn(cpp, supervisor.c_grader_source([("int", "f", [])], cpp, "N", cpp=True))
+        self.assertIn(rust, supervisor.rust_grader_source([("String", "f", [])], rust, "N"))
+        self.assertIn(cs, supervisor.direct_cs_source("class S {}", cs))
 
     def test_strings_travel_without_utf8_normalisation(self):
         # Java et C# : unités UTF-16 (une demi-paire isolée survit) ; Go : octets en hexadécimal
@@ -9677,6 +9681,9 @@ class DirectCrossCheckTest(unittest.TestCase):
         go = supervisor.direct_go_source("return true")
         self.assertIn('moodit_os "os"', go)
         self.assertIn("recover()", go)
+        # Le harnais peut déclarer `r` : le résultat nommé de la fonction directe est préfixé.
+        self.assertIn("(moodit_r bool)", go)
+        self.assertNotIn("(r bool)", go)
         # Paquets du harnais importés SEULEMENT s'il les emploie : une `var strings` soumise ne
         # doit pas entrer en conflit avec un import inutile ; la sortie passe sous alias.
         self.assertNotIn('"strings"', go)

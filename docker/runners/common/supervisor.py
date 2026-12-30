@@ -10910,8 +10910,10 @@ def direct_go_source(harness):
             "strings": "var _ = strings.Contains\n"}
     return ('package main\n\nimport (\n' + "".join('    "%s"\n' % p for p in used)
             + '    moodit_fmt "fmt"\n    moodit_os "os"\n)\n\n' + "".join(keep[p] for p in used) + '\n'
-            "func mooditHarnaisDirect() (r bool) {\n"
-            "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
+            # Résultat nommé PRÉFIXÉ : il vit dans le bloc du harnais, et `r := …` (démo, question
+            # 15) y était une redéclaration — programme direct qui ne compile pas, jamais conclu.
+            "func mooditHarnaisDirect() (moodit_r bool) {\n"
+            "    defer func() {\n        if recover() != nil {\n            moodit_r = false\n        }\n    }()\n"
             + indent_body(harness) + "\n}\n\n"
             "func main() {\n    r := mooditHarnaisDirect()\n    tok := \"\"\n"
             "    if len(moodit_os.Args) > 1 {\n        tok = moodit_os.Args[1]\n    }\n"
