@@ -5716,7 +5716,7 @@ def go_student_without_main(source):
 # Qualificatifs NON significatifs avant le type de retour (`static int f`, `inline`,
 # `extern`, `const`) : sans eux, l ancre de debut de ligne ratait la signature, aucun
 # bouchon n etait genere, et une reponse juste etait notee 0.
-# Qualificatifs bornes a huit, comme CS_MODS : leur `\s+` franchit les fins de ligne, et une
+# Qualificatifs bornes a huit : leur `\s+` franchit les fins de ligne, et une
 # source faite de `const` un par ligne faisait repartir le motif de chaque ligne jusqu'au bout
 # (temps quadratique : 8 s par cas pour 100 000 caracteres).
 # Qualificatifs et attributs d'une fonction libre : `constexpr int f(int)`, `[[nodiscard]] int
@@ -7126,7 +7126,7 @@ def _c_param_types(params):
     l'autre). Pointeur, tableau ou reference -> None (pas de bouchon : `int *tab` n'est pas
     `int`). `const` est ignore : `const int n` est un `int` pour l'appelant. La valeur par defaut
     (`int b = 0`, C++) ne change pas le type vu par l'appelant : coupee, comme en C#
-    (_cs_param_types). Lue comme un morceau de plus, elle ecartait la fonction — et, pour un
+    (comme en C#). Lue comme un morceau de plus, elle ecartait la fonction — et, pour un
     constructeur, la classe entiere : une reponse juste etait notee 0."""
     types = []
     for param_group in [p.strip() for p in params.split(",") if p.strip() and p.strip() != "void"]:
@@ -8893,189 +8893,822 @@ def rust_without_main(source):
 # ─────────────────── C# : bouchon et aiguillage TYPÉS, protocole texte ───────────────────
 # mono autorise l'appel natif (dup2) et la réflexion : c'est précisément pourquoi le noteur doit
 # vivre AILLEURS. Ici il n'y a plus rien à détourner dans le processus de l'étudiant.
+# Bouchons lus sur l'assemblage COMPILÉ du code soumis (#116) : le serveur étudiant décrit, par
+# réflexion sur les seules métadonnées (`mono etu.exe --api`), ses types, leur hiérarchie, leurs
+# génériques, membres et interfaces ; chaque membre y est désigné par son JETON de métadonnées,
+# que le bouchon renvoie tel quel. Plus de lecture du texte par expressions régulières, plus de
+# résolution par nom ni d'une seule classe par question : la POO entière est relayée.
+CS_RT = "global::MooditRt.MooditRpc"
+# Profondeur au plus d'une référence de type (arguments génériques imbriqués) et d'une chaîne
+# de types imbriqués : au-delà, non transportable (rien d'un exercice n'en approche).
+CS_MAX_DEPTH = 32
+CS_NAME = re.compile(r"[^\W\d]\w*\Z")
+CS_PRIMS = ("int", "long", "double", "bool", "string", "char", "float", "short", "byte", "sbyte",
+            "ushort", "uint", "ulong", "decimal")
+# Interfaces du framework gardées : nom C#, membres [(retour, nom, [paramètres])] où `!0` est
+# l'argument de type de l'interface.
+CS_KEPT = {
+    ("IComparable", 0): ("global::System.IComparable", [("int", "CompareTo", ["object"])]),
+    ("IComparable", 1): ("global::System.IComparable", [("int", "CompareTo", [("g", 0)])]),
+    ("IEquatable", 1): ("global::System.IEquatable", [("bool", "Equals", [("g", 0)])]),
+    ("IDisposable", 0): ("global::System.IDisposable", [("void", "Dispose", [])]),
+    ("ICloneable", 0): ("global::System.ICloneable", [("object", "Clone", [])]),
+    ("IComparer", 0): ("global::System.Collections.IComparer", [("int", "Compare", ["object", "object"])]),
+    ("IComparer", 1): ("global::System.Collections.Generic.IComparer",
+                       [("int", "Compare", [("g", 0), ("g", 0)])]),
+    ("IEqualityComparer", 1): ("global::System.Collections.Generic.IEqualityComparer",
+                               [("bool", "Equals", [("g", 0), ("g", 0)]), ("int", "GetHashCode", [("g", 0)])]),
+}
+CS_OPERATORS = {
+    "op_Addition": "+", "op_Subtraction": "-", "op_Multiply": "*", "op_Division": "/",
+    "op_Modulus": "%", "op_Equality": "==", "op_Inequality": "!=", "op_LessThan": "<",
+    "op_GreaterThan": ">", "op_LessThanOrEqual": "<=", "op_GreaterThanOrEqual": ">=",
+    "op_UnaryNegation": "-", "op_UnaryPlus": "+", "op_LogicalNot": "!", "op_OnesComplement": "~",
+    "op_Increment": "++", "op_Decrement": "--", "op_BitwiseAnd": "&", "op_BitwiseOr": "|",
+    "op_ExclusiveOr": "^", "op_LeftShift": "<<", "op_RightShift": ">>", "op_True": "true",
+    "op_False": "false", "op_Implicit": "implicit", "op_Explicit": "explicit",
+}
+CS_OBJECT_MEMBERS = frozenset(("Equals", "GetHashCode", "ToString", "Finalize"))
 
-# Visibilite indifferente, comme en Java : en C# une methode de classe est privee PAR DEFAUT,
-# donc exiger `public` refusait l ecriture la plus naturelle d un exercice.
-# Memes modificateurs qu en Java, cote C#, y compris les deux formes EN DEUX MOTS
-# (`protected internal`, `private protected`) : elles sont couvertes par la repetition.
-# Repetition BORNEE a huit modificateurs dans les trois motifs qui s'en servent : `\s+` franchit
-# les fins de ligne et l'ancre vaut a chaque debut de ligne, donc sans borne 14 000 lignes
-# `static` etaient relues depuis chacune d'elles — une trentaine de secondes par cas.
-CS_MODS = (r"(?:public|internal|protected|private|static|new|virtual|override|sealed"
-           r"|abstract|extern|unsafe|partial)")
-# Attributs ECRITS SUR LA LIGNE de la declaration (`[Obsolete] public static int F(int x)`) :
-# l'ancre exigeait un modificateur ou le type juste apres le debut de ligne, et la methode
-# etait perdue — bouchon absent, « le harnais ne compile pas » sur une reponse juste (revue
-# #246). Bornes a huit, sans crochet ni fin de ligne a l'interieur : chaque tentative s'arrete
-# au crochet suivant, donc pas de relecture quadratique d'une ligne de `[` jamais fermes.
-CS_ATTRS = r"(?:\[[^\[\]\n]*\][ \t]*){0,8}"
-CS_METHOD = re.compile(
-    r"(?:^|[{};])[ \t]*" + CS_ATTRS + r"(?=(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
-    r"(int|long|double|bool|string)\s+(\w+)\s*\(([^()]*)\)", re.M)
-CS_TYPES = {"int": "int", "long": "long", "double": "double", "bool": "bool", "string": "string"}
+
+def cs_parse_ref(text):
+    """Référence de type de l'inventaire → arbre, ou None (`x`, illisible). PURE (testée).
+
+    `int`… `object` `void` → la chaîne ; `!n` → ("g", n) ; `!!n` → ("mg", n) ; `?R` → ("n", R) ;
+    `@jeton[R,…]` → ("t", jeton, [R…]) ; `#Nom[R,…]` → ("i", nom, [R…])."""
+    pos = [0]
+
+    def one(depth=0):
+        s, i = text, pos[0]
+        # Profondeur BORNÉE (CS_MAX_DEPTH) : au-delà, le type n'est pas transportable — un
+        # générique imbriqué mille fois aurait épuisé la pile de Python.
+        if i >= len(s) or depth > CS_MAX_DEPTH:
+            raise ValueError
+        if s.startswith("!!", i) or s.startswith("!", i):
+            kind = "mg" if s.startswith("!!", i) else "g"
+            i += 2 if kind == "mg" else 1
+            m = re.compile(r"\d{1,4}").match(s, i)
+            if not m:
+                raise ValueError
+            pos[0] = m.end()
+            return (kind, int(m.group()))
+        if s[i] == "?":
+            pos[0] = i + 1
+            inner = one(depth + 1)
+            return ("n", inner)
+        m = re.compile(r"(@\d{1,10}|#[A-Za-z]{1,32}|[a-z]{2,8})").match(s, i)
+        if not m:
+            raise ValueError
+        head, pos[0] = m.group(), m.end()
+        args = []
+        if pos[0] < len(s) and s[pos[0]] == "[":
+            pos[0] += 1
+            while True:
+                args.append(one(depth + 1))
+                if pos[0] < len(s) and s[pos[0]] == ",":
+                    pos[0] += 1
+                    continue
+                if pos[0] < len(s) and s[pos[0]] == "]":
+                    pos[0] += 1
+                    break
+                raise ValueError
+        if head.startswith("@"):
+            return ("t", int(head[1:]), args)
+        if head.startswith("#"):
+            if (head[1:], len(args)) not in CS_KEPT:
+                raise ValueError
+            return ("i", head[1:], args)
+        if args or head not in CS_PRIMS + ("object", "void"):
+            raise ValueError
+        return head
+
+    try:
+        tree = one()
+    except (ValueError, IndexError):
+        return None
+    return tree if pos[0] == len(text) else None
 
 
-# Noms longs d'un type de base, ramenes a leur mot-cle : `String` EST `string`, `Int32` EST
-# `int`. Applique a la source d'EXTRACTION seulement — le code compile reste celui de l'etudiant.
-CS_ALIAS = {"String": "string", "Int32": "int", "Int64": "long", "Double": "double",
-            "Boolean": "bool"}
-# Seulement en position de TYPE (suivi d'un identifiant puis de `(`, `,`, `)`, `=` ou `;`) :
-# une methode NOMMEE `Double` devenait `double`, mot-cle, et le bouchon ne compilait plus.
-CS_ALIAS_RE = re.compile(r"\b(?:System\.)?(String|Int32|Int64|Double|Boolean)\b"
-                         r"(?=\s+[A-Za-z_]\w*\s*[(,)=;])")
+def cs_ref_uses(ref):
+    """Jetons de types soumis cités par une référence. PURE."""
+    if isinstance(ref, str):
+        return set()
+    if ref[0] == "t":
+        found = {ref[1]}
+        for a in ref[2]:
+            found |= cs_ref_uses(a)
+        return found
+    if ref[0] == "i":
+        found = set()
+        for a in ref[2]:
+            found |= cs_ref_uses(a)
+        return found
+    if ref[0] == "n":
+        return cs_ref_uses(ref[1])
+    return set()
 
 
-def cs_canonical_types(src_text):
-    """Source C# dont les noms longs de types de base sont ramenes au mot-cle. PURE (testee)."""
-    return CS_ALIAS_RE.sub(lambda m: CS_ALIAS[m.group(1)], src_text or "")
+def cs_subst(ref, args):
+    """`!n` remplacé par args[n] (membre d'une interface vu de la classe qui l'implémente). PURE."""
+    if isinstance(ref, str):
+        return ref
+    if ref[0] == "g":
+        return args[ref[1]] if ref[1] < len(args) else None
+    if ref[0] == "n":
+        inner = cs_subst(ref[1], args)
+        return None if inner is None else ("n", inner)
+    if ref[0] in ("t", "i"):
+        out = [cs_subst(a, args) for a in ref[2]]
+        return None if None in out else (ref[0], ref[1], out)
+    return ref
 
 
-def _cs_param_types(params):
-    """SEUL lecteur de parametres C#, pour les statiques comme pour le chemin objet. PURE.
-
-    La valeur par defaut (`int n = 5`) et le modificateur `in` ne changent pas le type vu par
-    l'appelant ; `ref`/`out` le changent (passage par reference) : refuses."""
-    types = []
-    for param_group in [p.strip() for p in params.split(",") if p.strip()]:
-        pieces = [m for m in param_group.split("=")[0].split() if m != "in"]
-        if len(pieces) != 2 or pieces[0] not in CS_TYPES:
+def cs_gparams(text):
+    """`T:+ U:cn` → [(nom, drapeaux)], ou None si un nom est invalide. PURE."""
+    out = []
+    for piece in (text or "").split():
+        name, _, flags = piece.partition(":")
+        if not CS_NAME.match(name) or not re.fullmatch(r"[+\-csn]*", flags):
             return None
-        types.append(pieces[0])
-    return types
+        out.append((name, flags))
+    return out
 
 
-def cs_signatures(source):
-    """Méthodes STATIQUES du code étudiant → [(retour, nom, [types])], visibilité indifférente. PURE (testée)."""
-    hits = []
-    for ret, ident, params in CS_METHOD.findall(source or ""):
-        if ident == "Main":
+def cs_params(text):
+    """Paramètres `R R= …` → [(arbre, optionnel)], ou None si l'un n'est pas transportable."""
+    out = []
+    for piece in (text or "").split():
+        optional = piece.endswith("=")
+        ref = cs_parse_ref(piece[:-1] if optional else piece)
+        if ref is None or ref == "void":
+            return None
+        out.append((ref, optional))
+    return out
+
+
+def cs_usable_name(name):
+    """Nom soumis utilisable dans un bouchon : identifiant, hors de l'espace `Moodit*`. PURE."""
+    return bool(CS_NAME.match(name or "")) and not name.startswith(("Moodit", "__moodit"))
+
+
+def cs_api_model(dump):
+    """Inventaire `--api` du serveur C# → modèle {jeton: type}. PURE (testée).
+
+    L'inventaire est écrit par le processus du code soumis : chaque champ est validé (nom
+    d'identifiant, jeton entier, référence de type lisible), une ligne invalide est ignorée."""
+    types, members, verdict_depth = {}, [], {}
+    for line in (dump or "").split("\n"):
+        f = line.split("\t")
+        try:
+            if f[0] == "T" and len(f) == 11:
+                tid = int(f[1])
+                gps = cs_gparams(f[7])
+                if gps is None or f[2] not in ("class", "struct", "interface", "enum"):
+                    continue
+                ns = f[4]
+                if ns and not all(CS_NAME.match(p) for p in ns.split(".")):
+                    continue
+                types[tid] = {
+                    "id": tid, "kind": f[2], "abstract": "a" in f[3], "sealed": "s" in f[3],
+                    "flags_enum": "f" in f[3], "ns": ns, "name": f[5],
+                    "outer": None if f[6] == "-" else int(f[6]), "gparams": gps,
+                    "base": None if f[8] == "-" else cs_parse_ref(f[8]),
+                    "ifaces": [r for r in (cs_parse_ref(p) for p in f[9].split()) if r is not None],
+                    "underlying": None if f[10] == "-" else cs_parse_ref(f[10]),
+                    "ctors": [], "methods": [], "props": [], "fields": [], "literals": []}
+            elif f[0] in ("E", "C", "M", "P", "F"):
+                members.append(f)
+        except ValueError:
             continue
-        types = _cs_param_types(params)
-        if types is not None:
-            hits.append((ret, ident, types, trailing_defaults(params)))
-    return dedupe_signatures(with_default_arities(hits))
-
-
-def cs_send_args(types):
-    """Sérialisation des arguments C#. FONCTION PURE (testée) — chaîne en hexadécimal, nombre en
-    culture INVARIANTE (une concaténation implicite donnait « 3,14 », illisible d'en face)."""
-    return "".join(
-        ' + "|" + MooditRpc.Hexe(a%d)' % i if t == "string"
-        # « G17 » et non le format « G » par défaut : ce dernier n'est pas garanti exact, et un
-        # double arrondi à l'affichage faisait noter fausse une réponse juste (comme le %g
-        # corrigé en C/C++). C'est bien G17 et non « R » : la documentation .NET déconseille R
-        # pour l'aller-retour d'un double, et le runner tourne sur mono.
-        else ' + "|" + a%d.ToString("G17", '
-             'global::System.Globalization.CultureInfo.InvariantCulture)' % i if t == "double"
-        else ' + "|" + global::System.Convert.ToString(a%d, '
-             'global::System.Globalization.CultureInfo.InvariantCulture)' % i
-        for i, t in enumerate(types))
-
-
-# `global::System.…` dans tout ce qui est émis DANS une classe-bouchon : ses membres portent les
-# noms choisis par l'étudiant, et une méthode `Convert` (exercice de conversion) ou `System`
-# y masquait la classe ou l'espace de noms du framework — « le harnais ne compile pas ».
-# Gabarits de lecture : `v` est le NOM DE L'ARGUMENT, a remplacer par « (v » seulement — un
-# remplacement de « v » nu changeait InvariantCulture en InbrutariantCulture (le harnais ne
-# compilait plus des qu'une methode rendait un double).
-CS_READ = {"int": "int.Parse(v)", "long": "long.Parse(v)",
-              "double": "double.Parse(v, global::System.Globalization.CultureInfo.InvariantCulture)",
-              "bool": "bool.Parse(v)", "string": "MooditRpc.Dehexe(v)"}
-
-
-# Égalité de VALEUR déclarée dans le code soumis (C#) : `Equals(object)` redéfini, ou
-# `operator ==` / `!=`. Le bouchon est une classe à poignée, et son égalité héritée d'object
-# comparait deux POIGNÉES — `!a.Equals(b)` réussissait pour toute soumission (faux « réussi »,
-# jamais contre-vérifié) : les réussites sont alors contre-vérifiées (ExitState.verify_pass).
-# TOUTE méthode `bool Equals(…)` compte, quels que soient ses modificateurs et son paramètre
-# (`Object`, `System.Object`, `IEquatable<Point>` → `Equals(Point o)`, implémentation
-# explicite `bool IEquatable<Point>.Equals(…)`, générique `Equals<T>(…)`) : large exprès, le prix
-# d'un faux positif n'est qu'une exécution directe.
-CS_VALUE_EQUALITY = re.compile(
-    r"\bbool\s+(?:[\w.]+(?:<[^<>;{}]*>)?\s*\.\s*)?Equals\s*[<(]|\boperator\s*(?:==|!=)")
-
-
-def cs_object_stub(klass, ctors, method_list):
-    """Bouchons OBJET C# : constructeur → poignée, méthodes d'instance → appel sur la poignée.
-
-    FONCTION PURE (testée). `new Rectangle(3, 4).Aire()` s'écrit naturellement dans le harnais,
-    alors que l'objet vit dans le processus de l'étudiant."""
-    pieces = []
-    for types in ctors:
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        # Conversion EXPLICITE en culture invariante : une concaténation implicite passe par la
-        # culture courante, où un double s'écrit « 3,14 » — illisible par le double.Parse
-        # invariant d'en face, donc une réponse juste notée fausse.
-        args = cs_send_args(types)
-        pieces.append('''    public %s(%s) {
-        string id = MooditRpc.Id();
-        __h = int.Parse(MooditRpc.Appel(id, id + "|new|%s"%s));
-    }''' % (klass, params, rpc_name(klass, types), args))
-    for ret, ident, types in method_list:
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        # Conversion EXPLICITE en culture invariante : une concaténation implicite passe par la
-        # culture courante, où un double s'écrit « 3,14 » — illisible par le double.Parse
-        # invariant d'en face, donc une réponse juste notée fausse.
-        args = cs_send_args(types)
-        reader = CS_READ[ret].replace("(v", "(brut")
-        pieces.append('''    public %s %s(%s) {
-        string id = MooditRpc.Id();
-        string brut = MooditRpc.Appel(id, id + "|method|" + __h + "|%s"%s);
-        return %s;
-    }''' % (ret, ident, params, rpc_name(ident, types), args, reader))
-    return "\n\n".join(pieces)
-
-
-def cs_grader_source(methods, harness_code, nonce, klass, ctors=(), instance=()):
-    """Programme NOTEUR C# : bouchons typés + harnais booléen + nonce. PURE (testée)."""
-    stubs = []
-    # Les statiques de TOUTES les classes sont aplaties dans `klass`, à côté de ses méthodes
-    # d'instance : une statique d'une autre classe de même nom et de mêmes paramètres qu'une
-    # méthode d'instance de `klass` donnait deux membres identiques (CS0111). Le noteur ne
-    # compilait plus — pour un canari seulement, dont le harnais ne nomme aucune classe — et
-    # une réponse juste était accusée de falsification. C# ne surcharge pas par `static` :
-    # la méthode d'instance l'emporte (c'est elle que `new Klass().F()` appelle). Un membre du
-    # nom de la classe est aussi interdit (CS0542).
-    taken = {(ident, tuple(types)) for _, ident, types in instance}
-    for ret, ident, types in methods:
-        if (ident, tuple(types)) in taken or ident == klass:
+    for f in members:
+        try:
+            owner = types.get(int(f[1]))
+        except ValueError:
             continue
-        taken.add((ident, tuple(types)))
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        # Conversion EXPLICITE en culture invariante : une concaténation implicite passe par la
-        # culture courante, où un double s'écrit « 3,14 » — illisible par le double.Parse
-        # invariant d'en face, donc une réponse juste notée fausse.
-        args = cs_send_args(types)
-        reader = CS_READ[ret].replace("(v", "(brut")
-        stubs.append('''    public static %s %s(%s) {
-        string id = MooditRpc.Id();
-        string brut = MooditRpc.Appel(id, id + "|%s"%s);
-        return %s;
-    }''' % (ret, ident, params, rpc_name(ident, types), args, reader))
-    # Le RUNTIME vit dans son espace de noms, `using` à l'intérieur (cf. cs_server_source) : les
-    # bouchons portent, au niveau global, les noms choisis par l'étudiant. Les `using` du niveau
-    # global ne servent qu'au harnais du prof ; le verdict (Main) est rendu par le runtime.
-    return '''using System;
-using System.IO;
-using MooditRpc = MooditRt.MooditRpc;
+        if owner is None:
+            continue
+        try:
+            if f[0] == "E" and len(f) == 4 and cs_usable_name(f[2]) and re.fullmatch(r"-?\d{1,20}", f[3]):
+                owner["literals"].append((f[2], f[3]))
+            elif f[0] == "C" and len(f) == 4:
+                params = cs_params(f[3])
+                if params is not None:
+                    owner["ctors"].append({"tok": int(f[2]), "params": params})
+            elif f[0] == "M" and len(f) == 9:
+                gps, ret, params = cs_gparams(f[5]), cs_parse_ref(f[6]), cs_params(f[7])
+                if gps is None or ret is None or params is None or not cs_usable_name(f[4]):
+                    continue
+                owner["methods"].append({
+                    "tok": int(f[2]), "static": "s" in f[3], "private": "p" in f[3],
+                    "operator": "O" in f[3], "extension": "x" in f[3], "name": f[4],
+                    "gparams": gps, "ret": ret, "params": params, "override": f[8]})
+            elif f[0] == "P" and len(f) == 9:
+                ref, params = cs_parse_ref(f[4]), cs_params(f[7])
+                if ref is None or ref == "void" or params is None or not cs_usable_name(f[2]):
+                    continue
+                owner["props"].append({
+                    "name": f[2], "static": "s" in f[3], "type": ref,
+                    "get": None if f[5] == "-" else int(f[5]), "set": None if f[6] == "-" else int(f[6]),
+                    "params": params, "override": f[8]})
+            elif f[0] == "F" and len(f) == 6:
+                ref = cs_parse_ref(f[5])
+                if ref is None or ref == "void" or not cs_usable_name(f[4]):
+                    continue
+                owner["fields"].append({"tok": int(f[2]), "static": "s" in f[3],
+                                        "readonly": "r" in f[3], "name": f[4], "type": ref})
+        except ValueError:
+            continue
+    # Types UTILISABLES : nom valide, englobant utilisable (pas une interface), chaîne
+    # d'englobants finie et d'au plus CS_MAX_DEPTH niveaux. Chaque chaîne est parcourue UNE
+    # fois (verdicts mémoïsés) : un point fixe la relisait une fois par niveau, quadratique.
+    verdict = {}
+    for tid in types:
+        chain, seen, cur = [], set(), tid
+        while cur is not None and cur not in verdict and cur in types and cur not in seen:
+            chain.append(cur)
+            seen.add(cur)
+            cur = types[cur]["outer"]
+        ok = cur is None or verdict.get(cur, False)
+        depth = 0 if cur is None or not ok else verdict_depth.get(cur, 0)
+        for node in reversed(chain):
+            t = types[node]
+            parent = types.get(t["outer"]) if t["outer"] is not None else None
+            depth = depth + 1 if parent is not None else 0
+            ok = (ok and cs_usable_name(t["name"]) and depth <= CS_MAX_DEPTH
+                  and (parent is None or parent["kind"] != "interface"))
+            verdict[node] = ok
+            verdict_depth[node] = depth
+    model = {tid: t for tid, t in types.items() if verdict.get(tid)}
+    for t in model.values():
+        outer = model.get(t["outer"]) if t["outer"] is not None else None
+        t["own_from"] = len(outer["gparams"]) if outer else 0
+    return model
 
-namespace MooditRt {
+
+def cs_ok(ref, model):
+    """La référence ne cite que des types du modèle. PURE."""
+    return ref is not None and all(tid in model for tid in cs_ref_uses(ref))
+
+
+class CsCtx:
+    """Noms des paramètres de type en portée (type englobant, méthode)."""
+
+    def __init__(self, model, tnames=(), mnames=()):
+        self.model, self.tnames, self.mnames = model, list(tnames), list(mnames)
+
+    def with_method(self, mnames):
+        return CsCtx(self.model, self.tnames, mnames)
+
+
+def cs_type_path(tid, args, ctx):
+    """Nom C# complet du type soumis `tid` avec ses arguments (tous niveaux confondus)."""
+    t = ctx.model[tid]
+    own = args[t["own_from"]:]
+    tail = "@" + t["name"] + ("<" + ", ".join(cs_render(a, ctx) for a in own) + ">" if own else "")
+    if t["outer"] is not None:
+        return cs_type_path(t["outer"], args[:t["own_from"]], ctx) + "." + tail
+    return "global::" + "".join("@" + p + "." for p in t["ns"].split(".") if p) + tail
+
+
+def cs_render(ref, ctx):
+    """Arbre de type → syntaxe C#. PURE."""
+    if isinstance(ref, str):
+        return ref
+    if ref[0] == "g":
+        return "@" + ctx.tnames[ref[1]]
+    if ref[0] == "mg":
+        return "@" + ctx.mnames[ref[1]]
+    if ref[0] == "n":
+        return "global::System.Nullable<" + cs_render(ref[1], ctx) + ">"
+    if ref[0] == "i":
+        name = CS_KEPT[(ref[1], len(ref[2]))][0]
+        return name + ("<" + ", ".join(cs_render(a, ctx) for a in ref[2]) + ">" if ref[2] else "")
+    return cs_type_path(ref[1], ref[2], ctx)
+
+
+def cs_tok_expr(ref, ctx):
+    """Expression C# (chaîne) du jeton de fil d'un type, paramètres de type résolus à
+    l'exécution par `Tok(typeof(T))`. PURE."""
+    parts = []
+
+    def walk(r):
+        if isinstance(r, str):
+            parts.append(("lit", r))
+        elif r[0] in ("g", "mg"):
+            name = ctx.tnames[r[1]] if r[0] == "g" else ctx.mnames[r[1]]
+            parts.append(("expr", CS_RT + ".Tok(typeof(@" + name + "))"))
+        elif r[0] == "n":
+            parts.append(("lit", "?"))
+            walk(r[1])
+        else:
+            parts.append(("lit", ("@" + str(r[1])) if r[0] == "t" else "#" + r[1]))
+            if r[2]:
+                parts.append(("lit", "["))
+                for k, a in enumerate(r[2]):
+                    if k:
+                        parts.append(("lit", ","))
+                    walk(a)
+                parts.append(("lit", "]"))
+
+    walk(ref)
+    out, buf = [], ""
+    for kind, text in parts:
+        if kind == "lit":
+            buf += text
+        else:
+            if buf:
+                out.append('"' + buf + '"')
+                buf = ""
+            out.append(text)
+    if buf:
+        out.append('"' + buf + '"')
+    return "(" + " + ".join(out) + ")"
+
+
+def cs_self_ref(t):
+    """Référence du type `t` à lui-même, ses paramètres de type en arguments. PURE."""
+    return ("t", t["id"], [("g", k) for k in range(len(t["gparams"]))])
+
+
+def cs_arities(params):
+    """Arités d'appel : toutes, puis sans chacun des paramètres optionnels de fin. PURE."""
+    out = [len(params)]
+    n = len(params)
+    while n > 0 and params[n - 1][1]:
+        n -= 1
+        out.append(n)
+    return out
+
+
+def cs_constraints(gps):
+    """Contraintes SPÉCIALES (class, struct, new()) d'un générique, les seules toujours
+    exprimables dans un bouchon : une contrainte de type (`where T : IComparable<T>`) est
+    laissée au code soumis, qui la vérifie à l'appel. PURE."""
+    clauses = []
+    for name, flags in gps:
+        cons = []
+        if "c" in flags:
+            cons.append("class")
+        if "s" in flags:
+            cons.append("struct")
+        if "n" in flags:
+            cons.append("new()")
+        if cons:
+            clauses.append(" where @%s : %s" % (name, ", ".join(cons)))
+    return "".join(clauses)
+
+
+def cs_gdecl(gps, variance=False):
+    """Liste `<@T, @U>` des paramètres de type (variance `in`/`out` pour une interface). PURE."""
+    if not gps:
+        return ""
+    return "<" + ", ".join((("out " if "+" in f else "in " if "-" in f else "") if variance else "")
+                           + "@" + n for n, f in gps) + ">"
+
+
+def cs_relay_body(call, ret, ctx, value_self):
+    """Corps d'un relais : `call` rend l'objet de la réponse ; état de `this` mis à jour pour un
+    bouchon de structure."""
+    lines = ["string e;"]
+    if ret == "void":
+        lines.append(call + ";")
+    else:
+        lines.append("object r = " + call + ";")
+    if value_self:
+        lines.append("if (e != null) { __mooditS = e; }")
+    if ret != "void":
+        lines.append("return %s.R<%s>(r);" % (CS_RT, cs_render(ret, ctx)))
+    return " ".join(lines)
+
+
+def cs_stub_source(model, main=None):
+    """Bouchons C# de tout le code soumis, à leur place (espaces de noms, imbrication), avec
+    hiérarchie, interfaces, génériques, opérateurs, propriétés et champs. PURE (testée).
+
+    `main` : type de la classe PRINCIPALE (cs_main_type), qui reçoit EN PLUS les méthodes
+    statiques des autres classes non génériques, relayées à leur classe — comme en Java : le
+    harnais `Solution.Doubler(5)` est noté quand l'étudiant a mis la fonction dans une classe à
+    côté."""
+    children = {}
+    for tid, t in model.items():
+        children.setdefault(t["outer"], []).append(tid)
+    impls = []
+
+    def soi(t, ctx):
+        if t["kind"] == "struct":
+            return "%s.SoiV(%s, __mooditS)" % (CS_RT, cs_tok_expr(cs_self_ref(t), ctx))
+        return '"o" + MooditH'
+
+    def members(t, ctx, ind):
+        out = []
+        value = t["kind"] == "struct"
+        ty = cs_tok_expr(cs_self_ref(t), ctx)
+        self_expr = soi(t, ctx)
+        seen = set()
+        if t["kind"] in ("class", "struct") and not (t["kind"] == "class" and t["abstract"]):
+            for c in t["ctors"]:
+                if not all(cs_ok(p, model) for p, _ in c["params"]):
+                    continue
+                for n in cs_arities(c["params"]):
+                    ps = c["params"][:n]
+                    key = ("ctor", tuple(cs_render(p, ctx) for p, _ in ps))
+                    if key in seen or (value and n == 0):
+                        continue
+                    seen.add(key)
+                    decl = ", ".join("%s a%d" % (cs_render(p, ctx), k) for k, (p, _) in enumerate(ps))
+                    args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+                    if value:
+                        out.append('%spublic @%s(%s) { __mooditS = %s.NouvelleValeur(%s, "%d", %s); }'
+                                   % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
+                    else:
+                        out.append('%spublic @%s(%s) : this(%s.Nouvelle(%s, "%d", %s)) { }'
+                                   % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
+        for m in t["methods"]:
+            if m["override"] == "@" or (m["override"] == "B" and m["name"] in CS_OBJECT_MEMBERS):
+                continue
+            if m["name"] == "Finalize" or (m["name"] == "Main" and m["static"]):
+                continue
+            if not cs_ok(m["ret"], model) or not all(cs_ok(p, model) for p, _ in m["params"]):
+                continue
+            if t["kind"] == "interface" and m["static"]:
+                continue
+            mctx = ctx.with_method([n for n, _ in m["gparams"]])
+            for n in cs_arities(m["params"]):
+                ps = m["params"][:n]
+                rendered = tuple(cs_render(p, mctx) for p, _ in ps)
+                key = ("m", m["name"], len(m["gparams"]), rendered,
+                       cs_render(m["ret"], mctx) if m["operator"] else "")
+                if key in seen:
+                    continue
+                seen.add(key)
+                decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
+                ret = cs_render(m["ret"], mctx)
+                if t["kind"] == "interface":
+                    out.append("%s%s @%s%s(%s);" % (ind, ret, m["name"], cs_gdecl(m["gparams"]), decl))
+                    continue
+                if m["extension"] and n:
+                    decl = "this " + decl
+                args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+                mg = ("%s.Mg(%s)" % (CS_RT, ", ".join("typeof(@%s)" % g for g, _ in m["gparams"]))
+                      if m["gparams"] else "null")
+                target = '"-"' if m["static"] else self_expr
+                call = '%s.Appel(%s, "%d", %s, %s, %s, out e)' % (CS_RT, ty, m["tok"], mg, target, args)
+                body = cs_relay_body(call, m["ret"], mctx, value and not m["static"])
+                if m["operator"]:
+                    sym = CS_OPERATORS.get(m["name"])
+                    if sym is None:
+                        continue
+                    if sym in ("implicit", "explicit"):
+                        out.append("%spublic static %s operator %s(%s) { %s }" % (ind, sym, ret, decl, body))
+                    else:
+                        out.append("%spublic static %s operator %s(%s) { %s }" % (ind, ret, sym, decl, body))
+                    continue
+                mods = "public static " if m["static"] else "public "
+                out.append("%s%s%s @%s%s(%s)%s { %s }" % (
+                    ind, mods, ret, m["name"], cs_gdecl(m["gparams"]), decl,
+                    cs_constraints(m["gparams"]), body))
+        if t["id"] == main:
+            for other in model.values():
+                if other["id"] == main or other["kind"] not in ("class", "struct") or other["gparams"]:
+                    continue
+                oty = cs_tok_expr(cs_self_ref(other), ctx)
+                for m in other["methods"]:
+                    if (not m["static"] or m["operator"] or m["extension"] or m["gparams"]
+                            or m["name"] == "Main" or not cs_ok(m["ret"], model)
+                            or not all(cs_ok(q, model) for q, _ in m["params"])):
+                        continue
+                    for n in cs_arities(m["params"]):
+                        ps = m["params"][:n]
+                        rendered = tuple(cs_render(q, ctx) for q, _ in ps)
+                        key = ("m", m["name"], 0, rendered, "")
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
+                        args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+                        call = '%s.Appel(%s, "%d", null, "-", %s, out e)' % (CS_RT, oty, m["tok"], args)
+                        out.append("%spublic static %s @%s(%s) { %s }" % (
+                            ind, cs_render(m["ret"], ctx), m["name"], decl,
+                            cs_relay_body(call, m["ret"], ctx, False)))
+        for p in t["props"]:
+            if p["override"] == "@" or not cs_ok(p["type"], model):
+                continue
+            if not all(cs_ok(q, model) for q, _ in p["params"]):
+                continue
+            if t["kind"] == "interface" and p["static"]:
+                continue
+            key = ("p", p["name"] if not p["params"] else "this",
+                   tuple(cs_render(q, ctx) for q, _ in p["params"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            typ = cs_render(p["type"], ctx)
+            idx = [cs_render(q, ctx) for q, _ in p["params"]]
+            head = ("this[%s]" % ", ".join("%s a%d" % (r, k) for k, r in enumerate(idx))
+                    if idx else "@" + p["name"])
+            if t["kind"] == "interface":
+                acc = (" get;" if p["get"] is not None else "") + (" set;" if p["set"] is not None else "")
+                out.append("%s%s %s {%s }" % (ind, typ, head, acc))
+                continue
+            target = '"-"' if p["static"] else self_expr
+            value_self = value and not p["static"]
+            parts = []
+            if p["get"] is not None:
+                call = '%s.Appel(%s, "%d", null, %s, new object[] { %s }, out e)' % (
+                    CS_RT, ty, p["get"], target, ", ".join("a%d" % k for k in range(len(idx))))
+                parts.append("get { %s }" % cs_relay_body(call, p["type"], ctx, value_self))
+            if p["set"] is not None:
+                call = '%s.Appel(%s, "%d", null, %s, new object[] { %s }, out e)' % (
+                    CS_RT, ty, p["set"], target,
+                    ", ".join(["a%d" % k for k in range(len(idx))] + ["value"]))
+                parts.append("set { %s }" % cs_relay_body(call, "void", ctx, value_self))
+            out.append("%spublic %s%s %s { %s }" % (ind, "static " if p["static"] else "", typ, head,
+                                                    " ".join(parts)))
+        if t["kind"] in ("class", "struct"):
+            for fd in t["fields"]:
+                if not cs_ok(fd["type"], model):
+                    continue
+                key = ("p", fd["name"], ())
+                if key in seen:
+                    continue
+                seen.add(key)
+                typ = cs_render(fd["type"], ctx)
+                target = '"-"' if fd["static"] else self_expr
+                value_self = value and not fd["static"]
+                parts = ["get { %s }" % cs_relay_body(
+                    '%s.Lire(%s, "%d", %s, out e)' % (CS_RT, ty, fd["tok"], target), fd["type"], ctx,
+                    value_self)]
+                if not fd["readonly"]:
+                    parts.append("set { %s }" % cs_relay_body(
+                        '%s.Ecrire(%s, "%d", %s, value, out e)' % (CS_RT, ty, fd["tok"], target),
+                        "void", ctx, value_self))
+                out.append("%spublic %s%s @%s { %s }" % (ind, "static " if fd["static"] else "", typ,
+                                                        fd["name"], " ".join(parts)))
+        if t["kind"] in ("class", "struct") and not (t["kind"] == "class" and t["abstract"] and t["sealed"]):
+            out.extend(explicit_impls(t["ifaces"], ctx, ind, self_expr, value))
+        if value:
+            out.append("%spublic override bool Equals(object o) { return %s.R<bool>(%s.Objet(\"eq\", %s, o)); }"
+                       % (ind, CS_RT, CS_RT, self_expr))
+            out.append("%spublic override int GetHashCode() { return %s.R<int>(%s.Objet(\"hash\", %s, null)); }"
+                       % (ind, CS_RT, CS_RT, self_expr))
+            out.append("%spublic override string ToString() { return %s.R<string>(%s.Objet(\"str\", %s, null)); }"
+                       % (ind, CS_RT, CS_RT, self_expr))
+        return out
+
+    def explicit_impls(ifaces, ctx, ind, self_expr, value):
+        """Implémentation EXPLICITE de chaque membre de chaque interface : relais au membre de
+        l'interface, que le serveur appelle sur l'objet (répartition virtuelle chez l'étudiant)."""
+        out = []
+        for iref in ifaces:
+            if not cs_ok(iref, model):
+                continue
+            iname = cs_render(iref, ctx)
+            ity = cs_tok_expr(iref, ctx)
+            if iref[0] == "i":
+                for ret, name, ps in CS_KEPT[(iref[1], len(iref[2]))][1]:
+                    ret = cs_subst(ret, iref[2]) if not isinstance(ret, str) else ret
+                    ps = [p if isinstance(p, str) else cs_subst(p, iref[2]) for p in ps]
+                    decl = ", ".join("%s a%d" % (cs_render(p, ctx), k) for k, p in enumerate(ps))
+                    call = '%s.Bcl(%s, "%s", %s, new object[] { %s }, out e)' % (
+                        CS_RT, ity, name, self_expr, ", ".join("a%d" % k for k in range(len(ps))))
+                    out.append("%s%s %s.%s(%s) { %s }" % (ind, cs_render(ret, ctx), iname, name, decl,
+                                                         cs_relay_body(call, ret, ctx, value)))
+                continue
+            it = model[iref[1]]
+            for m in it["methods"]:
+                if m["static"]:
+                    continue
+                ret = cs_subst(m["ret"], iref[2])
+                ps = [cs_subst(p, iref[2]) for p, _ in m["params"]]
+                if ret is None or None in ps or not cs_ok(ret, model) or not all(cs_ok(p, model) for p in ps):
+                    continue
+                mctx = ctx.with_method([n for n, _ in m["gparams"]])
+                decl = ", ".join("%s a%d" % (cs_render(p, mctx), k) for k, p in enumerate(ps))
+                mg = ("%s.Mg(%s)" % (CS_RT, ", ".join("typeof(@%s)" % g for g, _ in m["gparams"]))
+                      if m["gparams"] else "null")
+                call = '%s.Appel(%s, "%d", %s, %s, new object[] { %s }, out e)' % (
+                    CS_RT, ity, m["tok"], mg, self_expr, ", ".join("a%d" % k for k in range(len(ps))))
+                out.append("%s%s %s.@%s%s(%s) { %s }" % (
+                    ind, cs_render(ret, mctx), iname, m["name"], cs_gdecl(m["gparams"]), decl,
+                    cs_relay_body(call, ret, mctx, value)))
+            for p in it["props"]:
+                if p["static"]:
+                    continue
+                typ = cs_subst(p["type"], iref[2])
+                idx = [cs_subst(q, iref[2]) for q, _ in p["params"]]
+                if typ is None or None in idx or not cs_ok(typ, model) or not all(cs_ok(q, model) for q in idx):
+                    continue
+                head = ("this[%s]" % ", ".join("%s a%d" % (cs_render(q, ctx), k) for k, q in enumerate(idx))
+                        if idx else "@" + p["name"])
+                parts = []
+                names = ["a%d" % k for k in range(len(idx))]
+                if p["get"] is not None:
+                    call = '%s.Appel(%s, "%d", null, %s, new object[] { %s }, out e)' % (
+                        CS_RT, ity, p["get"], self_expr, ", ".join(names))
+                    parts.append("get { %s }" % cs_relay_body(call, typ, ctx, value))
+                if p["set"] is not None:
+                    call = '%s.Appel(%s, "%d", null, %s, new object[] { %s }, out e)' % (
+                        CS_RT, ity, p["set"], self_expr, ", ".join(names + ["value"]))
+                    parts.append("set { %s }" % cs_relay_body(call, "void", ctx, value))
+                out.append("%s%s %s.%s { %s }" % (ind, cs_render(typ, ctx), iname, head, " ".join(parts)))
+        return out
+
+    def render_type(tid, ind):
+        t = model[tid]
+        tnames = [n for n, _ in t["gparams"]]
+        ctx = CsCtx(model, tnames)
+        own = t["gparams"][t["own_from"]:]
+        lines = ["%s[global::MooditRt.MooditT(%d)]" % (ind, tid)]
+        if t["kind"] == "enum":
+            if t["flags_enum"]:
+                lines.append("%s[global::System.Flags]" % ind)
+            under = t["underlying"] if isinstance(t["underlying"], str) else "int"
+            lines.append("%spublic enum @%s : %s {" % (ind, t["name"], under))
+            lines.append(",\n".join("%s    @%s = %s" % (ind, n, v) for n, v in t["literals"]))
+            lines.append(ind + "}")
+            return lines
+        ifaces = [i for i in t["ifaces"] if cs_ok(i, model)]
+        if t["kind"] == "interface":
+            heads = [cs_render(i, ctx) for i in ifaces]
+            lines.append("%spublic interface @%s%s%s%s {" % (
+                ind, t["name"], cs_gdecl(own, variance=True), (" : " + ", ".join(heads)) if heads else "",
+                cs_constraints(own)))
+            lines.extend(members(t, ctx, ind + "    "))
+            lines.append(ind + "}")
+            # Implémentation relais, pour un objet rendu par le code soumis de cette interface.
+            full = t["gparams"]
+            ictx = CsCtx(model, [n for n, _ in full])
+            impl = ["[global::MooditRt.MooditImplDe(%d)]" % tid,
+                    "public sealed class MooditImpl_%d%s : global::MooditRt.MooditObjet, %s {" % (
+                        tid, cs_gdecl(full), cs_render(cs_self_ref(t), ictx))]
+            impl.append("    internal MooditImpl_%d(global::MooditRt.MooditPoignee p) : base(p) { }" % tid)
+            impl.extend(explicit_impls([cs_self_ref(t)] + ifaces, ictx, "    ", '"o" + MooditH', False))
+            impl.append("}")
+            impls.append("\n".join(impl))
+            return lines
+        static = t["kind"] == "class" and t["abstract"] and t["sealed"]
+        if t["kind"] == "struct":
+            heads = ["global::MooditRt.IMooditValeur"] + [cs_render(i, ctx) for i in ifaces]
+            lines.append("%spublic struct @%s%s : %s%s {" % (ind, t["name"], cs_gdecl(own), ", ".join(heads),
+                                                            cs_constraints(own)))
+            lines.append("%s    internal string __mooditS;" % ind)
+            lines.append("%s    string global::MooditRt.IMooditValeur.MooditEtat { get { return __mooditS; } }"
+                         % ind)
+        elif static:
+            lines.append("%spublic static class @%s%s%s {" % (ind, t["name"], cs_gdecl(own), cs_constraints(own)))
+        else:
+            base = t["base"] if t["base"] is not None and cs_ok(t["base"], model) and t["base"][0] == "t" \
+                and model[t["base"][1]]["kind"] == "class" else None
+            heads = [cs_render(base, ctx) if base else "global::MooditRt.MooditObjet"] + \
+                [cs_render(i, ctx) for i in ifaces]
+            mod = "abstract " if t["abstract"] else "sealed " if t["sealed"] else ""
+            lines.append("%spublic %sclass @%s%s : %s%s {" % (ind, mod, t["name"], cs_gdecl(own), ", ".join(heads),
+                                                             cs_constraints(own)))
+            lines.append("%s    internal @%s(global::MooditRt.MooditPoignee p) : base(p) { }" % (ind, t["name"]))
+            if t["abstract"]:
+                lines.append("%s    [global::MooditRt.MooditImplDe(%d)]" % (ind, tid))
+                lines.append("%s    public sealed class MooditImpl : %s {" % (ind, cs_render(cs_self_ref(t), ctx)))
+                lines.append("%s        internal MooditImpl(global::MooditRt.MooditPoignee p) : base(p) { }" % ind)
+                lines.append(ind + "    }")
+        lines.extend(members(t, ctx, ind + "    "))
+        for child in sorted(children.get(tid, ())):
+            lines.extend(render_type(child, ind + "    "))
+        lines.append(ind + "}")
+        return lines
+
+    by_ns = {}
+    for tid in sorted(children.get(None, ())):
+        by_ns.setdefault(model[tid]["ns"], []).append(tid)
+    chunks = []
+    for ns in sorted(by_ns):
+        if ns:
+            body = []
+            for tid in by_ns[ns]:
+                body.extend(render_type(tid, "    "))
+            chunks.append("namespace %s {\n%s\n}" % (".".join("@" + p for p in ns.split(".")), "\n".join(body)))
+        else:
+            for tid in by_ns[ns]:
+                chunks.append("\n".join(render_type(tid, "")))
+    return "\n\n".join(chunks + impls)
+
+
+def cs_model_namespaces(model):
+    """Espaces de noms des types de premier niveau du code soumis. PURE."""
+    return sorted({t["ns"] for t in model.values() if t["outer"] is None and t["ns"]})
+
+
+
+
+def cs_model_size(model):
+    """(entrées, paramètres) que les bouchons relaieront : membres de chaque type, arités
+    réduites, et implémentations explicites des interfaces, recopiées dans CHAQUE classe qui les
+    implémente (héritées comprises). Compté AVANT la génération (check_relayed_params). PURE."""
+    def iface_members(iref):
+        if not cs_ok(iref, model):
+            return 0, 0
+        if iref[0] == "i":
+            found = CS_KEPT[(iref[1], len(iref[2]))][1]
+            return len(found), sum(len(ps) for _r, _n, ps in found)
+        it = model[iref[1]]
+        return (len(it["methods"]) + len(it["props"]),
+                sum(len(m["params"]) for m in it["methods"]) + sum(len(p["params"]) + 1 for p in it["props"]))
+
+    entries = params = 0
+    for t in model.values():
+        for c in t["ctors"]:
+            for n in cs_arities(c["params"]):
+                entries, params = entries + 1, params + n
+        for m in t["methods"]:
+            for n in cs_arities(m["params"]):
+                entries, params = entries + 1, params + n
+        entries += len(t["props"]) + len(t["fields"]) + len(t["literals"])
+        params += sum(len(p["params"]) + 1 for p in t["props"]) + len(t["fields"])
+        if t["kind"] != "enum":
+            for iref in t["ifaces"] + ([cs_self_ref(t)] if t["kind"] == "interface" else []):
+                e, p = iface_members(iref)
+                entries, params = entries + e, params + p
+    return entries, params
+
+
+def cs_model_has_api(model):
+    """Le code soumis a-t-il au moins un membre relayable (méthode, propriété, champ) ? Un
+    constructeur SEUL — l'implicite d'une classe vide — n'expose rien que le harnais puisse
+    comparer, comme en Java. PURE."""
+    return any(t["methods"] or t["props"] or t["fields"] for t in model.values())
+
+
+# Runtime du NOTEUR (espace de noms à part, `using` à l'intérieur : les bouchons portent, au
+# niveau global, les noms choisis par l'étudiant ; cf. cs_server_source).
+CS_RUNTIME = r"""namespace MooditRt {
 using global::System;
+using global::System.Collections.Generic;
+using global::System.Globalization;
+using global::System.Reflection;
+
+public sealed class MooditPoignee {
+    public readonly int H;
+    public MooditPoignee(int h) { H = h; }
+}
+
+// Identifiant (jeton de métadonnées du code soumis) de chaque bouchon, et implémentation relais
+// d'une interface ou d'une classe abstraite, pour un objet que le code soumis rend.
+[AttributeUsage(AttributeTargets.All, Inherited = false)]
+public sealed class MooditT : Attribute {
+    public readonly int Id;
+    public MooditT(int id) { Id = id; }
+}
+
+[AttributeUsage(AttributeTargets.All, Inherited = false)]
+public sealed class MooditImplDe : Attribute {
+    public readonly int Id;
+    public MooditImplDe(int id) { Id = id; }
+}
+
+// Bouchon d'une STRUCTURE : il porte l'état sérialisé de la valeur, et une copie du bouchon
+// copie la valeur (sémantique de valeur de C#, sans relecture).
+public interface IMooditValeur {
+    string MooditEtat { get; }
+}
+
+// Racine des bouchons de CLASSE : poignée de l'objet chez l'étudiant ; égalité, hachage et texte
+// relayés au code soumis (Equals redéfini, ou identité).
+public abstract class MooditObjet {
+    internal readonly int MooditH;
+
+    internal MooditObjet(MooditPoignee p) {
+        MooditH = p.H;
+        MooditRpc.Enregistre(p.H, this);
+    }
+
+    public override bool Equals(object o) {
+        return MooditRpc.R<bool>(MooditRpc.Objet("eq", "o" + MooditH, o));
+    }
+
+    public override int GetHashCode() {
+        return MooditRpc.R<int>(MooditRpc.Objet("hash", "o" + MooditH, null));
+    }
+
+    public override string ToString() {
+        return MooditRpc.R<string>(MooditRpc.Objet("str", "o" + MooditH, null));
+    }
+}
+
+// Objet rendu par le code soumis d'un type que le noteur n'a pas en bouchon.
+public sealed class MooditOpaque : MooditObjet {
+    internal MooditOpaque(MooditPoignee p) : base(p) { }
+}
 
 public static class MooditRpc {
+    static readonly CultureInfo INV = CultureInfo.InvariantCulture;
     static readonly global::System.Security.Cryptography.RandomNumberGenerator ALEA =
         global::System.Security.Cryptography.RandomNumberGenerator.Create();
+    static readonly Dictionary<int, MooditObjet> CONNUS = new Dictionary<int, MooditObjet>();
+    static Dictionary<int, Type> TYPES;
+    static Dictionary<int, Type> IMPLS;
 
-    // Identifiant IMPRÉVISIBLE par appel : sans lui, le code noté — dont le stdout EST le canal
-    // de réponse — pouvait imprimer la réponse attendue avant même la question.
-    // Mêmes codecs que le serveur : une chaîne ne voyage qu'en hexadécimal, le fil étant à
-    // champs séparés par « | » et à une ligne par message.
+    // Mêmes codecs que le serveur : une chaîne ne voyage qu'en hexadécimal (unités UTF-16).
     public static string Hexe(string s) {
-        // null voyage en JETON « N » (une chaîne, même vide, commence par « H ») : rendu par
-        // « H » vide, il arrivait en "" — `== null` noté faux sur une réponse juste.
         if (s == null) { return "N"; }
-        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : UTF8.GetBytes changeait une
-        // demi-paire de substitution isolée en U+FFFD — réponse juste notée fausse.
         var sb = new global::System.Text.StringBuilder("H");
         foreach (char c in s) { sb.Append(((int) c).ToString("x4")); }
         return sb.ToString();
@@ -9098,27 +9731,309 @@ public static class MooditRpc {
         return BitConverter.ToString(brut).Replace("-", "");
     }
 
-    public static string Appel(string id, string requete) {
+    internal static void Enregistre(int h, MooditObjet o) {
+        CONNUS[h] = o;
+    }
+
+    static void Inventorie() {
+        if (TYPES != null) { return; }
+        TYPES = new Dictionary<int, Type>();
+        IMPLS = new Dictionary<int, Type>();
+        foreach (Type t in typeof(MooditRpc).Assembly.GetTypes()) {
+            foreach (object a in t.GetCustomAttributes(false)) {
+                if (a is MooditT) { TYPES[((MooditT) a).Id] = t; }
+                if (a is MooditImplDe) { IMPLS[((MooditImplDe) a).Id] = t; }
+            }
+        }
+    }
+
+    static int IdDe(Type d) {
+        foreach (object a in d.GetCustomAttributes(typeof(MooditT), false)) { return ((MooditT) a).Id; }
+        return -1;
+    }
+
+    // Jeton de fil d'un type du HARNAIS (argument de type d'un générique).
+    public static string Tok(Type t) {
+        if (t == typeof(int)) { return "int"; }
+        if (t == typeof(long)) { return "long"; }
+        if (t == typeof(double)) { return "double"; }
+        if (t == typeof(bool)) { return "bool"; }
+        if (t == typeof(string)) { return "string"; }
+        if (t == typeof(char)) { return "char"; }
+        if (t == typeof(float)) { return "float"; }
+        if (t == typeof(short)) { return "short"; }
+        if (t == typeof(byte)) { return "byte"; }
+        if (t == typeof(sbyte)) { return "sbyte"; }
+        if (t == typeof(ushort)) { return "ushort"; }
+        if (t == typeof(uint)) { return "uint"; }
+        if (t == typeof(ulong)) { return "ulong"; }
+        if (t == typeof(decimal)) { return "decimal"; }
+        if (t == typeof(object)) { return "object"; }
+        Type u = Nullable.GetUnderlyingType(t);
+        if (u != null) { return "?" + Tok(u); }
+        Type d = t.IsGenericType ? t.GetGenericTypeDefinition() : t;
+        string tete;
+        int id = IdDe(d);
+        if (id >= 0) {
+            tete = "@" + id;
+        } else if (d == typeof(IComparable) || d == typeof(IComparable<>)) {
+            tete = "#IComparable";
+        } else if (d == typeof(IEquatable<>)) {
+            tete = "#IEquatable";
+        } else if (d == typeof(IDisposable)) {
+            tete = "#IDisposable";
+        } else if (d == typeof(ICloneable)) {
+            tete = "#ICloneable";
+        } else if (d == typeof(global::System.Collections.IComparer) || d == typeof(IComparer<>)) {
+            tete = "#IComparer";
+        } else if (d == typeof(IEqualityComparer<>)) {
+            tete = "#IEqualityComparer";
+        } else {
+            throw new NotSupportedException("type non transportable : " + t.Name);
+        }
+        if (!t.IsGenericType) { return tete; }
+        var parts = new List<string>();
+        foreach (Type a in t.GetGenericArguments()) { parts.Add(Tok(a)); }
+        return tete + "[" + string.Join(",", parts.ToArray()) + "]";
+    }
+
+    public static string Mg(params Type[] ts) {
+        var parts = new List<string>();
+        foreach (Type t in ts) { parts.Add(Tok(t)); }
+        return string.Join("~", parts.ToArray());
+    }
+
+    static Type TypeDe(string s, ref int i) {
+        if (s[i] == '?') { i++; return typeof(Nullable<>).MakeGenericType(TypeDe(s, ref i)); }
+        int debut = i;
+        while (i < s.Length && s[i] != '[' && s[i] != ',' && s[i] != ']') { i++; }
+        string tete = s.Substring(debut, i - debut);
+        var args = new List<Type>();
+        if (i < s.Length && s[i] == '[') {
+            i++;
+            while (true) {
+                args.Add(TypeDe(s, ref i));
+                if (s[i] == ',') { i++; continue; }
+                i++;
+                break;
+            }
+        }
+        Type t;
+        if (tete.StartsWith("@")) {
+            Inventorie();
+            if (!TYPES.TryGetValue(int.Parse(tete.Substring(1), INV), out t)) { return null; }
+        } else {
+            switch (tete) {
+                case "int": return typeof(int);
+                case "long": return typeof(long);
+                case "double": return typeof(double);
+                case "bool": return typeof(bool);
+                case "string": return typeof(string);
+                case "char": return typeof(char);
+                case "float": return typeof(float);
+                case "short": return typeof(short);
+                case "byte": return typeof(byte);
+                case "sbyte": return typeof(sbyte);
+                case "ushort": return typeof(ushort);
+                case "uint": return typeof(uint);
+                case "ulong": return typeof(ulong);
+                case "decimal": return typeof(decimal);
+                case "object": return typeof(object);
+                case "#IComparable": t = args.Count == 0 ? typeof(IComparable) : typeof(IComparable<>); break;
+                case "#IEquatable": t = typeof(IEquatable<>); break;
+                case "#IDisposable": t = typeof(IDisposable); break;
+                case "#ICloneable": t = typeof(ICloneable); break;
+                case "#IComparer": t = args.Count == 0 ? typeof(global::System.Collections.IComparer) : typeof(IComparer<>); break;
+                case "#IEqualityComparer": t = typeof(IEqualityComparer<>); break;
+                default: return null;
+            }
+        }
+        if (args.Count == 0) { return t; }
+        foreach (Type a in args) { if (a == null) { return null; } }
+        return t.MakeGenericType(args.ToArray());
+    }
+
+    static Type TypeDe(string s) {
+        int i = 0;
+        try {
+            return TypeDe(s, ref i);
+        } catch (Exception) {
+            return null;
+        }
+    }
+
+    // Argument → jeton du fil, d'après son type à l'exécution.
+    public static string Val(object v) {
+        if (v == null) { return "N"; }
+        if (v is string) { return Hexe((string) v); }
+        if (v is int) { return "i" + ((int) v).ToString(INV); }
+        if (v is long) { return "l" + ((long) v).ToString(INV); }
+        // « G17 » / « G9 » : aller-retour exact (le format « G » par défaut ne le garantit pas).
+        if (v is double) { return "d" + ((double) v).ToString("G17", INV); }
+        if (v is float) { return "f" + ((float) v).ToString("G9", INV); }
+        if (v is bool) { return (bool) v ? "b1" : "b0"; }
+        if (v is char) { return "c" + ((int) (char) v).ToString(INV); }
+        if (v is short) { return "s" + ((short) v).ToString(INV); }
+        if (v is byte) { return "y" + ((byte) v).ToString(INV); }
+        if (v is sbyte) { return "Y" + ((sbyte) v).ToString(INV); }
+        if (v is ushort) { return "w" + ((ushort) v).ToString(INV); }
+        if (v is uint) { return "u" + ((uint) v).ToString(INV); }
+        if (v is ulong) { return "U" + ((ulong) v).ToString(INV); }
+        if (v is decimal) { return "m" + ((decimal) v).ToString(INV); }
+        if (v is MooditObjet) { return "o" + ((MooditObjet) v).MooditH; }
+        if (v is IMooditValeur) { return "v" + Tok(v.GetType()) + ":" + (((IMooditValeur) v).MooditEtat ?? ""); }
+        Type t = v.GetType();
+        if (t.IsEnum && IdDe(t) >= 0) { return "e" + Tok(t) + ":" + Convert.ToInt64(v, INV).ToString(INV); }
+        throw new NotSupportedException("valeur non transportable vers le code soumis : " + t.Name);
+    }
+
+    // Jeton du fil → valeur, objet du code soumis compris (même poignée, même bouchon).
+    public static object Lit(string v) {
+        if (v == "N") { return null; }
+        char tag = v[0];
+        string r = v.Substring(1);
+        switch (tag) {
+            case 'H': return Dehexe(v);
+            case 'i': return int.Parse(r, INV);
+            case 'l': return long.Parse(r, INV);
+            case 'd': return double.Parse(r, INV);
+            case 'f': return float.Parse(r, INV);
+            case 'b': return r == "1";
+            case 'c': return (char) int.Parse(r, INV);
+            case 's': return short.Parse(r, INV);
+            case 'y': return byte.Parse(r, INV);
+            case 'Y': return sbyte.Parse(r, INV);
+            case 'w': return ushort.Parse(r, INV);
+            case 'u': return uint.Parse(r, INV);
+            case 'U': return ulong.Parse(r, INV);
+            case 'm': return decimal.Parse(r, INV);
+            case 'e': {
+                int deux = r.IndexOf(':');
+                Type et = TypeDe(r.Substring(0, deux));
+                long n = long.Parse(r.Substring(deux + 1), INV);
+                return et == null ? (object) n : Enum.ToObject(et, n);
+            }
+            case 'v': {
+                int deux = r.IndexOf(':');
+                Type st = TypeDe(r.Substring(0, deux));
+                if (st == null) { throw new NotSupportedException("structure sans bouchon"); }
+                object boite = Activator.CreateInstance(st);
+                st.GetField("__mooditS", BindingFlags.NonPublic | BindingFlags.Instance)
+                        .SetValue(boite, r.Substring(deux + 1));
+                return boite;
+            }
+            case 'o': {
+                int deux = r.IndexOf(':');
+                int h = int.Parse(deux < 0 ? r : r.Substring(0, deux), INV);
+                MooditObjet connu;
+                if (CONNUS.TryGetValue(h, out connu)) { return connu; }
+                Type t = deux < 0 ? null : TypeDe(r.Substring(deux + 1));
+                if (t != null && (t.IsAbstract || t.IsInterface)) {
+                    Type d = t.IsGenericType ? t.GetGenericTypeDefinition() : t;
+                    Type impl;
+                    Inventorie();
+                    if (IMPLS.TryGetValue(IdDe(d), out impl)) {
+                        t = t.IsGenericType ? impl.MakeGenericType(t.GetGenericArguments()) : impl;
+                    } else {
+                        t = null;
+                    }
+                }
+                if (t == null || !typeof(MooditObjet).IsAssignableFrom(t)) {
+                    return new MooditOpaque(new MooditPoignee(h));
+                }
+                return Activator.CreateInstance(t, BindingFlags.NonPublic | BindingFlags.Instance, null,
+                        new object[] { new MooditPoignee(h) }, INV);
+            }
+        }
+        throw new NotSupportedException("reponse illisible");
+    }
+
+    public static T R<T>(object o) {
+        if (o == null) {
+            if (typeof(T).IsValueType && Nullable.GetUnderlyingType(typeof(T)) == null) {
+                throw new InvalidCastException("null rendu pour " + typeof(T).Name);
+            }
+            return default(T);
+        }
+        if (o is T) { return (T) o; }
+        Type c = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+        return (T) Convert.ChangeType(o, c, INV);
+    }
+
+    public static string SoiV(string ty, string etat) {
+        return "v" + ty + ":" + (etat ?? "");
+    }
+
+    static string Requete(string corps, object[] args) {
+        var sb = new global::System.Text.StringBuilder(corps);
+        if (args != null) {
+            foreach (object a in args) { sb.Append('|').Append(Val(a)); }
+        }
+        return sb.ToString();
+    }
+
+    // Une requête, sa réponse : « valeur » et « état » (structure : nouvel état de `this`).
+    static string[] Echange(string corps) {
+        string id = Id();
         // Saut de ligne AVANT la requête : un Console.Write du harnais sans fin de ligne s'y collait.
-        Console.Out.Write("\\n" + requete + "\\n");
+        Console.Out.Write("\n" + id + "|" + corps + "\n");
         Console.Out.Flush();
         string ligne;
         while ((ligne = Console.In.ReadLine()) != null) {
-            string[] parts = ligne.Split(new char[] { '|' }, 3);
+            string[] parts = ligne.Split(new char[] { '|' }, 4);
             if (parts.Length < 3 || parts[0] != id) { continue; }   // bruit, ou devancement
             if (parts[1] == "absent") {
                 Console.Error.WriteLine("[MOODIT] api absente : " + parts[2]);
                 Environment.Exit(3);
             }
-            if (parts[1] != "ok") {
+            if (parts[1] != "ok" || parts.Length < 4) {
                 Console.Error.WriteLine("[MOODIT] appel refuse par le code soumis");
                 Environment.Exit(3);
             }
-            return parts[2];
+            return parts;
         }
         Console.Error.WriteLine("[MOODIT] processus etudiant termine");
         Environment.Exit(3);
-        return "";
+        return null;
+    }
+
+    public static MooditPoignee Nouvelle(string ty, string ctor, object[] args) {
+        string[] r = Echange(Requete("new|" + ty + "|" + ctor, args));
+        string v = r[2];
+        int deux = v.IndexOf(':');
+        return new MooditPoignee(int.Parse(v.Substring(1, (deux < 0 ? v.Length : deux) - 1), INV));
+    }
+
+    public static string NouvelleValeur(string ty, string ctor, object[] args) {
+        string[] r = Echange(Requete("new|" + ty + "|" + ctor, args));
+        string v = r[2];
+        return v.Substring(v.IndexOf(':') + 1);
+    }
+
+    static object Fin(string[] r, out string etat) {
+        etat = r[3] == "-" ? null : r[3];
+        return Lit(r[2]);
+    }
+
+    public static object Appel(string ty, string membre, string mg, string soi, object[] args, out string etat) {
+        return Fin(Echange(Requete("call|" + ty + "|" + membre + "|" + (mg ?? "-") + "|" + soi, args)), out etat);
+    }
+
+    public static object Lire(string ty, string champ, string soi, out string etat) {
+        return Fin(Echange("get|" + ty + "|" + champ + "|-|" + soi), out etat);
+    }
+
+    public static object Ecrire(string ty, string champ, string soi, object valeur, out string etat) {
+        return Fin(Echange(Requete("set|" + ty + "|" + champ + "|-|" + soi, new object[] { valeur })), out etat);
+    }
+
+    public static object Bcl(string ty, string nom, string soi, object[] args, out string etat) {
+        return Fin(Echange(Requete("bcl|" + ty + "|" + nom + "|" + soi, args)), out etat);
+    }
+
+    public static object Objet(string verbe, string soi, object arg) {
+        string etat;
+        return Fin(Echange(Requete(verbe + "|" + soi, verbe == "eq" ? new object[] { arg } : null)), out etat);
     }
 
     public static int Verdict(Func<bool> harnais, string nonce) {
@@ -9158,436 +10073,610 @@ public static class MooditRpc {
 }
 
 }
-
-public class %s {
-    // Bouchon toujours CLASSE, même pour une `struct` soumise (revue #246) : sémantique de
-    // RÉFÉRENCE. Dans le harnais, `var b = a;` partage la poignée au lieu de copier la valeur, et
-    // `Equals` compare les bouchons, pas les champs : un harnais ne doit tester ni la copie d'une
-    // struct ni son égalité de valeur (limite assumée, cf. docker/runners/README.md).
-    // Pas de constructeur « à poignée » : personne ne l'appelait, et avec un constructeur du
-    // code soumis prenant un seul int — `new Compteur(0)`, l'idiome le plus courant — les deux
-    // signatures devenaient identiques. C# n'autorise pas la surcharge par accessibilité : le
-    // noteur ne compilait plus et la question rendait 0 sans diagnostic.
-    private readonly int __h;
-%s
-%s
-}
-
-public static class MooditGrader {
-    static bool Harnais() {
-%s
-    }
-
-    public static int Main(string[] args) {
-        return MooditRpc.Verdict(Harnais, "%s");
-    }
-}
-''' % (klass, cs_object_stub(klass, ctors, instance), "\n\n".join(stubs),
-       harness_verbatim(harness_code), nonce)
+"""
 
 
-def cs_server_source(classes, namespaces=()):
-    """Programme ÉTUDIANT C# : son code (compilé à côté) + aiguillage par réflexion. PURE.
+def cs_main_type(model, harness_code):
+    """Classe PRINCIPALE : la classe non générique, de premier niveau, que le harnais nomme
+    devant un point (`Solution.F(…)`) — `Solution` si elle en est, sinon la première dans l'ordre
+    du code soumis. None si le harnais n'en nomme aucune. PURE (testée)."""
+    text = cs_strip_comments(harness_code or "")
+    named = set()
+    i, n = 0, len(text)
+    while i < n:
+        if text[i].isalpha() or text[i] == "_":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            k = j
+            while k < n and text[k] in " \t\r\n":
+                k += 1
+            if k < n and text[k] == "." and (i == 0 or text[i - 1] != "."):
+                named.add(text[i:j])
+            i = j
+        else:
+            i += 1
+    candidates = [t for t in model.values() if t["kind"] in ("class", "struct") and t["outer"] is None
+                  and not t["gparams"] and t["name"] in named]
+    for t in candidates:
+        if t["name"] == "Solution":
+            return t["id"]
+    return candidates[0]["id"] if candidates else None
 
-    Les espaces de noms du code soumis sont importés : sans cela, `typeof(Solution)` ne
-    trouvait pas une classe écrite dans `namespace Quiz { … }`."""
-    # ESPACE DE NOMS À PART, avec ses `using` À L'INTÉRIEUR : à l'intérieur d'un espace de noms,
-    # ses propres imports passent AVANT les types de l'espace global. Écrit au niveau global, le
-    # serveur voyait une classe soumise `Type`, `Console`, `Convert` ou `Exception` prendre la
-    # place de celle de System, et le programme de l'étudiant ne compilait plus. Les classes
-    # soumises, elles, sont nommées HORS de cet espace (MooditCibles), là où elles l'emportent.
-    return "".join("using %s;\n" % n for n in namespaces) + '''
-static class MooditCibles {
-    public static readonly global::System.Type PRINCIPALE = typeof(%s);
-    public static readonly global::System.Type[] TOUTES = { %s };
-}
 
-namespace MooditSrv {
+def cs_grader_source(harness_code, nonce, model=None):
+    """Programme NOTEUR C# : runtime, bouchons de tout le code soumis, harnais booléen et nonce.
+    PURE (testée). Les espaces de noms du code soumis sont importés : le harnais écrit `Rect`
+    pour `Quiz.Rect`, comme dans le programme direct."""
+    model = model or {}
+    usings = "".join("using %s;\n" % ".".join("@" + p for p in ns.split("."))
+                     for ns in cs_model_namespaces(model))
+    return ("using System;\nusing System.IO;\n" + usings + "\n" + CS_RUNTIME + "\n\n"
+            + cs_stub_source(model, cs_main_type(model, harness_code))
+            + "\n\npublic static class MooditGrader {\n    static bool Harnais() {\n"
+            + harness_verbatim(harness_code)
+            + "\n    }\n\n    public static int Main(string[] args) {\n"
+            + "        return global::MooditRt.MooditRpc.Verdict(Harnais, \"" + nonce + "\");\n    }\n}\n")
+
+
+# Programme ÉTUDIANT C# : son code (compilé à côté) + aiguillage par réflexion. Dans son espace de
+# noms, `using` à l'intérieur : une classe soumise `Type`, `Console` ou `Exception` ne prend pas
+# la place de celle de System. Il ne nomme AUCUN type soumis : il les trouve par réflexion.
+CS_SERVER_SOURCE = r"""namespace MooditSrv {
 using global::System;
+using global::System.Collections.Generic;
+using global::System.Globalization;
 using global::System.Reflection;
+using global::System.Text;
 
 public class MooditAbsent : Exception {
     public MooditAbsent(string nom) : base(nom) { }
 }
 
-public static class MooditServer {
-    // Objets construits CHEZ L'ÉTUDIANT : le noteur n'en connaît que la poignée.
-    static readonly global::System.Collections.Generic.List<object> OBJETS =
-        new global::System.Collections.Generic.List<object>();
+// Identité d'objet (même objet, même poignée) : l'égalité redéfinie par le code soumis ne doit
+// pas confondre deux objets distincts, ni s'exécuter pendant une recherche dans la table.
+sealed class MooditIdentite : IEqualityComparer<object> {
+    public new bool Equals(object a, object b) { return ReferenceEquals(a, b); }
+    public int GetHashCode(object o) {
+        return global::System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+    }
+}
 
-    // Chaîne → HEXADÉCIMAL sur le fil : le protocole est à champs séparés par « | » et à une
-    // ligne par message, donc un « | » ou un saut de ligne dans la valeur décalait tout l'appel.
+public static class MooditServer {
+    static readonly Module MODULE = typeof(MooditServer).Module;
+    static readonly CultureInfo INV = CultureInfo.InvariantCulture;
+    // Objets du code soumis : le noteur n'en connaît que la poignée.
+    static readonly List<object> OBJETS = new List<object>();
+    static readonly Dictionary<object, int> POIGNEES = new Dictionary<object, int>(new MooditIdentite());
+    const BindingFlags DECLARES = BindingFlags.Public | BindingFlags.NonPublic
+            | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+    const BindingFlags CHAMPS = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+    // ───────────── Codecs ─────────────
     public static string Hexe(string s) {
-        // null voyage en JETON « N » (une chaîne, même vide, commence par « H ») : rendu par
-        // « H » vide, il arrivait en "" — `== null` noté faux sur une réponse juste.
         if (s == null) { return "N"; }
-        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : UTF8.GetBytes changeait une
-        // demi-paire de substitution isolée en U+FFFD — réponse juste notée fausse.
-        var sb = new global::System.Text.StringBuilder("H");
+        var sb = new StringBuilder("H");
         foreach (char c in s) { sb.Append(((int) c).ToString("x4")); }
         return sb.ToString();
     }
 
-    public static string Dehexe(string v) {
-        v = (v ?? "").Trim();
-        if (v == "N") { return null; }
-        if (!v.StartsWith("H")) { return v; }
-        char[] unites = new char[(v.Length - 1) / 4];
+    static string Texte(string hex) {
+        char[] unites = new char[hex.Length / 4];
         for (int i = 0; i < unites.Length; i++) {
-            unites[i] = (char) Convert.ToUInt16(v.Substring(1 + i * 4, 4), 16);
+            unites[i] = (char) Convert.ToUInt16(hex.Substring(i * 4, 4), 16);
         }
         return new string(unites);
     }
 
-    static object[] Convertis(ParameterInfo[] attendus, string[] parts, int depart) {
-        object[] donnes = new object[attendus.Length];
-        int fournis = parts.Length - depart;
-        for (int i = 0; i < attendus.Length; i++) {
-            // Paramètre optionnel omis par l'appel : sa valeur par défaut, celle de l'étudiant.
-            if (i >= fournis) { donnes[i] = attendus[i].DefaultValue; continue; }
-            string brut = parts[i + depart];
-            Type pt = attendus[i].ParameterType;
-            if (pt.IsByRef) { pt = pt.GetElementType(); }   // parametre `in` : int& -> int
-            if (pt == typeof(string)) {
-                donnes[i] = Dehexe(brut);
-                continue;
-            }
-            donnes[i] = Convert.ChangeType(brut, pt,
-                    global::System.Globalization.CultureInfo.InvariantCulture);
+    static string EnHex(string s) {
+        var sb = new StringBuilder();
+        foreach (char c in s) { sb.Append(((int) c).ToString("x4")); }
+        return sb.ToString();
+    }
+
+    // Type du CODE SOUMIS (ce module, hors de ce serveur), nommable par le noteur.
+    static bool Soumis(Type t) {
+        if (t == null || t.IsGenericParameter || t.Module != MODULE) { return false; }
+        if (t.IsGenericType && !t.IsGenericTypeDefinition) { t = t.GetGenericTypeDefinition(); }
+        Type haut = t;
+        while (haut.DeclaringType != null) { haut = haut.DeclaringType; }
+        string ns = haut.Namespace ?? "";
+        if (ns == "MooditSrv" || ns.StartsWith("MooditSrv.")) { return false; }
+        if (typeof(Delegate).IsAssignableFrom(t)) { return false; }
+        for (Type c = t; c != null; c = c.DeclaringType) {
+            if (c.Name.IndexOf('<') >= 0) { return false; }    // engendré par le compilateur
         }
-        return donnes;
+        return true;
     }
 
-    /** Nom sans sa signature : `F(int,double)` donne `F`. */
-    static string Base(string appel) {
-        int p = appel.IndexOf('(');
-        return p < 0 ? appel : appel.Substring(0, p);
-    }
-
-    static string NomType(Type t) {
-        if (t.IsByRef) { t = t.GetElementType(); }   // parametre `in`
+    static string Prim(Type t) {
         if (t == typeof(int)) { return "int"; }
         if (t == typeof(long)) { return "long"; }
         if (t == typeof(double)) { return "double"; }
         if (t == typeof(bool)) { return "bool"; }
         if (t == typeof(string)) { return "string"; }
-        return t.FullName;
+        if (t == typeof(char)) { return "char"; }
+        if (t == typeof(float)) { return "float"; }
+        if (t == typeof(short)) { return "short"; }
+        if (t == typeof(byte)) { return "byte"; }
+        if (t == typeof(sbyte)) { return "sbyte"; }
+        if (t == typeof(ushort)) { return "ushort"; }
+        if (t == typeof(uint)) { return "uint"; }
+        if (t == typeof(ulong)) { return "ulong"; }
+        if (t == typeof(decimal)) { return "decimal"; }
+        return null;
     }
 
-    // La surcharge VISEE par le bouchon : memes types de parametres, dans l'ordre. Le nom et
-    // l'arite seuls prenaient la premiere de meme arite, et une reponse juste pouvait etre
-    // notee fausse des que le code soumis declarait F(int) et F(double).
-    // Moins d'arguments que de paramètres : seulement si les paramètres omis sont OPTIONNELS
-    // (`int acc = 0`) ; les candidats sont essayés par nombre de paramètres croissant
-    // (ParArite), donc une surcharge d'arité exacte passe avant une plus longue à défauts.
-    static bool Signe(ParameterInfo[] attendus, string appel, int arite) {
-        if (arite > attendus.Length) { return false; }
-        for (int i = arite; i < attendus.Length; i++) {
-            if (!attendus[i].IsOptional) { return false; }
-        }
-        int p = appel.IndexOf('(');
-        if (p < 0) { return arite == attendus.Length; }
-        string[] noms = new string[arite];
-        for (int i = 0; i < arite; i++) { noms[i] = NomType(attendus[i].ParameterType); }
-        return string.Join(",", noms) == appel.Substring(p + 1, appel.Length - p - 2);
+    // Interfaces du framework que les bouchons implémentent aussi (tri, égalité, comparateurs).
+    static string Garde(Type d) {
+        if (d == typeof(IComparable)) { return "IComparable"; }
+        if (d == typeof(IComparable<>)) { return "IComparable"; }
+        if (d == typeof(IEquatable<>)) { return "IEquatable"; }
+        if (d == typeof(IDisposable)) { return "IDisposable"; }
+        if (d == typeof(ICloneable)) { return "ICloneable"; }
+        if (d == typeof(global::System.Collections.IComparer)) { return "IComparer"; }
+        if (d == typeof(global::System.Collections.Generic.IComparer<>)) { return "IComparer"; }
+        if (d == typeof(global::System.Collections.Generic.IEqualityComparer<>)) { return "IEqualityComparer"; }
+        return null;
     }
 
-    static T[] ParArite<T>(T[] candidats) where T : MethodBase {
-        global::System.Array.Sort(candidats,
-                (a, b) => a.GetParameters().Length.CompareTo(b.GetParameters().Length));
-        return candidats;
+    static Type GardeType(string nom, int arite) {
+        switch (nom + arite) {
+            case "IComparable0": return typeof(IComparable);
+            case "IComparable1": return typeof(IComparable<>);
+            case "IEquatable1": return typeof(IEquatable<>);
+            case "IDisposable0": return typeof(IDisposable);
+            case "ICloneable0": return typeof(ICloneable);
+            case "IComparer0": return typeof(global::System.Collections.IComparer);
+            case "IComparer1": return typeof(global::System.Collections.Generic.IComparer<>);
+            case "IEqualityComparer1": return typeof(global::System.Collections.Generic.IEqualityComparer<>);
+        }
+        throw new MooditAbsent("type " + nom);
     }
 
-    /** Valeur de retour sur le fil : une chaîne part encodée. */
-    static string Sortie(object v) {
-        // Seule une méthode à retour string peut rendre null ici (types valeur sinon).
-        if (v == null) { return Hexe(null); }
-        if (v is string) { return Hexe((string) v); }
-        // « G17 » (et « G9 » pour un float) : aller-retour exact, que le format « G » par
-        // défaut ne garantit pas. La documentation .NET déconseille « R » pour un double.
-        if (v is double) {
-            return ((double) v).ToString("G17",
-                    global::System.Globalization.CultureInfo.InvariantCulture);
+    // Référence de type de l'inventaire : primitif, `!n` (paramètre du type), `!!n` (de la
+    // méthode), `@jeton[args]` (type soumis), `#Nom[args]` (interface gardée), `?T`, `x`.
+    static string Ref(Type t) {
+        if (t.IsByRef || t.IsPointer || t.IsArray) { return "x"; }
+        if (t.IsGenericParameter) {
+            return (t.DeclaringMethod != null ? "!!" : "!") + t.GenericParameterPosition;
         }
-        if (v is float) {
-            return ((float) v).ToString("G9",
-                    global::System.Globalization.CultureInfo.InvariantCulture);
+        if (t == typeof(void)) { return "void"; }
+        string p = Prim(t);
+        if (p != null) { return p; }
+        if (t == typeof(object)) { return "object"; }
+        Type d = t.IsGenericType ? t.GetGenericTypeDefinition() : t;
+        if (d == typeof(Nullable<>)) {
+            string a = Ref(t.GetGenericArguments()[0]);
+            return a == "x" ? "x" : "?" + a;
         }
-        return Convert.ToString(v, global::System.Globalization.CultureInfo.InvariantCulture);
+        string tete;
+        if (Soumis(d)) {
+            tete = "@" + d.MetadataToken;
+        } else {
+            string g = Garde(d);
+            if (g == null) { return "x"; }
+            tete = "#" + g;
+        }
+        if (!t.IsGenericType) { return tete; }
+        var parts = new List<string>();
+        foreach (Type a in t.GetGenericArguments()) {
+            string r = Ref(a);
+            if (r == "x") { return "x"; }
+            parts.Add(r);
+        }
+        return tete + "[" + string.Join(",", parts.ToArray()) + "]";
+    }
+
+    // Jeton d'un type CONCRET (à l'exécution), ou null s'il ne s'écrit pas sur le fil.
+    static string Jeton(Type t) {
+        if (t.IsGenericParameter || t.ContainsGenericParameters) { return null; }
+        string r = Ref(t);
+        return r == "x" ? null : r;
+    }
+
+    // Type désigné par un jeton reçu du noteur.
+    static Type Ty(string s, ref int i) {
+        if (s[i] == '?') { i++; return typeof(Nullable<>).MakeGenericType(Ty(s, ref i)); }
+        int debut = i;
+        while (i < s.Length && s[i] != '[' && s[i] != ',' && s[i] != ']') { i++; }
+        string tete = s.Substring(debut, i - debut);
+        var args = new List<Type>();
+        if (i < s.Length && s[i] == '[') {
+            i++;
+            while (true) {
+                args.Add(Ty(s, ref i));
+                if (s[i] == ',') { i++; continue; }
+                i++;    // ']'
+                break;
+            }
+        }
+        Type t;
+        if (tete.StartsWith("@")) {
+            t = MODULE.ResolveType(int.Parse(tete.Substring(1), INV));
+            if (!Soumis(t)) { throw new MooditAbsent("type " + tete); }
+        } else if (tete.StartsWith("#")) {
+            t = GardeType(tete.Substring(1), args.Count);
+        } else {
+            switch (tete) {
+                case "int": return typeof(int);
+                case "long": return typeof(long);
+                case "double": return typeof(double);
+                case "bool": return typeof(bool);
+                case "string": return typeof(string);
+                case "char": return typeof(char);
+                case "float": return typeof(float);
+                case "short": return typeof(short);
+                case "byte": return typeof(byte);
+                case "sbyte": return typeof(sbyte);
+                case "ushort": return typeof(ushort);
+                case "uint": return typeof(uint);
+                case "ulong": return typeof(ulong);
+                case "decimal": return typeof(decimal);
+                case "object": return typeof(object);
+            }
+            throw new MooditAbsent("type " + tete);
+        }
+        return args.Count == 0 ? t : t.MakeGenericType(args.ToArray());
+    }
+
+    static Type Ty(string s) {
+        int i = 0;
+        return Ty(s, ref i);
+    }
+
+    static int Enregistre(object o) {
+        int h;
+        if (POIGNEES.TryGetValue(o, out h)) { return h; }
+        h = OBJETS.Count;
+        OBJETS.Add(o);
+        POIGNEES[o] = h;
+        return h;
+    }
+
+    // Valeur → jeton du fil, d'après son type À L'EXÉCUTION (`declare` : à défaut, pour l'objet
+    // d'un type que le noteur ne connaît pas).
+    static string Encode(object v, Type declare) {
+        if (v == null) { return "N"; }
+        Type t = v.GetType();
+        if (t == typeof(string)) { return Hexe((string) v); }
+        if (t == typeof(int)) { return "i" + ((int) v).ToString(INV); }
+        if (t == typeof(long)) { return "l" + ((long) v).ToString(INV); }
+        if (t == typeof(double)) { return "d" + ((double) v).ToString("G17", INV); }
+        if (t == typeof(float)) { return "f" + ((float) v).ToString("G9", INV); }
+        if (t == typeof(bool)) { return (bool) v ? "b1" : "b0"; }
+        if (t == typeof(char)) { return "c" + ((int) (char) v).ToString(INV); }
+        if (t == typeof(short)) { return "s" + ((short) v).ToString(INV); }
+        if (t == typeof(byte)) { return "y" + ((byte) v).ToString(INV); }
+        if (t == typeof(sbyte)) { return "Y" + ((sbyte) v).ToString(INV); }
+        if (t == typeof(ushort)) { return "w" + ((ushort) v).ToString(INV); }
+        if (t == typeof(uint)) { return "u" + ((uint) v).ToString(INV); }
+        if (t == typeof(ulong)) { return "U" + ((ulong) v).ToString(INV); }
+        if (t == typeof(decimal)) { return "m" + ((decimal) v).ToString(INV); }
+        string jt = Soumis(t) ? Jeton(t) : null;
+        if (t.IsEnum && jt != null) {
+            return "e" + jt + ":" + Convert.ToInt64(v, INV).ToString(INV);
+        }
+        if (t.IsValueType && jt != null) { return "v" + jt + ":" + Etat(v); }
+        int h = Enregistre(v);
+        // Type le plus proche que le noteur a en bouchon : la classe elle-même, ou sa mère.
+        for (Type c = t; c != null; c = c.BaseType) {
+            string j = Soumis(c) ? Jeton(c) : null;
+            if (j != null) { return "o" + h + ":" + j; }
+        }
+        string jd = declare == null ? null : Jeton(declare);
+        return "o" + h + (jd != null && jd != "object" ? ":" + jd : "");
+    }
+
+    static object Decode(string jeton, Type cible) {
+        if (cible.IsByRef) { cible = cible.GetElementType(); }
+        Type sous = Nullable.GetUnderlyingType(cible);
+        if (sous != null) { cible = sous; }
+        if (jeton == "N") { return null; }
+        char tag = jeton[0];
+        string r = jeton.Substring(1);
+        object v;
+        switch (tag) {
+            case 'H': return Texte(r);
+            case 'i': v = int.Parse(r, INV); break;
+            case 'l': v = long.Parse(r, INV); break;
+            case 'd': v = double.Parse(r, INV); break;
+            case 'f': v = float.Parse(r, INV); break;
+            case 'b': v = r == "1"; break;
+            case 'c': v = (char) int.Parse(r, INV); break;
+            case 's': v = short.Parse(r, INV); break;
+            case 'y': v = byte.Parse(r, INV); break;
+            case 'Y': v = sbyte.Parse(r, INV); break;
+            case 'w': v = ushort.Parse(r, INV); break;
+            case 'u': v = uint.Parse(r, INV); break;
+            case 'U': v = ulong.Parse(r, INV); break;
+            case 'm': v = decimal.Parse(r, INV); break;
+            case 'o': {
+                int deux = r.IndexOf(':');
+                int h = int.Parse(deux < 0 ? r : r.Substring(0, deux), INV);
+                if (h < 0 || h >= OBJETS.Count) { throw new MooditAbsent("poignee"); }
+                return OBJETS[h];
+            }
+            case 'v': {
+                int deux = r.IndexOf(':');
+                return Restaure(Ty(r.Substring(0, deux)), r.Substring(deux + 1));
+            }
+            case 'e': {
+                int deux = r.IndexOf(':');
+                return Enum.ToObject(Ty(r.Substring(0, deux)), long.Parse(r.Substring(deux + 1), INV));
+            }
+            default: throw new MooditAbsent("valeur");
+        }
+        // Primitif reçu pour un autre primitif (`long` attendu, `int` littéral) : conversion.
+        if (cible != typeof(object) && cible != v.GetType() && !cible.IsInterface
+                && (cible.IsPrimitive || cible == typeof(decimal))) {
+            return Convert.ChangeType(v, cible, INV);
+        }
+        return v;
+    }
+
+    // ÉTAT d'une structure du code soumis : ses champs, dans l'ordre de déclaration. Un champ
+    // de type référence voyage par poignée (une copie de la structure partage l'objet, comme
+    // en C#) ; tout s'écrit en hexadécimal, opaque pour le noteur.
+    static FieldInfo[] Champs(Type t) {
+        FieldInfo[] champs = t.GetFields(CHAMPS);
+        Array.Sort(champs, (a, b) => a.MetadataToken.CompareTo(b.MetadataToken));
+        return champs;
+    }
+
+    static string Etat(object boite) {
+        var parts = new List<string>();
+        foreach (FieldInfo f in Champs(boite.GetType())) {
+            parts.Add(Encode(f.GetValue(boite), f.FieldType));
+        }
+        return EnHex(string.Join(";", parts.ToArray()));
+    }
+
+    static object Restaure(Type t, string hex) {
+        object boite = Activator.CreateInstance(t);
+        if (hex.Length == 0) { return boite; }      // default(T) du noteur : mise à zéro
+        string[] parts = Texte(hex).Split(';');
+        FieldInfo[] champs = Champs(t);
+        if (parts.Length != champs.Length) { throw new MooditAbsent("etat"); }
+        for (int i = 0; i < champs.Length; i++) {
+            champs[i].SetValue(boite, Decode(parts[i], champs[i].FieldType));
+        }
+        return boite;
+    }
+
+    // Membre désigné par son jeton de métadonnées, parmi ceux que DÉCLARE le type (construit,
+    // pour un générique) : rien d'autre n'est atteignable, ni le serveur ni le framework.
+    static MemberInfo Membre(string jt, string jm) {
+        Type decl = Ty(jt);
+        int jeton = int.Parse(jm, INV);
+        if (!Soumis(decl)) { throw new MooditAbsent(jm); }
+        foreach (MemberInfo m in decl.GetMembers(DECLARES)) {
+            if (m.MetadataToken == jeton && (m is MethodBase || m is FieldInfo)) { return m; }
+        }
+        throw new MooditAbsent(jm);
+    }
+
+    static object[] Arguments(ParameterInfo[] attendus, string[] parts, int depart) {
+        object[] donnes = new object[attendus.Length];
+        int fournis = parts.Length - depart;
+        for (int i = 0; i < attendus.Length; i++) {
+            // Paramètre optionnel omis : sa valeur par défaut, celle du code soumis.
+            donnes[i] = i >= fournis ? attendus[i].DefaultValue
+                    : Decode(parts[i + depart], attendus[i].ParameterType);
+        }
+        return donnes;
+    }
+
+    // Requête : id|verbe|… ; réponse : id|ok|valeur|état de `this` (structure) ou « - ».
+    static string Traite(string[] p) {
+        string verbe = p[1];
+        if (verbe == "new") {
+            Type decl = Ty(p[2]);
+            object o;
+            if (p[3] == "-") {
+                o = Activator.CreateInstance(decl);     // structure : constructeur implicite
+            } else {
+                var c = (ConstructorInfo) Membre(p[2], p[3]);
+                o = c.Invoke(Arguments(c.GetParameters(), p, 4));
+            }
+            return "ok|" + Encode(o, decl) + "|-";
+        }
+        if (verbe == "bcl") {
+            // Méthode d'une interface GARDÉE du framework (CompareTo, Equals, Compare…).
+            object soi = Decode(p[4], typeof(object));
+            Type it = Ty(p[2]);
+            MethodInfo mi = null;
+            foreach (MethodInfo c in it.GetMethods()) {
+                if (c.Name == p[3] && c.GetParameters().Length == p.Length - 5) { mi = c; break; }
+            }
+            if (mi == null) { throw new MooditAbsent(p[3]); }
+            object r = mi.Invoke(soi, Arguments(mi.GetParameters(), p, 5));
+            return "ok|" + Encode(r, mi.ReturnType) + "|" + (soi != null && soi.GetType().IsValueType && Soumis(soi.GetType()) ? Etat(soi) : "-");
+        }
+        if (verbe == "eq" || verbe == "hash" || verbe == "str") {
+            object soi = Decode(p[2], typeof(object));
+            object r = verbe == "eq" ? (object) soi.Equals(Decode(p[3], typeof(object)))
+                    : verbe == "hash" ? (object) soi.GetHashCode() : soi.ToString();
+            return "ok|" + Encode(r, typeof(object)) + "|-";
+        }
+        MemberInfo m = Membre(p[2], p[3]);
+        object cible = p[5] == "-" ? null : Decode(p[5], typeof(object));
+        object valeur;
+        if (verbe == "get") {
+            valeur = ((FieldInfo) m).GetValue(cible);
+            return "ok|" + Encode(valeur, ((FieldInfo) m).FieldType) + "|" + EtatDe(cible);
+        }
+        if (verbe == "set") {
+            var f = (FieldInfo) m;
+            f.SetValue(cible, Decode(p[6], f.FieldType));
+            return "ok|N|" + EtatDe(cible);
+        }
+        var mb = (MethodInfo) m;
+        if (p[4] != "-") {
+            var margs = new List<Type>();
+            foreach (string a in p[4].Split('~')) { margs.Add(Ty(a)); }
+            mb = mb.MakeGenericMethod(margs.ToArray());
+        }
+        valeur = mb.Invoke(cible, Arguments(mb.GetParameters(), p, 6));
+        return "ok|" + Encode(valeur, mb.ReturnType) + "|" + EtatDe(cible);
+    }
+
+    static string EtatDe(object cible) {
+        return cible != null && cible.GetType().IsValueType && Soumis(cible.GetType()) ? Etat(cible) : "-";
     }
 
     public static int Main(string[] args) {
+        if (args.Length > 0 && args[0] == "--api") {
+            Inventaire();
+            return 0;
+        }
         string ligne;
         while ((ligne = Console.In.ReadLine()) != null) {
             string[] parts = ligne.Split('|');
-            string id = parts.Length > 0 ? parts[0] : "";
-            string nom = parts.Length > 1 ? parts[1] : "";
+            if (parts.Length < 2) { continue; }
             string reponse;
             try {
-                if (nom == "new") {
-                    Type cible2 = global::MooditCibles.PRINCIPALE;
-                    bool construit = false;
-                    // STRUCTURE sans argument : son constructeur implicite (mise à zéro), que
-                    // GetConstructors ne rend pas. Avant les constructeurs déclarés, comme en
-                    // C# : `new Point()` ne prend jamais un `Point(int x = 1)` à défauts.
-                    if (cible2.IsValueType && parts.Length == 3) {
-                        OBJETS.Add(Activator.CreateInstance(cible2));
-                        construit = true;
-                    }
-                    foreach (var c in ParArite(cible2.GetConstructors(
-                            BindingFlags.Public | BindingFlags.NonPublic
-                            | BindingFlags.Instance))) {
-                        if (construit) { break; }
-                        if (!Signe(c.GetParameters(), parts[2], parts.Length - 3)) { continue; }
-                        OBJETS.Add(c.Invoke(Convertis(c.GetParameters(), parts, 3)));
-                        construit = true;
-                        break;
-                    }
-                    // Aucun constructeur de cette arité : il faut le DIRE. Sans ce refus, on
-                    // rendait la poignée d'un objet précédent (ou -1), et le harnais notait
-                    // ensuite un objet qui n'était pas celui qu'il avait demandé.
-                    if (!construit) { throw new MooditAbsent(cible2.Name); }
-                    Console.Out.Write("\\n" + id + "|ok|" + (OBJETS.Count - 1) + "\\n");
-                    Console.Out.Flush();
-                    continue;
-                }
-                if (nom == "method") {
-                    object instance = OBJETS[int.Parse(parts[2])];
-                    string nomMethode = Base(parts[3]);
-                    MethodInfo cible3 = null;
-                    foreach (MethodInfo m in ParArite(instance.GetType().GetMethods(
-                            BindingFlags.Public | BindingFlags.NonPublic
-                            | BindingFlags.Instance))) {
-                        if (m.Name == nomMethode && Signe(m.GetParameters(), parts[3], parts.Length - 4)) {
-                            cible3 = m;
-                            break;
-                        }
-                    }
-                    if (cible3 == null) { throw new MooditAbsent(nomMethode); }
-                    object v = cible3.Invoke(instance, Convertis(cible3.GetParameters(), parts, 4));
-                    Console.Out.Write("\\n" + id + "|ok|" + Sortie(v) + "\\n");
-                    Console.Out.Flush();
-                    continue;
-                }
-                MethodInfo cible = null;
-                // Toutes les classes du code soumis, principale d'abord : meme perimetre
-                // que l'extraction et que le bouchon, qui aplatit leurs statiques.
-                foreach (Type __t in global::MooditCibles.TOUTES) {
-                    foreach (MethodInfo m in ParArite(__t.GetMethods(
-                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))) {
-                        if (m.Name == Base(nom) && Signe(m.GetParameters(), nom, parts.Length - 2)) {
-                            cible = m;
-                            break;
-                        }
-                    }
-                    if (cible != null) { break; }
-                }
-                if (cible == null) { throw new MooditAbsent(nom); }
-                // UNE seule conversion pour les trois chemins (fonction, constructeur, méthode) :
-                // cette boucle-ci était écrite à part et ne décodait pas les chaînes, donc un
-                // argument contenant « | » arrivait mutilé et une réponse juste était notée
-                // fausse — sur le chemin le plus courant, celui de l'appel de fonction.
-                object valeur = cible.Invoke(null, Convertis(cible.GetParameters(), parts, 2));
-                reponse = id + "|ok|" + Sortie(valeur);
-            } catch (MooditAbsent e) {
-                // Membre de l'API de l'énoncé ABSENT du code soumis : ni une erreur de son code
-                // ni une note — le noteur le dit (« api absente »), et le cas va à l'enseignant.
-                reponse = id + "|absent|" + e.Message.Replace('|', ' ');
+                reponse = parts[0] + "|" + Traite(parts);
             } catch (Exception e) {
-                reponse = id + "|err|" + e.Message.Replace('|', ' ');
+                Exception cause = e is TargetInvocationException && e.InnerException != null ? e.InnerException : e;
+                if (cause is MooditAbsent) {
+                    // Membre ABSENT : ni une erreur du code soumis ni une note.
+                    reponse = parts[0] + "|absent|" + cause.Message.Replace('|', ' ');
+                } else {
+                    reponse = parts[0] + "|err|" + (cause.Message ?? "").Replace('|', ' ');
+                }
             }
-            Console.Out.Write("\\n" + reponse + "\\n");
+            // Une ligne ENTIÈRE : le message d'une exception du code soumis peut porter des sauts
+            // de ligne.
+            string ligneReponse = reponse.Replace('\n', ' ').Replace('\r', ' ');
+            Console.Out.Write("\n" + ligneReponse + "\n");
             Console.Out.Flush();
         }
         return 0;
     }
+
+    // ───────────── Inventaire (--api) ─────────────
+    // Lu sur les MÉTADONNÉES de l'assemblage, sans exécuter le code soumis (aucun constructeur
+    // statique, aucune valeur de champ, aucun attribut instancié). Une ligne par élément, champs
+    // séparés par des tabulations ; le superviseur valide chaque nom.
+    static string Params(ParameterInfo[] ps) {
+        var parts = new List<string>();
+        foreach (ParameterInfo pi in ps) {
+            Type pt = pi.ParameterType;
+            string r;
+            if (pt.IsByRef) {
+                // `in` (lecture seule) se passe comme une valeur ; `ref`/`out` non.
+                r = pi.IsIn && !pi.IsOut ? Ref(pt.GetElementType()) : "x";
+            } else {
+                r = Ref(pt);
+            }
+            if (pi.IsDefined(typeof(ParamArrayAttribute), false)) { r = "x"; }
+            parts.Add(r + (pi.IsOptional ? "=" : ""));
+        }
+        return string.Join(" ", parts.ToArray());
+    }
+
+    static string GParams(Type[] gs) {
+        var parts = new List<string>();
+        foreach (Type g in gs) {
+            var a = g.GenericParameterAttributes;
+            string f = "";
+            if ((a & GenericParameterAttributes.Covariant) != 0) { f += "+"; }
+            if ((a & GenericParameterAttributes.Contravariant) != 0) { f += "-"; }
+            if ((a & GenericParameterAttributes.ReferenceTypeConstraint) != 0) { f += "c"; }
+            if ((a & GenericParameterAttributes.NotNullableValueTypeConstraint) != 0) { f += "s"; }
+            if ((a & GenericParameterAttributes.DefaultConstructorConstraint) != 0
+                    && (a & GenericParameterAttributes.NotNullableValueTypeConstraint) == 0) { f += "n"; }
+            parts.Add(g.Name + ":" + f);
+        }
+        return string.Join(" ", parts.ToArray());
+    }
+
+    static string Surcharge(MethodInfo m) {
+        // Redéfinition : la méthode de base en a déjà le bouchon (ou MooditObjet, pour object).
+        MethodInfo b = m.GetBaseDefinition();
+        if (b == null || b.DeclaringType == m.DeclaringType) { return "-"; }
+        return Soumis(b.DeclaringType) ? "@" : "B";
+    }
+
+    static void Inventaire() {
+        var sortie = new StringBuilder();
+        Type[] types;
+        try {
+            types = MODULE.GetTypes();
+        } catch (ReflectionTypeLoadException e) {
+            types = e.Types;
+        }
+        foreach (Type t in types) {
+            if (t == null || !Soumis(t)) { continue; }
+            int jt = t.MetadataToken;
+            string genre = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : "class";
+            string drapeaux = (t.IsAbstract ? "a" : "") + (t.IsSealed ? "s" : "")
+                    + (t.IsEnum && t.IsDefined(typeof(FlagsAttribute), false) ? "f" : "");
+            string nom = t.Name;
+            int tick = nom.IndexOf('`');
+            if (tick >= 0) { nom = nom.Substring(0, tick); }
+            string mere = genre == "class" && t.BaseType != null && t.BaseType != typeof(object) ? Ref(t.BaseType) : "-";
+            var interfaces = new List<string>();
+            if (!t.IsEnum) {
+                foreach (Type i in t.GetInterfaces()) {
+                    string r = Ref(i);
+                    if (r != "x") { interfaces.Add(r); }
+                }
+            }
+            sortie.Append("T\t" + jt + "\t" + genre + "\t" + drapeaux + "\t" + (t.DeclaringType == null ? (t.Namespace ?? "") : "")
+                    + "\t" + nom + "\t" + (t.DeclaringType != null ? t.DeclaringType.MetadataToken.ToString(INV) : "-")
+                    + "\t" + GParams(t.GetGenericArguments()) + "\t" + mere + "\t" + string.Join(" ", interfaces.ToArray())
+                    + "\t" + (t.IsEnum ? Ref(Enum.GetUnderlyingType(t)) : "-") + "\n");
+            if (t.IsEnum) {
+                foreach (FieldInfo f in t.GetFields(BindingFlags.Public | BindingFlags.Static)) {
+                    object brut = f.GetRawConstantValue();
+                    sortie.Append("E\t" + jt + "\t" + f.Name + "\t" + Convert.ToString(brut, INV) + "\n");
+                }
+                continue;
+            }
+            foreach (ConstructorInfo c in t.GetConstructors(DECLARES)) {
+                if (c.IsStatic) { continue; }
+                sortie.Append("C\t" + jt + "\t" + c.MetadataToken + "\t" + Params(c.GetParameters()) + "\n");
+            }
+            foreach (MethodInfo m in t.GetMethods(DECLARES)) {
+                bool op = m.IsSpecialName && m.Name.StartsWith("op_");
+                if (m.IsSpecialName && !op) { continue; }   // accesseurs : lignes P
+                if (m.Name.IndexOf('.') >= 0 || m.Name.IndexOf('<') >= 0) { continue; }   // implémentation explicite, engendrée
+                string f = (m.IsStatic ? "s" : "") + (m.IsPrivate ? "p" : "") + (m.IsAbstract ? "a" : "") + (op ? "O" : "")
+                        + (m.IsDefined(typeof(global::System.Runtime.CompilerServices.ExtensionAttribute), false) ? "x" : "");
+                sortie.Append("M\t" + jt + "\t" + m.MetadataToken + "\t" + f + "\t" + m.Name + "\t"
+                        + GParams(m.GetGenericArguments()) + "\t" + Ref(m.ReturnType) + "\t" + Params(m.GetParameters())
+                        + "\t" + Surcharge(m) + "\n");
+            }
+            foreach (PropertyInfo pr in t.GetProperties(DECLARES)) {
+                if (pr.Name.IndexOf('.') >= 0) { continue; }
+                MethodInfo g = pr.GetGetMethod(true), s = pr.GetSetMethod(true);
+                MethodInfo un = g ?? s;
+                string f = (un.IsStatic ? "s" : "") + (un.IsAbstract ? "a" : "");
+                sortie.Append("P\t" + jt + "\t" + pr.Name + "\t" + f + "\t" + Ref(pr.PropertyType)
+                        + "\t" + (g != null ? g.MetadataToken.ToString(INV) : "-")
+                        + "\t" + (s != null ? s.MetadataToken.ToString(INV) : "-")
+                        + "\t" + Params(pr.GetIndexParameters()) + "\t" + Surcharge(un) + "\n");
+            }
+            foreach (FieldInfo f in t.GetFields(DECLARES)) {
+                if (f.Name.IndexOf('<') >= 0 || f.IsSpecialName) { continue; }
+                string d = (f.IsStatic ? "s" : "") + (f.IsInitOnly || f.IsLiteral ? "r" : "");
+                sortie.Append("F\t" + jt + "\t" + f.MetadataToken + "\t" + d + "\t" + f.Name + "\t" + Ref(f.FieldType) + "\n");
+            }
+        }
+        Console.Out.Write("\n" + sortie.ToString() + "\n");
+        Console.Out.Flush();
+    }
 }
 
 }
-''' % (classes[0], ", ".join("typeof(" + c + ")" for c in classes))
+"""
 
 
-# Meme relaxation qu en Java, et pour la meme raison : en C# un membre est prive PAR DEFAUT.
-# ANCREES EN DEBUT DE LIGNE : sans cela, `public` devenu facultatif, un `new Rectangle(3, 4)`
-# au milieu d une expression serait pris pour une declaration de constructeur.
-CS_CTOR_TPL = (r"(?:^|[{};])[ \t]*" + CS_ATTRS.replace("%", "%%")
-               + r"(?:(?:public|internal|protected|private|static|extern)\s+){0,8}"
-               r"%s\s*\(([^()]*)\)")
-CS_INSTANCE = re.compile(
-    r"(?:^|[{};])[ \t]*" + CS_ATTRS + r"(?!(?:" + CS_MODS + r"\s+){0,8}static\s)(?:" + CS_MODS + r"\s+){0,8}"
-    r"(int|long|double|bool|string)\s+(\w+)\s*\(([^()]*)\)", re.M)
-
-
-def cs_object_api(source, klass):
-    """API OBJET d'une classe C# → ([constructeurs], [méthodes d'instance]). PURE (testée).
-
-    Lue à la REGEX comme le reste du chemin C# : le prof n'a rien à déclarer, et une signature
-    hors types marshalables est simplement écartée (le harnais qui l'appelle ne compilera pas)."""
-    param_types_of = _cs_param_types   # le MEME lecteur que les statiques
-
-    # Borne des paramètres par défaut (with_default_arities) vérifiée sur les constructeurs de
-    # TOUTES les classes, pas de la seule `klass` : celle-ci dépend du harnais (cs_student_class),
-    # et un refus limité aux cas dont le harnais nomme la classe fautive pouvait tomber sur les
-    # canaris seuls — « falsification probable » à côté d'un cas réel vert.
-    for ident, params in CS_CTOR_ANY.findall(source or ""):
-        if param_types_of(params) is not None:
-            check_default_count(ident, trailing_defaults(params))
-    ctors = []
-    # re.M est INDISPENSABLE : le gabarit est ancre en debut de LIGNE (sans quoi un
-    # `new Rectangle(3, 4)` passerait pour une declaration), et sans ce drapeau `^` ne
-    # vaudrait que pour le debut du fichier — aucun constructeur ne serait trouve.
-    ctor_entries = []
-    for params in re.findall(CS_CTOR_TPL % re.escape(klass), source or "", re.M):
-        types = param_types_of(params)
-        if types is not None:
-            ctor_entries.append((None, klass, types, trailing_defaults(params)))
-    # Une SEULE fois par liste de types : le gabarit lit aussi le constructeur STATIQUE
-    # (`static Compteur()`), qui doublait `public Compteur()` — deux constructeurs sans
-    # parametre dans le bouchon, que mcs refusait (CS0111) sur une reponse juste.
-    for _r, _n, types in with_default_arities(ctor_entries):
-        if types not in ctors:
-            ctors.append(types)
-    # AUCUN constructeur declare : C# fournit le constructeur par defaut, comme Java.
-    # Seulement pour une classe DECLAREE dans le code soumis.
-    declares = re.findall(CS_CTOR_TPL % re.escape(klass), source or "", re.M)
-    if not declares and re.search(r"\b(?:class|struct)\s+%s\b" % re.escape(klass), source or ""):
-        ctors = [[]]
-    # Une STRUCTURE garde son constructeur sans paramètre même si elle en déclare d'autres :
-    # `new Point()` compile chez l'étudiant, il doit compiler dans le noteur. Le serveur le
-    # construit par Activator (GetConstructors ne le rend pas).
-    if klass in _cs_struct_names(source or "") and [] not in ctors:
-        ctors.append([])
-    method_list = [(ret, ident, list(types))
-                   for ret, ident, types in _cs_members_with_inherited(source or "").get(klass, [])]
-    return ctors, dedupe_signatures(method_list)
-
-
-def cs_relayed_params(source):
-    """(paramètres, entrées) des constructeurs (arités réduites comprises) et des méthodes
-    d'instance (héritées comprises) de TOUTES les classes du code soumis. FONCTION PURE (testée).
-
-    Le noteur ne relaie que la classe que vise le harnais, mais compter celle-là seule ferait
-    dépendre le refus du harnais : les canaris (harnais muet) seraient jugés sur une autre classe
-    que les cas réels. Compter toutes les classes majore l'API relayée, pour tous les cas."""
-    src_text = source or ""
-    members = [m for methods in _cs_members_with_inherited(src_text).values() for m in methods]
-    total, entries = sum(len(m[2]) for m in members), len(members)
-    for ident, params in CS_CTOR_ANY.findall(src_text):
-        types = _cs_param_types(params)
-        if types is not None:
-            arities = with_default_arities([(None, ident, types, trailing_defaults(params))])
-            total += sum(len(t) for _r, _n, t in arities)
-            entries += len(arities)
-    return total, entries
-
-
-# `class Carre : Forme, IComparable` : la PREMIERE base est la classe mère quand c'en est une.
-CS_BASE = re.compile(r"\b(?:class|struct)\s+(?!where\b)(\w+)\s*(?:<[^<>{};]*>)?\s*:\s*([\w.]+)")
-
-
-@functools.lru_cache(maxsize=8)
-def _cs_members_with_inherited(src_text):
-    """Comme _cs_instance_members, plus les méthodes HÉRITÉES d'une classe du même texte.
-    Mémoïsé ; ne pas modifier le résultat.
-
-    Le bouchon ne portait que les méthodes déclarées : `new Carre(3).Aire()` avec un `Aire()`
-    hérité de `Forme` ne compilait pas (CS1061), et l'étudiant qui hérite recevait 0. Le serveur
-    les trouve déjà (GetMethods sans DeclaredOnly)."""
-    own = _cs_instance_members(src_text)
-    classes = set(CS_CLASS.findall(src_text))
-    parents = {}
-    for child, base in CS_BASE.findall(src_text):
-        base = base.split(".")[-1]
-        if base in classes and child not in parents:
-            parents[child] = base
-    apis = {name: ((), methods) for name, methods in own.items()}
-    for name in classes:
-        apis.setdefault(name, ((), []))
-    merged = inherit_instance_methods(apis, parents)
-    return {name: methods for name, methods in merged.items() if methods}
-
-
-# `struct` comme `class` : une question POO écrite en structure (`public struct Rectangle`)
-# n'était pas proxifiée — pas de bouchon, CS0246 « le harnais ne compile pas » sur une
-# réponse juste, alors que la même chose en `class` réussissait (revue #246). Le mot-clé
-# `where` est écarté : `where T : class where U : …` (contrainte générique) faisait sinon
-# une classe nommée `where`.
-CS_CLASS = re.compile(r"\b(?:class|struct)\s+(?!where\b)(\w+)")
-CS_STRUCT = re.compile(r"\bstruct\s+(?!where\b)(\w+)")
-
-
-@functools.lru_cache(maxsize=8)
-def _cs_struct_names(src_text):
-    """Noms des structures (`struct`) du texte, mémoïsé. Une structure a TOUJOURS un
-    constructeur sans paramètre (mise à zéro), même quand elle en déclare d'autres."""
-    return frozenset(CS_STRUCT.findall(src_text))
-
-
-def _cs_instance_members(src_text):
-    """Methodes d'instance de CHAQUE classe du texte (cf. _cs_direct_members). Memoise."""
-    return _cs_direct_members(src_text, False)
-
-
-def cs_class_signatures(source, klass):
-    """Méthodes STATIQUES déclarées DIRECTEMENT dans `klass` → [(retour, nom, [types])]. PURE
-    (testée).
-
-    La mise à plat des statiques (cs_signatures) garde la première signature vue dans l'ordre
-    du texte : une classe d'aide écrite AVANT la principale avec `static string F(int)` donnait
-    son type de retour au bouchon de `Solution.F(int)` — CS0019, 0 sur une réponse juste (revue
-    #246). Le serveur cherche la principale d'abord : le bouchon la lit d'abord aussi."""
-    return list(_cs_direct_members(source or "", True).get(klass, []))
-
-
-@functools.lru_cache(maxsize=16)
-def _cs_direct_members(src_text, static):
-    """Methodes d'instance (ou STATIQUES si `static`) de CHAQUE classe du texte → {classe: [(retour, nom, [types])]}.
-    Memoise (le meme texte est relu a chaque cas) ; ne pas modifier le resultat.
-
-    Membre DIRECT de sa classe seulement : une autre classe du fichier (Carre a cote de
-    Rectangle) ou une classe imbriquee donnaient des bouchons en double, que mcs refusait
-    (CS0111) — une reponse juste notee 0.
-
-    En UNE passe : chaque methode est lue une fois, puis rattachee a la classe dont le corps
-    la contient, par l'accolade ouvrante de son bloc (dichotomie sur les accolades de sa
-    profondeur). Relire le corps de chaque classe coutait le produit des deux : 6 000 classes
-    vides prenaient 50 s par cas, et des classes homonymes imbriquees autant, dans le
-    superviseur et hors de tout delai."""
-    depths = _closings(src_text)[0]
-    # Accolade ouvrante du corps de chaque classe → son nom. Prochaine accolade et prochain
-    # point-virgule sont gardes d'un en-tete au suivant, au lieu d'etre recherches a chacun.
-    owner = {}
-    begin = semicolon = -1
-    for header in CS_CLASS.finditer(src_text):
-        if begin < header.end():
-            begin = src_text.find("{", header.end())
-            if begin < 0:
-                break            # plus aucune accolade : aucune des suivantes n'a de corps
-        if semicolon < header.end():
-            semicolon = src_text.find(";", header.end())
-            if semicolon < 0:
-                semicolon = len(src_text)
-        # `class Rect;` (declaration anticipee) : l'accolade trouvee appartient a la suite.
-        if semicolon > begin:
-            owner[begin] = header.group(1)
-    members = {}
-    if not owner:
-        return members
-    openings = {}
-    for i, c in enumerate(src_text):
-        if c == "{":
-            openings.setdefault(depths[i], []).append(i)
-    for m in (CS_METHOD if static else CS_INSTANCE).finditer(src_text):
-        at_level = openings.get(depths[m.start(2)] - 1, [])
-        k = bisect.bisect_left(at_level, m.start(2))
-        klass = owner.get(at_level[k - 1]) if k else None
-        if klass is None or m.group(2) == "Main":
-            continue
-        types = _cs_param_types(m.group(3))
-        if types is not None:
-            members.setdefault(klass, []).append(
-                (m.group(1), m.group(2), types, trailing_defaults(m.group(3))))
-    return {klass: with_default_arities(found) for klass, found in members.items()}
+def cs_server_source():
+    """Serveur RPC C# (cf. CS_SERVER_SOURCE). PURE (testée)."""
+    return CS_SERVER_SOURCE
 
 
 def _digit_separator(src_text, i, token_start):
@@ -9791,67 +10880,6 @@ def cs_strip_comments(src_text):
     return "".join(res)
 
 
-CS_TOKENS = re.compile(r"[{};]|\b(?:class|struct)\s+(?!where\b)(\w+)(\s*<)?")
-
-
-@functools.lru_cache(maxsize=8)
-def _cs_top_level_structs(source):
-    """Structures (`struct`) de PREMIER NIVEAU (enfermées seulement dans des `namespace`),
-    même balayage que _cs_top_level_classes. FONCTION PURE (testée) : une `struct Point`
-    imbriquée dans une autre classe ne fait pas de la classe `Point` de premier niveau une
-    structure."""
-    src_text = source or ""
-    found, stack, segment = set(), [], 0
-    for m in CS_TOKENS.finditer(src_text):
-        if m.group(1):
-            if all(stack) and m.group(0).startswith("struct"):
-                found.add(m.group(1))
-            continue
-        if m.group(0) == "{":
-            stack.append(bool(re.match(r"\s*namespace\s+[\w.]+\s*$", src_text[segment:m.start()])))
-        elif m.group(0) == "}" and stack:
-            stack.pop()
-        segment = m.end()
-    return frozenset(found)
-def cs_top_level_classes(source):
-    """Classes de PREMIER NIVEAU du code soumis, dans l'ordre, sans doublon. PURE (testee).
-
-    Une COPIE de la liste mémoïsée (_cs_top_level_classes) : appelée quatre fois par cas sur le
-    même texte, elle le reparcourait à chaque fois."""
-    return list(_cs_top_level_classes(source or ""))
-
-
-@functools.lru_cache(maxsize=8)
-def _cs_top_level_classes(source):
-    """Cf. cs_top_level_classes ; tuple mémoïsé, à ne pas modifier.
-
-    Premier niveau = enfermee seulement dans des `namespace`. Une classe IMBRIQUEE n'est pas
-    visible sous son nom depuis le serveur (`typeof(Rect)` ne compilait pas), et le code
-    soumis ne compilait plus.
-
-    Une classe GENERIQUE (`Pile<T>`) est ecartee : `typeof(Pile)` ne compile pas (CS0305) et
-    faisait echouer TOUT le serveur, donc tous les cas d'une reponse juste. Ses membres ne
-    sont de toute facon pas appelables par le fil (type ouvert)."""
-    src_text = source or ""
-    # Déduplication par ENSEMBLE : `not in` sur la liste coûtait le produit des deux — ~7 600
-    # classes vides en 100 Ko tenaient le choix de la classe 2,8 s par cas, hors délai.
-    idents, seen, stack, segment = [], set(), [], 0
-    for m in CS_TOKENS.finditer(src_text):
-        if m.group(1):
-            if m.group(2):
-                continue
-            if all(stack) and m.group(1) not in seen:
-                seen.add(m.group(1))
-                idents.append(m.group(1))
-            continue
-        if m.group(0) == "{":
-            stack.append(bool(re.match(r"\s*namespace\s+[\w.]+\s*$", src_text[segment:m.start()])))
-        elif m.group(0) == "}" and stack:
-            stack.pop()
-        segment = m.end()
-    return tuple(idents)
-
-
 CS_NAMESPACE_SCAN = re.compile(r"\bnamespace\s+([\w.]+)\s*([{;])|[{}]")
 
 
@@ -9880,79 +10908,6 @@ def cs_namespaces(source):
         elif stack:
             stack.pop()
     return list(names)
-
-
-def cs_student_class(source, harness=""):
-    """Classe que le harnais appellera. PURE (testee).
-
-    La PREMIERE classe ne l'est pas forcement : une classe d'aide declaree avant Solution
-    recevait les bouchons, et `Solution.F()` du harnais ne compilait plus. On prend la premiere
-    classe de premier niveau que le harnais NOMME, sinon Solution, sinon la premiere."""
-    classes = cs_top_level_classes(source)
-    # Les MOTS du harnais, calculés une fois (cf. _cs_harness_words) : une expression par classe
-    # sur tout le harnais coûtait le produit des deux — 7,5 s par cas pour ~7 600 classes et un
-    # harnais de 10 Ko. Même résultat que `\bNom\b` : un nom de classe est un mot entier.
-    words = _cs_harness_words(harness or "")
-    for ident in classes:
-        if ident in words:
-            return ident
-    if "Solution" in classes:
-        return "Solution"
-    return classes[0] if classes else "Solution"
-
-
-@functools.lru_cache(maxsize=4)
-def _cs_harness_words(harness):
-    """Mots du CODE d'un harnais C# (identifiants entiers), commentaires et littéraux blanchis.
-    Mémoïsé."""
-    return frozenset(re.findall(r"\w+", cs_strip_comments(harness)))
-
-
-def cs_has_object_api(source):
-    """Une classe de PREMIER NIVEAU offre-t-elle un constructeur et une méthode d'instance ?
-    PURE (testée). Indépendant du harnais, pour que canaris et cas réels soient refusés ou
-    acceptés ensemble."""
-    return bool(cs_object_classes(source))
-
-
-# Constructeur de N'IMPORTE quelle classe : le gabarit de cs_object_api, le nom capturé.
-CS_CTOR_ANY = re.compile(CS_CTOR_TPL % r"(\w+)", re.M)
-
-
-def cs_object_classes(source):
-    """Classes de premier niveau qui offrent un constructeur ET une méthode d'instance, au sens
-    de cs_object_api. FONCTION PURE (testée).
-
-    Sans appeler cs_object_api pour chaque classe, qui relisait tout le texte à chaque fois
-    (cf. _cs_instance_members) : les constructeurs sont lus en une passe et rattachés par
-    leur nom, les méthodes viennent de la passe mémoïsée."""
-    src_text = source or ""
-    top_level = cs_top_level_classes(src_text)
-    if not top_level:
-        return []
-    wanted = set(top_level)
-    # Aucun constructeur déclaré vaut le constructeur par défaut ; sinon il en faut un aux
-    # types transportables.
-    declared, usable = set(), set()
-    for ident, params in CS_CTOR_ANY.findall(src_text):
-        if ident in wanted:
-            declared.add(ident)
-            if _cs_param_types(params) is not None:
-                usable.add(ident)
-    members = _cs_members_with_inherited(src_text)
-    structs = _cs_struct_names(src_text)
-    return [n for n in top_level
-            if (n in usable or n not in declared or n in structs) and members.get(n)]
-
-
-def cs_student_classes(source, harness=""):
-    """Classes de PREMIER NIVEAU, la principale d'abord. PURE (testee).
-
-    Le serveur doit chercher une statique dans le même périmètre que l'extraction
-    (`cs_signatures`, toute la source) et que le bouchon, qui aplatit ces statiques dans la
-    classe principale."""
-    main_class = cs_student_class(source, harness)
-    return [main_class] + [n for n in cs_top_level_classes(source) if n != main_class]
 
 
 def grader_uid():
@@ -10219,7 +11174,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                                        for s in shapes],
                          extra=sum(len(m[2]) for s in shapes for m in s.get("statics") or ()),
                          extra_entries=sum(len(s.get("statics") or ()) for s in shapes))
-    if code != 0 or not (method_list or any(s.get("ctors") or s.get("methods") or s.get("statics")
+    # Un constructeur SEUL (le constructeur implicite d'une classe sans méthode) n'expose rien
+    # que le harnais puisse comparer : pas une API.
+    if code != 0 or not (method_list or any(s.get("methods") or s.get("statics")
                                             for s in shapes)):
         return None, ("Aucune méthode statique ni objet exploitable dans la classe "
                       + klass + " (types acceptés : int, long, double, boolean, String, "
@@ -10324,15 +11281,17 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     """Notation NON FALSIFIABLE d'un cas C# : harnais booléen, deux assemblages, deux UID.
 
     mono autorise l'appel natif et la réflexion — c'est exactement pourquoi le noteur est
-    AILLEURS : il n'y a plus rien à détourner ni à inspecter dans le processus de l'étudiant."""
+    AILLEURS : il n'y a plus rien à détourner ni à inspecter dans le processus de l'étudiant.
+    L'API vient de l'assemblage COMPILÉ du code soumis (inventaire par réflexion, cf.
+    cs_api_model), comme celle de Java vient de javap : le code de départ n'y sert plus."""
     src = os.path.join(case_dir, "src")
     student_source = ""
     for ident in sorted(os.listdir(src)):
         if ident == "solution.cs":
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
-    # Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son échec est un 0, tout échec
-    # après lui va à l'enseignant.
+    # 1. Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son échec est un 0, tout échec
+    #    après lui va à l'enseignant.
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     alone_src = os.path.join(build_area, "seul.cs")
@@ -10348,116 +11307,87 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
         return None, (STUDENT_BUILD_ERROR + " :\n"
                       + (read_capped(os.path.join(case_dir, "seul.err"))
                          or read_capped(os.path.join(case_dir, "seul.out")))[:1500])
-    # L extraction lit la source DEPOUILLEE (commentaires et chaines blanchis) : un `class X`
-    # ou une methode en commentaire leurrait le choix de la classe principale, la liste des
-    # typeof du serveur et les bouchons. Le fichier depose, lui, reste l original.
-    # Le SERVEUR cible toujours les classes du code soumis (typeof, réflexion) ; les BOUCHONS
-    # suivent l'API de l'énoncé, ou celle du code soumis à défaut (run_with_api_sources).
-    student_extraction = cs_canonical_types(cs_strip_comments(student_source))
-    start_extraction = (cs_canonical_types(cs_strip_comments(START_CODE))
-                        if START_CODE.strip() else None)
-    return run_with_api_sources(lambda from_start: csharp_rpc_attempt(
-        case_dir, env, timeout_s, case_index, student_source, student_extraction,
-        start_extraction if from_start else student_extraction, start_extraction),
-        case_dir)
-
-
-def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
-                       extraction, start_extraction=None):
-    """run_csharp_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, dépouillé).
-    `start_extraction` : l'énoncé dépouillé (None sans énoncé), comparé à CHAQUE tentative."""
-    method_list = cs_signatures(extraction)
-    # Sur TOUTES les classes, avant de choisir celle que vise le harnais (cf. cs_relayed_params).
-    relayed, entries = cs_relayed_params(extraction)
-    check_relayed_params(method_list, extra=relayed, extra_entries=entries)
-    harness = harness_rpc_body(case_dir) or ""
-    klass = cs_student_class(extraction, harness)
-    # Classe de l'énoncé soumise en `struct` (ou l'inverse) : le bouchon est toujours une classe
-    # et le serveur modifie la structure emballée en place, donc `var b = a;` partageait l'objet
-    # — une réponse fausse (valeur au lieu de référence) réussissait. API différente : à revoir.
-    # Comparé à l'ÉNONCÉ à chaque tentative : la seconde (API du code soumis) contournait sinon
-    # la garde, et le bouchon classe revenait devant la structure (revue #246).
-    reference = start_extraction if start_extraction is not None else extraction
-    # Premier niveau seulement, des deux côtés : une `struct Point` imbriquée ailleurs ne change
-    # pas la nature de la classe `Point` visée.
-    student_structs = _cs_top_level_structs(student_extraction)
-    if klass and (klass in student_structs or CS_VALUE_EQUALITY.search(student_extraction)):
-        EXIT_STATE.verify_pass = True
-    if (klass and reference != student_extraction
-            and klass in cs_top_level_classes(reference)
-            and (klass in _cs_top_level_structs(reference)) != (klass in student_structs)):
-        return None, api_mismatch_message(
-            "« %s » est une classe dans l'énoncé et une structure dans le code soumis (ou "
-            "l'inverse) : sémantique de référence différente" % klass)
-    ctors, instance = cs_object_api(extraction, klass)
-    # Statiques de la classe PRINCIPALE d'abord (cf. cs_class_signatures) : même ordre que la
-    # recherche du serveur (MooditCibles.TOUTES). Même ensemble de signatures, donc rien ne
-    # change au contrôle de l'API relayée fait plus haut.
-    method_list = dedupe_signatures(cs_class_signatures(extraction, klass) + method_list)
-    # Une question POO n'a AUCUNE méthode statique : son API, c'est le constructeur et les
-    # méthodes d'instance. Exiger une statique refusait ces questions (dont celles de la démo).
-    # Le contrôle porte sur le CODE SOUMIS SEUL, jamais sur la classe que le harnais désigne :
-    # le harnais d'un canari ne nomme aucune classe, donc le canari visait `Solution` (souvent
-    # un simple Main) et était refusé, alors que le vrai cas visant `Rectangle` passait —
-    # « falsification probable » sur une réponse juste. Même critère pour tous les cas.
-    if not (method_list or cs_has_object_api(extraction)):
-        return None, ("Aucune méthode exploitable dans l'API (code de départ de l'énoncé, ou "
-                      "code soumis) : ni méthode statique, ni constructeur avec méthode "
-                      "d'instance (types acceptés : int, long, double, bool, string).")
     harness = harness_rpc_body(case_dir) or ""
 
-    lock_src_dir(case_dir)
-    build_area = student_build_dir(case_dir)
+    # 2. Le SERVEUR (code soumis + aiguillage par réflexion), compilé sous l'UID étudiant, dans
+    #    son chantier : il ne nomme aucun type soumis, il ne dépend donc d'aucune extraction.
     student_src = os.path.join(build_area, "serveur.cs")
-    private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
-    grader_src = os.path.join(private, "noteur.cs")
     student_copy = os.path.join(build_area, "solution_etu.cs")
     with open(student_copy, "w", encoding="utf-8") as f:
         f.write(student_source)
     with open(student_src, "w", encoding="utf-8") as f:
-        f.write(cs_server_source(cs_student_classes(student_extraction, harness),
-                                 cs_namespaces(student_extraction)))
+        f.write(cs_server_source())
     for fpath in (student_copy, student_src):
         set_owner_mode(fpath, STUDENT_UID, STUDENT_GID, 0o600)
-    write_private(grader_src, cs_grader_source(method_list, harness, TOKENS.get(case_index) or "",
-                                           klass, ctors, instance))
     student_bin = os.path.join(build_area, "etu.exe")
+    outputs = (os.path.join(case_dir, "cc.out"), os.path.join(case_dir, "cc.err"))
+    code, expired = compile_student(
+        ["mcs", "-main:MooditSrv.MooditServer", "-out:" + student_bin, student_src, student_copy],
+        build_area, student_build_env(build_area), case_dir, [student_src, student_copy], *outputs,
+        student_bin)
+    if expired or code != 0:
+        stderr_text = read_capped(outputs[1]) or read_capped(outputs[0])
+        # Le code soumis compile seul : c'est le serveur généré qui ne compile pas. Expirée :
+        # même traitement qu'un code soumis trop long à l'exécution (timed_out, execute_case),
+        # PAS « interrompu » — cette compilation contient le code soumis, qui peut la faire
+        # durer (compilé seul juste sous le délai) : une interruption sans note lui offrirait
+        # des essais gratuits (cf. platform_aborted).
+        if expired:
+            return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
+        return None, api_mismatch_message(stderr_text)
+
+    # 3. INVENTAIRE de l'API (`--api`), sous l'UID étudiant : métadonnées seules — aucun
+    #    constructeur statique, aucune valeur de champ, aucun attribut du code soumis ne
+    #    s'exécute. Sa sortie est néanmoins écrite par ce processus : cs_api_model valide tout.
+    api_out = os.path.join(case_dir, "api.out")
+    code, expired = run_proc(["mono", student_bin, "--api"], build_area,
+                             student_build_env(build_area), LIST_TIMEOUT_S, api_out,
+                             os.path.join(case_dir, "api.err"), preexec_student_compile)
+    # Expiré ou TUÉ par un signal (OOM) : outil de la plateforme, non provocable (métadonnées
+    # d'au plus 100 Ko de code) — interrompu, comme un javap qui n'aboutit pas.
+    if expired or (code is not None and code < 0):
+        return None, cs_inventory_aborted_message()
+    if code != 0:
+        return None, api_mismatch_message("inventaire de l'API par réflexion impossible :\n"
+                                          + read_capped(os.path.join(case_dir, "api.err")))
+    model = cs_api_model(read_capped(api_out, JAVAP_CAP))
+    # API FINALE, toutes classes, implémentations d'interfaces recopiées comprises, avant toute
+    # génération et sans regarder le harnais.
+    entries, params = cs_model_size(model)
+    check_relayed_params(extra=params, extra_entries=entries)
+    # Une question POO n'a AUCUNE méthode statique : son API, c'est le constructeur et les
+    # méthodes d'instance. Le contrôle porte sur le CODE SOUMIS SEUL, jamais sur ce que le
+    # harnais désigne : même critère pour canaris et cas réels.
+    if not cs_model_has_api(model):
+        return None, ("Aucune méthode exploitable dans le code soumis : ni méthode, ni "
+                      "constructeur, ni propriété aux types transportables (nombres, booléens, "
+                      "caractères, chaînes, objets et structures du code soumis).")
+
+    # 4. Le NOTEUR : bouchons de tout le code soumis + harnais + nonce, dans son dossier privé.
+    private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
+    grader_src = os.path.join(private, "noteur.cs")
+    write_private(grader_src, cs_grader_source(harness, TOKENS.get(case_index) or "", model))
     grader_bin = os.path.join(private, "noteur.exe")
-    # C# n'a pas d'inclusion textuelle a la compilation, mais le serveur est compile AVEC le
-    # code soumis : meme regime que les autres — sous l'UID etudiant, dans son chantier.
-    for cmd, label, cwd_c, env_c, preexec_c in (
-            (["mcs", "-main:MooditSrv.MooditServer", "-out:" + student_bin, student_src, student_copy],
-             "code soumis", build_area, student_build_env(build_area), None),
-            (["mcs", "-main:MooditGrader", "-out:" + grader_bin, grader_src],
-             "harnais", private, grader_build_env(case_dir, env), preexec_compile)):
-        # Sorties de la compilation du NOTEUR dans son dossier privé : leur taille dépend du
-        # harnais (avertissements), et le cwd du code soumis les montrait.
-        out_dir = case_dir if label == "code soumis" else private
-        outputs = (os.path.join(out_dir, "cc.out"), os.path.join(out_dir, "cc.err"))
-        if label == "harnais":
-            require_box_room()  # la compilation soumise a pu remplir /box
-        if label == "code soumis":
-            code, expired = compile_student(cmd, cwd_c, env_c, case_dir,
-                                            [student_src, student_copy], *outputs, student_bin)
-        else:
-            code, expired = run_proc(cmd, cwd_c, env_c, COMPILE_TIMEOUT_S, *outputs, preexec_c)
-        if expired or code != 0:
-            stderr_text = (read_capped(outputs[1]) or read_capped(outputs[0]))
-            if label == "harnais":
-                return None, grader_build_failure(expired, code, "contre le code soumis",
-                                                  stderr_text)
-            # Le code soumis compile seul : c'est le serveur généré qui ne compile pas.
-            # Expirée : même traitement qu'un code soumis trop long à l'exécution (timed_out,
-            # execute_case), PAS « interrompu » — cette compilation contient le code soumis, qui
-            # peut la faire durer (compilé seul juste sous le délai) : une interruption sans
-            # note lui offrirait des essais gratuits (cf. platform_aborted).
-            if expired:
-                return None, STUDENT_BUILD_ERROR + " :\n" + stderr_text[:1500]
-            return None, api_mismatch_message(stderr_text)
+    require_box_room()  # la compilation soumise a pu remplir /box
+    outputs = (os.path.join(private, "cc.out"), os.path.join(private, "cc.err"))
+    code, expired = run_proc(["mcs", "-main:MooditGrader", "-out:" + grader_bin, grader_src],
+                             private, grader_build_env(case_dir, env), COMPILE_TIMEOUT_S, *outputs,
+                             preexec_compile)
+    if expired or code != 0:
+        return None, grader_build_failure(expired, code, "contre la signature du code soumis",
+                                          read_capped(outputs[1]) or read_capped(outputs[0]))
     set_owner_mode(student_copy, STUDENT_UID, STUDENT_GID, 0o600)   # dans SON chantier
     return finish_rpc_pair(case_dir, env, timeout_s, case_index,
                            grader_src, grader_bin, student_src, student_bin,
                            grader_cmd=["mono", grader_bin], student_cmd=["mono", student_bin])
+
+
+def cs_inventory_aborted_message():
+    """Message d'un inventaire C# (`--api`) expiré ou tué : commence par TOOL_ABORTED, pour que le
+    cas soit INTERROMPU (cf. platform_aborted) et non noté. FONCTION PURE (testée)."""
+    return (TOOL_ABORTED + " : l'inventaire de l'API du code soumis (réflexion) a dépassé "
+            + str(LIST_TIMEOUT_S) + " s ou a été arrêté (machine de correction chargée). Le "
+            "code soumis n'est pas en cause : la correction est à rejouer.")
 
 
 def run_rust_rpc(case_dir, env, timeout_s, case_index):

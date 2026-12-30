@@ -4409,4 +4409,68 @@ class RpcGradingIntegrationTest {
         assertThat(wrong.passed()).isFalse();
         assertThat(wrong.detail()).doesNotStartWith(REVIEW);
     }
+
+    // C# : la même POO, plus les structures en vraie sémantique de valeur (le bouchon porte
+    // l'état sérialisé : `var b = a;` copie), opérateurs, propriétés et génériques réifiés.
+    private static final String CS_POO = """
+            using System;
+            using System.Collections.Generic;
+            public interface IForme { double Aire(); }
+            public abstract class Base : IForme, IComparable<Base> {
+                public abstract double Aire();
+                public virtual string Nom() { return "forme"; }
+                public int CompareTo(Base o) { return Aire().CompareTo(o.Aire()); }
+            }
+            public class Carre : Base {
+                public int C { get; private set; }
+                public Carre(int c) { C = c; }
+                public override double Aire() { return C * C; }
+                public override bool Equals(object o) { return o is Carre k && k.C == C; }
+                public override int GetHashCode() { return C; }
+            }
+            public class Cercle : Base {
+                private readonly int r;
+                public Cercle(int r) { this.r = r; }
+                public override double Aire() { return 3 * r * r; }
+                public override string Nom() { return "cercle"; }
+            }
+            public class Pile<T> {
+                private readonly List<T> e = new List<T>();
+                public void Empiler(T x) { e.Add(x); }
+                public T Depiler() { T x = e[e.Count - 1]; e.RemoveAt(e.Count - 1); return x; }
+                public int Taille => e.Count;
+            }
+            public struct Vec {
+                public int X, Y;
+                public Vec(int x, int y) { X = x; Y = y; }
+                public void Doubler() { X *= 2; Y *= 2; }
+                public static Vec operator +(Vec a, Vec b) { return new Vec(a.X + b.X, a.Y + b.Y); }
+            }
+            public static class Solution {
+                public static IForme Fabrique(int c) { return c > 0 ? (IForme) new Carre(c) : new Cercle(-c); }
+                public static Base PlusGrand(Base a, Base b) { return a.CompareTo(b) >= 0 ? a : b; }
+                public static Vec Somme(Vec a, Vec b) { return a + b; }
+            }
+            """;
+
+    @Test
+    void csharp_polymorphism_generics_structs_and_equality_are_graded() {
+        for (String h : List.of(
+                "IForme f = new Carre(2); Base b = new Cercle(1); return f.Aire() + b.Aire() == 7 && b.Nom() == \"cercle\" && new Carre(1).Nom() == \"forme\";",
+                "IForme f = Solution.Fabrique(-1); return f is Cercle && f.Aire() == 3;",
+                "var a = new Carre(2); return Solution.PlusGrand(a, new Cercle(0)) == a && a.C == 2;",
+                "Carre a = new Carre(2), b = new Carre(2); return a.Equals(b) && !ReferenceEquals(a, b) && new System.Collections.Generic.HashSet<Carre> { a, b }.Count == 1;",
+                "var l = new System.Collections.Generic.List<Base> { new Carre(3), new Cercle(1) }; l.Sort(); return l[0] is Cercle;",
+                "var p = new Pile<int>(); p.Empiler(4); p.Empiler(5); return p.Depiler() == 5 && p.Taille == 1;",
+                "var p = new Pile<IForme>(); var c = new Carre(3); p.Empiler(c); return ReferenceEquals(p.Depiler(), c);",
+                "var a = new Vec(1, 2); var b = a; b.Doubler(); b.X += 1; return a.X == 1 && b.X == 3 && b.Y == 4;",
+                "var s = Solution.Somme(new Vec(1, 2), new Vec(3, 4)) + new Vec(1, 1); return s.X == 5 && s.Y == 7 && s.Equals(new Vec(5, 7));")) {
+            TestResult r = grade("C#", h, CS_POO);
+            assertThat(r.passed()).as(h + " → " + r.detail()).isTrue();
+        }
+        // Mauvaise réponse : le harnais a tourné et rendu faux (pas une relecture).
+        TestResult wrong = grade("C#", "var a = new Vec(1, 2); var b = a; b.Doubler(); return a.X == 2;", CS_POO);
+        assertThat(wrong.passed()).isFalse();
+        assertThat(wrong.detail()).doesNotStartWith(REVIEW);
+    }
 }

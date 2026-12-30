@@ -1131,21 +1131,13 @@ class SignatureFormsTest(unittest.TestCase):
         self.assertEqual(
             [("long", "s", ["int", "int", "int"]), ("long", "s", ["int", "int"]), ("long", "s", ["int"])],
             supervisor.with_default_arities([("long", "s", ["int", "int", "int"], 2)]))
-        # C# : statiques et méthodes d'instance.
-        cs = chr(10).join(["class Solution {",
-                           "    static int Somme(int n, int acc = 0) { return n == 0 ? acc : Somme(n - 1, acc + n); }",
-                           "    public int Echelle(int x, int k = 2) { return x * k; }",
-                           "}", ""])
-        self.assertEqual([("int", "Somme", ["int", "int"]), ("int", "Somme", ["int"])],
-                         supervisor.cs_signatures(cs))
-        _ctors, methods = supervisor.cs_object_api(cs, "Solution")
-        self.assertEqual([("int", "Echelle", ["int", "int"]), ("int", "Echelle", ["int"])], methods)
-        # Serveur C# : arité réduite acceptée seulement sur des paramètres optionnels, et
-        # surcharges essayées par nombre de paramètres croissant.
-        server = supervisor.cs_server_source(["Solution"])
-        self.assertIn("if (!attendus[i].IsOptional) { return false; }", server)
-        self.assertIn("donnes[i] = attendus[i].DefaultValue", server)
-        self.assertEqual(3, server.count("ParArite("))
+        # C# : une arité par paramètre optionnel de fin (lu par réflexion), la valeur par défaut
+        # complétée par le serveur, celle du code soumis.
+        opt = [("int", False), ("int", True), ("int", True)]
+        self.assertEqual([3, 2, 1], supervisor.cs_arities(opt))
+        self.assertEqual([2], supervisor.cs_arities([("int", True), ("int", False)]))
+        server = supervisor.cs_server_source()
+        self.assertIn("donnes[i] = i >= fournis ? attendus[i].DefaultValue", server)
 
     def test_cpp_reference_parameters(self):
         self.assertEqual(["int", "double"], supervisor._c_param_types("const int& x, const double &y"))
@@ -1431,15 +1423,6 @@ class InheritanceTest(unittest.TestCase):
         self.assertIsNone(extends("class B<T extends Base2> {\n}\n"))
         self.assertEqual("<T extends Base2>", supervisor.java_header(
             "class B<T extends Base2> {\n}\n")["tparams"])
-
-    def test_csharp_inherited_methods(self):
-        src = ("class Forme { protected int c; public Forme(int c) { this.c = c; }"
-               " public int Aire() { return c * c; } }\n"
-               "class Carre : Forme, System.IComparable { public Carre(int c) : base(c) {}"
-               " public int CompareTo(object o) { return 0; } }\n")
-        _ctors, methods = supervisor.cs_object_api(src, "Carre")
-        self.assertIn(("int", "Aire", []), methods)
-        self.assertIn("Carre", supervisor.cs_object_classes(src))
 
     def test_cpp_inherited_methods_public_base_only(self):
         src = ("class Forme { public: Forme(int c) : c(c) {} int aire() { return c * c; }"
@@ -1844,20 +1827,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertIn("moodit_dehexe(args.next()", server)
         self.assertIn("moodit_hexe(&crate::copie(a0))", server)
 
-    def test_csharp_string_and_culture(self):
-        self.assertIn("MooditRpc.Hexe(a0)", supervisor.cs_send_args(["string"]))
-        self.assertIn("CultureInfo.InvariantCulture", supervisor.cs_send_args(["double"]))
-        self.assertEqual(supervisor.CS_READ["string"], "MooditRpc.Dehexe(v)")
-
-    def test_csharp_no_handle_constructor(self):
-        # Il collisionnait avec un constructeur du code soumis prenant un seul int, et C#
-        # n'autorise pas la surcharge par accessibilité : le noteur ne compilait plus.
-        source = supervisor.cs_grader_source([], "return true;", "N", "Compteur",
-                                             ctors=[["int"]],
-                                             instance=[("int", "Plus", ["int"])])
-        self.assertNotIn("private Compteur(int h)", source)
-        self.assertIn("public Compteur(int a0)", source)
-
     def test_rust_captured_string_field_sent_as_hex(self):
         obj_list = [("Personne", [], [("String", "carte", [])])]
         field_list = {"Personne": [("nom", "String"), ("age", "i32")]}
@@ -1943,11 +1912,12 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         # Le format « G » par défaut n'est pas garanti exact. Et c'est « G17 », pas « R » : la
         # documentation .NET déconseille R pour l'aller-retour d'un double, et le runner tourne
         # sur mono, le runtime le plus ancien du parc.
-        self.assertIn('a0.ToString("G17"', supervisor.cs_send_args(["double"]))
-        self.assertIn('+ "|" + MooditRpc.Hexe(a0)', supervisor.cs_send_args(["string"]))
-        server = supervisor.cs_server_source(["Solution"])
-        self.assertIn('ToString("G17"', server)
-        self.assertIn('ToString("G9"', server)
+        grader = supervisor.cs_grader_source("return true;", "N")
+        self.assertIn('if (v is double) { return "d" + ((double) v).ToString("G17", INV); }', grader)
+        self.assertIn('if (v is float) { return "f" + ((float) v).ToString("G9", INV); }', grader)
+        server = supervisor.cs_server_source()
+        self.assertIn('return "d" + ((double) v).ToString("G17", INV);', server)
+        self.assertIn('return "f" + ((float) v).ToString("G9", INV);', server)
 
     def test_rust_associated_or_nested_function_is_not_free(self):
         # Une `fn` indentée vit dans un `impl` ou dans une autre fonction : l'aiguillage généré
@@ -2035,7 +2005,7 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         ("rust", lambda: supervisor.rust_server_source([("i32", "f", [])], "fn f() {}")),
         ("rust objets", lambda: supervisor.rust_server_source(
             [], "struct R { c: i32 }", [("R", [], [("i32", "m", [])])], {"R": [("c", "i32")]})),
-        ("csharp", lambda: supervisor.cs_server_source(["Solution"])),
+        ("csharp", lambda: supervisor.cs_server_source()),
         ("c", lambda: supervisor.c_server_source([("int", "f", [])], "int f(void){return 1;}")),
         ("cpp", lambda: supervisor.c_server_source(
             [("int", "f", [])], "int f(void){return 1;}", cpp=True)),
@@ -2223,24 +2193,6 @@ class VisibilityNotRequiredTest(unittest.TestCase):
              "  static int doubler(int);\n"
              "}\n")
 
-    def test_cs_static_without_modifier_is_extracted(self):
-        # Le cas nomme dans le message de commit : `static int Doubler(int n)` sans `public`.
-        code = ("class Solution {\n"
-                "    static int Doubler(int n) { return n * 2; }\n"
-                "}")
-        self.assertEqual(supervisor.cs_signatures(code), [("int", "Doubler", ["int"])])
-
-    def test_cs_object_api_without_modifier(self):
-        ctors, method_list = supervisor.cs_object_api(self.CS, "Rectangle")
-        # Le constructeur a visibilite de paquet est vu UNE fois : `new Rectangle(3, 4)`,
-        # au milieu d'une expression, ne doit pas passer pour une declaration. L'ancrage en
-        # debut de ligne est la pour ca — sans lui, la relaxation inventait un second
-        # constructeur, et le harnais du prof ne compilait plus.
-        self.assertEqual(ctors, [["int", "int"]])
-        self.assertEqual(sorted(n for _, n, _ in method_list), ["Aire", "Perimetre"])
-        # Une STATIQUE n'est pas une methode d'instance : elle appartient a l'autre chemin.
-        self.assertNotIn("Zero", [n for _, n, _ in method_list])
-
     def test_java_static_without_modifier_is_extracted(self):
         method_list, _, _, _ = supervisor.java_api_model(self.JAVAP, "Rectangle", "")
         self.assertEqual(method_list, [("int", "doubler", ["int"])])
@@ -2256,16 +2208,6 @@ class VisibilityNotRequiredTest(unittest.TestCase):
         # Un CHAMP (`int largeur;`) n'a pas de parenthese : il ne doit pas devenir une methode.
         self.assertNotIn("largeur", [n for _, n, _ in method_list])
         self.assertNotIn("doubler", [n for _, n, _ in method_list])
-
-    def test_cs_server_invokes_non_public_members(self):
-        # L'ECART extraction/serveur, verifie sur le texte genere : les TROIS resolutions du
-        # serveur C# (statique, constructeur, methode d'instance) doivent accepter
-        # NonPublic. Sinon le bouchon est genere, le noteur compile, puis l'appel echoue a
-        # l'execution : une reponse JUSTE notee 0, avec un diagnostic qui accuse le code
-        # de l'etudiant.
-        server = supervisor.cs_server_source(["Solution"])
-        self.assertEqual(server.count("BindingFlags.NonPublic"), 3)
-
 
 class InsignificantModifiersTest(unittest.TestCase):
     """`final`, `synchronized`, `override`, `protected internal` : du code LEGAL.
@@ -2299,52 +2241,6 @@ class InsignificantModifiersTest(unittest.TestCase):
         # appeler une poignee qui n'existe pas.
         self.assertNotIn("zero", [n for _, n, _ in method_list])
 
-    def test_cs_static_with_two_word_modifier(self):
-        code = ("class Solution {\n"
-                "    protected internal static int Mix(int a) { return a; }\n"
-                "    static extern int Ext(int a);\n"
-                "}\n")
-        self.assertEqual(sorted(n for _, n, _ in supervisor.cs_signatures(code)),
-                         ["Ext", "Mix"])
-
-    def test_cs_instance_with_override(self):
-        code = ("class Rectangle {\n"
-                "    public override int Aire() { return 12; }\n"
-                "    private protected int Secret() { return 1; }\n"
-                "    public static int Zero() { return 0; }\n"
-                "}\n")
-        _, method_list = supervisor.cs_object_api(code, "Rectangle")
-        self.assertEqual(sorted(n for _, n, _ in method_list), ["Aire", "Secret"])
-        self.assertNotIn("Zero", [n for _, n, _ in method_list])
-
-    def test_class_written_on_one_line(self):
-        # La forme la plus compacte, et celle qu'un prof ecrit dans un enonce. Un ancrage en
-        # debut de LIGNE la refusait : la methode n'etait plus extraite et une reponse JUSTE
-        # retombait a 0. La frontiere est donc un debut de BLOC (`^`, `{`, `}` ou `;`), pas un
-        # debut de ligne. Ce cas n'etait verrouille que par un test d'integration, qui exige
-        # Docker et les images.
-        one_line = ("class Solution { public static string Copie(string s) "
-                     "{ return s; } }")
-        self.assertEqual(supervisor.cs_signatures(one_line),
-                         [("string", "Copie", ["string"])])
-        oop = ("class Rectangle { int l; int h; Rectangle(int l, int h) "
-               "{ this.l = l; this.h = h; } int Aire() { return l * h; } }")
-        ctors, method_list = supervisor.cs_object_api(oop, "Rectangle")
-        self.assertEqual(ctors, [["int", "int"]])
-        self.assertEqual([n for _, n, _ in method_list], ["Aire"])
-
-    def test_call_is_not_taken_for_declaration(self):
-        # LE piege de la relaxation : avec « n'importe quel mot » en modificateur, `return` et
-        # `new` en seraient, et cette ligne aurait invente un constructeur a un argument.
-        code = ("class Prog {\n"
-                "    static int Faire() {\n"
-                "        return new Rectangle(3, 4).Aire();\n"
-                "    }\n"
-                "}\n")
-        ctors, _ = supervisor.cs_object_api(code, "Rectangle")
-        self.assertEqual(ctors, [])
-
-
 class SecondaryClassesTest(unittest.TestCase):
     """Le serveur cherche dans le MEME perimetre que l'extraction et que le bouchon.
 
@@ -2353,22 +2249,6 @@ class SecondaryClassesTest(unittest.TestCase):
     `class Outils`. Un serveur qui ne cherchait que dans la principale levait alors a
     l'execution, et une reponse JUSTE etait notee 0 — l'invariant viole par le perimetre,
     apres l'avoir ete par la visibilite."""
-
-    def test_cs_student_classes_all_main_first(self):
-        source = ("class Solution {\n"
-                  "    static int Entree(int n) { return Outils.Doubler(n); }\n"
-                  "}\n"
-                  "class Outils {\n"
-                  "    static int Doubler(int n) { return n * 2; }\n"
-                  "}\n")
-        self.assertEqual(supervisor.cs_student_classes(source), ["Solution", "Outils"])
-        # Sans doublon, et la principale reste en tete meme re-declaree plus bas.
-        self.assertEqual(supervisor.cs_student_classes(source + "class Solution2 {}"),
-                         ["Solution", "Outils", "Solution2"])
-
-    def test_cs_server_covers_every_class(self):
-        server = supervisor.cs_server_source(["Solution", "Outils"])
-        self.assertIn("typeof(Solution), typeof(Outils)", server)
 
     def test_java_server_covers_every_class(self):
         server = supervisor.java_server_source(["Solution", "Outils", "Solution$Interne"])
@@ -2387,113 +2267,6 @@ class CoverageCsharpTest(unittest.TestCase):
                       "    public Rectangle(int l, int h) { this.l = l; this.h = h; }",
                       "    public int Aire() { return l * h; }",
                       "}", ""])
-
-    def test_struct_is_proxied_like_a_class(self):
-        self.assertEqual(supervisor.cs_top_level_classes(self.STRUCT), ["Rectangle"])
-        self.assertEqual(supervisor.cs_object_classes(self.STRUCT), ["Rectangle"])
-        self.assertTrue(supervisor.cs_has_object_api(self.STRUCT))
-        self.assertEqual(supervisor.cs_student_class(self.STRUCT, "new Rectangle(3, 4)"),
-                         "Rectangle")
-        ctors, instance = supervisor.cs_object_api(self.STRUCT, "Rectangle")
-        # Le constructeur implicite d'une structure reste disponible à côté du déclaré.
-        self.assertEqual(ctors, [["int", "int"], []])
-        self.assertEqual(instance, [("int", "Aire", [])])
-        grader = supervisor.cs_grader_source([], "return new Rectangle(3, 4).Aire() == 12;",
-                                             "n", "Rectangle", ctors, instance)
-        self.assertIn("public Rectangle(int a0, int a1)", grader)
-        self.assertIn("public Rectangle()", grader)
-
-    def test_struct_without_declared_constructor(self):
-        src = "public struct Compteur { int n; public int Inc() { n++; return n; } }"
-        self.assertEqual(supervisor.cs_object_api(src, "Compteur"),
-                         ([[]], [("int", "Inc", [])]))
-        self.assertEqual(supervisor.cs_object_classes(src), ["Compteur"])
-
-    def test_struct_with_only_untransportable_constructor_keeps_default(self):
-        src = "public struct P { public P(int[] t) { } public int X() { return 1; } }"
-        self.assertEqual(supervisor.cs_object_classes(src), ["P"])
-        self.assertEqual(supervisor.cs_object_api(src, "P")[0], [[]])
-
-    def test_server_builds_struct_by_activator(self):
-        server = supervisor.cs_server_source(["Rectangle"])
-        self.assertIn("cible2.IsValueType && parts.Length == 3", server)
-        self.assertIn("Activator.CreateInstance(cible2)", server)
-        self.assertIn("if (construit) { break; }", server)
-
-    def test_struct_inheritance_and_interfaces(self):
-        src = "interface IForme { int Aire(); }" + self.NL + self.STRUCT.replace(
-            "public struct Rectangle {", "public struct Rectangle : IForme {")
-        self.assertEqual(supervisor.cs_object_classes(src), ["Rectangle"])
-
-    def test_generic_constraint_is_not_a_type(self):
-        src = "class Pile<T> where T : class where U : struct { }" + self.NL + self.STRUCT
-        self.assertEqual(supervisor.cs_top_level_classes(src), ["Rectangle"])
-        self.assertNotIn("where", supervisor._cs_struct_names(src))
-
-    def test_generic_struct_is_skipped(self):
-        src = "public struct Paire<T> { public int X() { return 1; } }" + self.NL + self.STRUCT
-        self.assertEqual(supervisor.cs_top_level_classes(src), ["Rectangle"])
-
-    def test_attribute_on_static_line(self):
-        src = self.NL.join(["using System;",
-                            "public class Solution {",
-                            "    [Obsolete] public static int F(int x) { return x + 1; }",
-                            "    [A, B(1)][C] static long G(long x) { return x; }",
-                            "}", ""])
-        self.assertEqual(supervisor.cs_signatures(src),
-                         [("int", "F", ["int"]), ("long", "G", ["long"])])
-
-    def test_attribute_on_instance_and_constructor_line(self):
-        src = self.NL.join(["public class R {",
-                            "    [Obsolete] public R(int l) { }",
-                            "    [Obsolete] public int Aire() { return 1; }",
-                            "}", ""])
-        self.assertEqual(supervisor.cs_object_api(src, "R"), ([["int"]], [("int", "Aire", [])]))
-        # Une statique attribuée n'est pas prise pour une méthode d'instance.
-        self.assertEqual(supervisor.cs_object_api(
-            "public class R { [X] public static int F() { return 1; } }", "R")[1], [])
-
-    def test_attributes_are_bounded_and_linear(self):
-        n = 100000
-        for src_text in (";[a" * (n // 3), ";[a]" * (n // 4), "[a]" * (n // 3),
-                         "\n[a] " * (n // 5), "[" * n):
-            for pattern in (supervisor.CS_METHOD, supervisor.CS_INSTANCE,
-                            supervisor.CS_CTOR_ANY):
-                begin = time.perf_counter()
-                for _ in pattern.finditer(src_text):
-                    pass
-                self.assertLess(time.perf_counter() - begin, 1.0)
-        # Au-delà de huit attributs sur la ligne, la déclaration n'est plus lue.
-        self.assertEqual(supervisor.cs_signatures(
-            "class S { " + "[A]" * 9 + " static int F() { return 1; } }"), [])
-
-    def test_main_class_statics_win_over_earlier_helper(self):
-        src = self.NL.join(["class Aide { public static string F(int x) { return \"a\"; } }",
-                            "public class Solution { public static int F(int x) { return x * 2; } }",
-                            ""])
-        self.assertEqual(supervisor.cs_signatures(src), [("string", "F", ["int"])])
-        self.assertEqual(supervisor.cs_class_signatures(src, "Solution"), [("int", "F", ["int"])])
-        self.assertEqual(supervisor.cs_class_signatures(src, "Aide"), [("string", "F", ["int"])])
-        self.assertEqual(supervisor.cs_class_signatures(src, "Absente"), [])
-        merged = supervisor.dedupe_signatures(supervisor.cs_class_signatures(src, "Solution")
-                                              + supervisor.cs_signatures(src))
-        self.assertEqual(merged, [("int", "F", ["int"])])
-        # Le chemin de notation applique bien cette priorité.
-        self.assertIn("cs_class_signatures(extraction, klass) + method_list",
-                      runner_source(supervisor.run_csharp_rpc))
-
-    def test_main_class_statics_exclude_nested_and_main(self):
-        src = self.NL.join(["public class Solution {",
-                            "    static void Main() { }",
-                            "    public static int Main(int x) { return x; }",
-                            "    class Interne { public static long F(long x) { return x; } }",
-                            "    public static bool G(int x) { return x > 0; }",
-                            "}", ""])
-        self.assertEqual(supervisor.cs_class_signatures(src, "Solution"),
-                         [("bool", "G", ["int"])])
-        self.assertEqual(supervisor.cs_class_signatures(src, "Interne"),
-                         [("long", "F", ["long"])])
-
 
 class WithoutCommentsTest(unittest.TestCase):
     """Un `class X` en commentaire ou dans une chaine ne doit leurrer NI le choix de la
@@ -2523,18 +2296,16 @@ class WithoutCommentsTest(unittest.TestCase):
         cleaned = supervisor.cs_strip_comments(source)
         self.assertNotIn("P1", cleaned)
         self.assertNotIn("P2", cleaned)
-        self.assertEqual(supervisor.cs_student_classes(cleaned), ["Solution"])
+        self.assertIn("class Solution {", cleaned)
 
     def test_the_reported_decoy(self):
         decoy = ("// class principale" + chr(10) +
                   "class Solution { static int F(int n) { return n; } }" + chr(10))
         cleaned = supervisor.cs_strip_comments(decoy)
-        self.assertEqual(supervisor.cs_student_class(cleaned), "Solution")
-        # Et une methode COMMENTEE ne produit pas de bouchon fantome.
+        self.assertNotIn("principale", cleaned)
+        # Et une methode COMMENTEE disparait du texte que lit le chemin direct.
         with_dead = cleaned + "// static int Morte(int n) { return 0; }" + chr(10)
-        idents = [n for _, n, _ in supervisor.cs_signatures(
-            supervisor.cs_strip_comments(with_dead))]
-        self.assertEqual(idents, ["F"])
+        self.assertNotIn("Morte", supervisor.cs_strip_comments(with_dead))
 
 
 class CoverageGoTest(unittest.TestCase):
@@ -2983,77 +2754,6 @@ class CoverageRound59Test(unittest.TestCase):
         self.assertIn("type Pile struct {", stub)
         self.assertNotIn("elems", stub)
         self.assertIn("miroitée SANS ce", supervisor.go_object_stub.__doc__)
-
-    def test_csharp_generic_constraint_guards(self):
-        # `(?!where\b)` dans CS_CLASS ET CS_STRUCT : `where T : struct where U : class` ne fait
-        # ni une structure ni une classe nommée `where`.
-        src = ("public class Outil<T> where T : struct where U : class {\n"
-               "    public static int F(int x) { return x + 1; }\n}\n"
-               "class Autre<T> where T : class { public static int G(int x) { return x; } }\n")
-        self.assertNotIn("where", supervisor._cs_struct_names(src))
-        self.assertEqual(frozenset(), supervisor._cs_struct_names(src))
-        self.assertEqual([("int", "F", ["int"])], supervisor.cs_class_signatures(src, "Outil"))
-        self.assertEqual([("int", "G", ["int"])], supervisor.cs_class_signatures(src, "Autre"))
-        for static in (True, False):
-            self.assertNotIn("where", supervisor._cs_direct_members(src, static))
-        self.assertIn("Outil", supervisor._cs_direct_members(src, True))
-
-    def test_csharp_class_submitted_as_struct_goes_to_review(self):
-        # Le bouchon est une classe et le serveur modifie la structure emballée en place : une
-        # `struct` soumise pour une classe de l'énoncé réussissait un test de partage de
-        # référence. Natures différentes → API différente, à revoir.
-        api = ("public class Compte { public Compte(int s) {} public int Depose(int m) { return 0; }"
-               " public int Solde() { return 0; } }")
-        student = ("public struct Compte { int s; public Compte(int s) { this.s = s; }"
-                   " public int Depose(int m) { s += m; return s; } public int Solde() { return s; } }")
-        harness = "var a = new Compte(0); var b = a; b.Depose(5); return a.Solde() == 5;"
-        with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
-            outcome, message = supervisor.csharp_rpc_attempt(
-                "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
-                supervisor.blank_code(api))
-        self.assertIsNone(outcome)
-        self.assertTrue(supervisor.needs_review(message))
-        self.assertIn("structure", message)
-        # SECONDE tentative (API du code soumis, via run_with_api_sources) : la garde compare à
-        # l'énoncé et refuse aussi, avant toute compilation.
-        with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
-            outcome, message = supervisor.csharp_rpc_attempt(
-                "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
-                supervisor.blank_code(student), supervisor.blank_code(api))
-        self.assertIsNone(outcome)
-        self.assertTrue(supervisor.needs_review(message))
-
-    def test_csharp_attempt_flags_a_submitted_struct_for_cross_checking(self):
-        # verify_pass posé par csharp_rpc_attempt quand l'objet visé est une structure de
-        # PREMIER NIVEAU du code soumis (la garde classe/struct sort ensuite avant toute
-        # compilation : énoncé et code soumis diffèrent de nature).
-        harness = "var a = new Compte(0); return a.Solde() == 0;"
-        cases = (
-            ("public class Compte { public Compte(int s) {} public int Solde() { return 0; } }",
-             "public struct Compte { public Compte(int s) {} public int Solde() { return 0; } }", True),
-            ("public struct Compte { public Compte(int s) {} public int Solde() { return 0; } }",
-             "public class Compte { public Compte(int s) {} public int Solde() { return 0; } }"
-             " class Aide { struct Compte { } }", False),
-        )
-        for api, student, expected in cases:
-            with self.subTest(expected=expected):
-                saved = supervisor.EXIT_STATE
-                supervisor.EXIT_STATE = state = supervisor.ExitState(0)
-                try:
-                    with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
-                        outcome, message = supervisor.csharp_rpc_attempt(
-                            "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
-                            supervisor.blank_code(api), supervisor.blank_code(api))
-                finally:
-                    supervisor.EXIT_STATE = saved
-                self.assertIsNone(outcome)
-                self.assertTrue(supervisor.needs_review(message))
-                self.assertIs(expected, state.verify_pass)
-
-    def test_csharp_struct_stub_documents_reference_semantics(self):
-        stub = supervisor.cs_grader_source([], "return true;", "N", "Point", [[]], [])
-        self.assertIn("sémantique de\n    // RÉFÉRENCE", stub)
-
 
 class IncompleteGradingTest(unittest.TestCase):
     """Une PANNE ne doit jamais devenir une note ; une panne PROVOQUEE ne doit jamais devenir un
@@ -4135,26 +3835,6 @@ class Review25Test(unittest.TestCase):
         self.assertEqual(
             supervisor.c_signatures("int f(long double x = 0) { return 0; }\n", cpp=True), [])
 
-    def test_cs_long_names_mapped_to_keyword(self):
-        src = self.NL.join(["class Solution {",
-                            "    public static String Inverse(String s) { return s; }",
-                            "    static System.Int32 Doubler(System.Int32 n) { return n * 2; }",
-                            "}", ""])
-        canon = supervisor.cs_canonical_types(src)
-        self.assertEqual(sorted(supervisor.cs_signatures(canon)),
-                         [("int", "Doubler", ["int"]), ("string", "Inverse", ["string"])])
-        # Un identifiant qui CONTIENT un nom long n'est pas touche.
-        self.assertIn("MyString", supervisor.cs_canonical_types("class MyString {}"))
-
-    def test_cs_default_value_and_in_but_not_ref(self):
-        self.assertEqual(supervisor._cs_param_types("int n = 5, in int m"), ["int", "int"])
-        self.assertIsNone(supervisor._cs_param_types("ref int n"))
-        self.assertEqual(supervisor._cs_param_types("int n"), ["int"])
-        # Le chemin objet utilise le MEME lecteur.
-        ctors, _ = supervisor.cs_object_api(
-            "class R {" + self.NL + "    public R(int l, int h = 1) { }" + self.NL + "}", "R")
-        self.assertEqual(ctors, [["int", "int"], ["int"]])
-
     def test_environment_error_is_not_a_bug(self):
         # OSError (disque, lien, processus) : l'etudiant peut la provoquer -> une note, pas un
         # 502 qui lui offrirait un reessai.
@@ -4386,7 +4066,6 @@ class Review27Test(unittest.TestCase):
                    ";pub(" * (n // 5), ";#[" * (n // 3), ";pub (" * (n // 6),
                    ";#[a]" * (n // 5)]
         patterns = [(ident, m) for ident, m in vars(supervisor).items() if isinstance(m, re.Pattern)]
-        patterns.append(("CS_CTOR_TPL", re.compile(supervisor.CS_CTOR_TPL % "R", re.M)))
         slow = []
         for ident, pattern in patterns:
             for src_text in inputs:
@@ -4403,13 +4082,6 @@ class Review28Test(unittest.TestCase):
     """Reponses justes notees 0 en C#, Rust et C/C++ ; analyse lineaire."""
 
     NL = chr(10)
-
-    def test_cs_double_return_keeps_InvariantCulture(self):
-        stub = supervisor.cs_object_stub("R", [["int"]], [("double", "Aire", []),
-                                                         ("int", "Cote", [])])
-        self.assertNotIn("Inbrutariant", stub)
-        self.assertIn("InvariantCulture", stub)
-        self.assertIn("(brut", stub)
 
     def test_rust_constructor_returning_self(self):
         src = self.NL.join(["pub struct Rect { l: i64, h: i64 }",
@@ -4469,49 +4141,6 @@ class Review28Test(unittest.TestCase):
         self.assertEqual([p.strip() for p in pieces if p.strip()],
                          ["int a;", "int f() { return 1; }", "int g();", "Rect(int x) {}"])
 
-    def test_cs_method_named_Double(self):
-        src = "class Solution { public static int Double(int n) { return 2 * n; } }"
-        canon = supervisor.cs_canonical_types(src)
-        self.assertEqual(supervisor.cs_signatures(canon), [("int", "Double", ["int"])])
-        # En position de type, le nom long est toujours ramene au mot-cle.
-        self.assertEqual(supervisor.cs_signatures(supervisor.cs_canonical_types(
-            "class S { public static Double Moitie(Double x) { return x / 2; } }")),
-            [("double", "Moitie", ["double"])])
-
-    def test_cs_classes_namespace_nesting_and_helper(self):
-        src = self.NL.join(["namespace Quiz {", "    class Aide { }",
-                            "    class Solution {", "        class Interne { }",
-                            "        public static int F(int n) { return n; }", "    }",
-                            "}", ""])
-        self.assertEqual(supervisor.cs_top_level_classes(src), ["Aide", "Solution"])
-        self.assertEqual(supervisor.cs_namespaces(src), ["Quiz"])
-        # Imbriqués : qualifiés, sinon `using Quiz;` ne compile pas (CS0246) et le serveur
-        # entier tombe. Les accolades d'une classe ne changent pas le préfixe.
-        nested = ("namespace Cours { class A { void f() { } }\n namespace Quiz.Td {\n"
-                  "  namespace Un { class Solution { } } }\n}\nnamespace Autre { }\n")
-        self.assertEqual(supervisor.cs_namespaces(nested),
-                         ["Cours", "Cours.Quiz.Td", "Cours.Quiz.Td.Un", "Autre"])
-        self.assertEqual(supervisor.cs_namespaces("namespace Ecole.Cours;\nnamespace Quiz { }\n"),
-                         ["Ecole.Cours", "Ecole.Cours.Quiz"])
-        # Le harnais nomme Solution : c'est elle, pas la premiere classe.
-        self.assertEqual(supervisor.cs_student_class(src, "return Solution.F(2) == 2;"),
-                         "Solution")
-        self.assertEqual(supervisor.cs_student_classes(src, "return Solution.F(2) == 2;"),
-                         ["Solution", "Aide"])
-        self.assertTrue(supervisor.cs_server_source(["Solution"], ["Quiz"])
-                        .startswith("using Quiz;"))
-        # Sans indice dans le harnais : Solution, sinon la premiere.
-        self.assertEqual(supervisor.cs_student_class("class A { } class Solution { }"), "Solution")
-        self.assertEqual(supervisor.cs_student_class("class A { } class B { }"), "A")
-
-    def test_cs_implicit_constructor(self):
-        src = "class Rect { public int Aire() { return 1; } }"
-        self.assertEqual(supervisor.cs_object_api(src, "Rect"), ([[]], [("int", "Aire", [])]))
-        # Un constructeur declare remplace l'implicite.
-        self.assertEqual(supervisor.cs_object_api(
-            "class Rect { public Rect(int c) { } public int Aire() { return 1; } }", "Rect")[0],
-            [["int"]])
-
     def test_full_extraction_is_linear(self):
         # block_end recalculait les profondeurs a chaque classe, et rust_capture_fields etait
         # relu a chaque impl : 400 classes C++ prenaient 44 s par cas, hors de tout budget.
@@ -4522,15 +4151,16 @@ class Review28Test(unittest.TestCase):
         rust = NL.join("pub struct S%d { pub a: i64 }%simpl S%d {%s    pub fn new(a: i64) -> Self "
                        "{ S%d { a } }%s    pub fn f(&self, x: i64) -> i64 { x }%s}"
                        % (i, NL, i, NL, i, NL, NL) for i in range(n))
-        cs = NL.join("class C%d {%s    public C%d(int a) { }%s    public int F(int x) { return x; }%s}"
-                     % (i, NL, i, NL, NL) for i in range(n))
+        # C# : inventaire de n classes à constructeur, méthode et interface commune.
+        cs = "T\t1\tinterface\ta\t\tI\t-\t\t-\t\t-\nM\t1\t2\ta\tG\t\tint\tint\t-\n" + "".join(
+            "T\t%d\tclass\t\tQ\tC%d\t-\t\t-\t@1\t-\nC\t%d\t%d\tint\nM\t%d\t%d\t\tF\t\tint\tint\t-\n"
+            % (10 + i, i, 10 + i, 5000 + i, 10 + i, 9000 + i) for i in range(n))
         begin = time.perf_counter()
         supervisor.cpp_object_api(supervisor.blank_code(cpp))
         ext = supervisor.blank_code(rust, rust=True)
         supervisor.rust_object_api(ext)
         supervisor.rust_capture_fields(ext)
-        supervisor.cs_student_classes(cs)
-        supervisor.cs_object_api(cs, "C0")
+        supervisor.cs_grader_source("return true;", "N", supervisor.cs_api_model(cs))
         self.assertLess(time.perf_counter() - begin, 10.0)
 
     def test_cpp_headers_without_body_do_not_share_one_brace(self):
@@ -4640,37 +4270,10 @@ class Review30Test(unittest.TestCase):
         method_list, _, _, _ = supervisor.java_api_model(javap, "Solution", "")
         self.assertEqual(method_list, [("int", "calcul", ["int"]), ("int", "autre", ["int"])])
 
-    def test_cs_same_static_in_two_classes(self):
-        src = self.NL.join(["class Solution {", "    public static int Calcul(int n) { return n; }",
-                            "}", "class Aide {", "    public static int Calcul(int n) { return 0; }",
-                            "    public static int Calcul(int a, int b) { return 0; }", "}", ""])
-        # La surcharge d'une AUTRE signature reste : seul le doublon exact part.
-        self.assertEqual(supervisor.cs_signatures(src),
-                         [("int", "Calcul", ["int"]), ("int", "Calcul", ["int", "int"])])
-
-
 class Review31Test(unittest.TestCase):
     """Bouchons objet bornes a LEUR classe, dans chaque langage ; en-tetes du noteur C/C++."""
 
     NL = chr(10)
-
-    def test_cs_methods_of_target_class_only(self):
-        src = self.NL.join(["class Rectangle {", "  public Rectangle(int l, int h) { }",
-                            "  public int Aire() { return 1; }", "}",
-                            "class Carre {", "  public Carre(int c) { }",
-                            "  public int Aire() { return 2; }", "  public int Cote() { return 2; }",
-                            "}", ""])
-        self.assertEqual(supervisor.cs_object_api(src, "Rectangle"),
-                         ([["int", "int"]], [("int", "Aire", [])]))
-        self.assertEqual(supervisor.cs_object_api(src, "Carre"),
-                         ([["int"]], [("int", "Aire", []), ("int", "Cote", [])]))
-
-    def test_cs_inheritance_and_nested_class(self):
-        src = self.NL.join(["abstract class Forme {", "  public abstract int Aire();", "}",
-                            "class Carre : Forme {", "  public Carre(int c) { }",
-                            "  public override int Aire() { return 4; }",
-                            "  class Detail { public int Aire() { return 0; } }", "}", ""])
-        self.assertEqual(supervisor.cs_object_api(src, "Carre"), ([["int"]], [("int", "Aire", [])]))
 
     def test_rust_several_impl_blocks(self):
         src = self.NL.join(["pub struct R { l: i64 }", "impl R {",
@@ -4960,7 +4563,7 @@ class GraderNonceWriteTest(unittest.TestCase):
         self.assertIn('let _ = writeln!(moodit_err, "NONCE42");', main)
 
     def test_csharp_nonce_write_is_guarded(self):
-        source = supervisor.cs_grader_source([], "return true;", "NONCE42", "Compteur")
+        source = supervisor.cs_grader_source("return true;", "NONCE42")
         verdict = source[source.index("if (ok) {"):]
         block = verdict[:verdict.index("return 0;") + len("return 0;")]
         order = [block.index(part) for part in ("try {", "Console.Error.WriteLine(nonce);",
@@ -4987,8 +4590,7 @@ class GraderNonceWriteTest(unittest.TestCase):
             checks.append(("noteur.rs", supervisor.rust_grader_source([], "true", "NONCE42"),
                            ["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"], ["./noteur"]))
         if shutil.which("mcs") and shutil.which("mono"):
-            checks.append(("noteur.cs", supervisor.cs_grader_source([], "return true;", "NONCE42",
-                                                                     "Compteur"),
+            checks.append(("noteur.cs", supervisor.cs_grader_source("return true;", "NONCE42"),
                            ["mcs", "-main:MooditGrader", "-out:noteur.exe", "noteur.cs"],
                            ["mono", "noteur.exe"]))
         if not checks or not os.path.exists("/dev/full"):
@@ -5275,10 +4877,12 @@ class GraderPrivateDirTest(unittest.TestCase):
                     r'os\.path\.join\(case_dir, "(noteur|not_|grader|nc\.|sonde)', source))
                 self.assertNotIn("grader_dir(case_dir", source)
         # Les sorties de la compilation du NOTEUR (cc.*, avertissements du harnais) aussi.
-        for name in ("run_csharp_rpc", "run_rust_rpc", "run_c_rpc", "run_go_rpc"):
+        for name in ("run_rust_rpc", "run_c_rpc", "run_go_rpc"):
             with self.subTest(runner=name):
                 self.assertIn('out_dir = case_dir if label == "code soumis" else private',
                               runner_source(getattr(supervisor, name)))
+        self.assertIn('outputs = (os.path.join(private, "cc.out"), os.path.join(private, "cc.err"))',
+                      runner_source(supervisor.run_csharp_rpc))
         for name in ("run_java_rpc", "finish_rpc_pair"):
             with self.subTest(runner=name):
                 source = runner_source(getattr(supervisor, name))
@@ -6027,8 +5631,10 @@ class BoxRoomAfterStudentCompileTest(unittest.TestCase):
     harnais ne compile pas ». Mesuré en Go : 234 Mo libres avant, 22 Mo après."""
 
     def test_every_compiled_runner_checks_between_the_two_compiles(self):
-        for runner in (supervisor.run_csharp_rpc, supervisor.run_rust_rpc,
-                       supervisor.run_c_rpc, supervisor.run_go_rpc):
+        cs = inspect.getsource(supervisor.run_csharp_rpc)
+        self.assertLess(cs.index('"-main:MooditSrv.MooditServer"'), cs.index("require_box_room()"))
+        self.assertLess(cs.index("require_box_room()"), cs.index('"-main:MooditGrader"'))
+        for runner in (supervisor.run_rust_rpc, supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
                 source = runner_source(runner)
                 self.assertRegex(source, r'if label == "harnais":\n\s*require_box_room\(\)')
@@ -6219,52 +5825,10 @@ class Review246Test(unittest.TestCase):
         self.assertIn("signe(c.getParameterTypes(), appel, args.length)", server)
         self.assertNotIn("getParameterCount()", server)
 
-    def test_cs_stubs_and_server_use_the_full_signature(self):
-        source = supervisor.cs_grader_source(
-            [("int", "Moitie", ["int"]), ("double", "Moitie", ["double"])], "return true;",
-            "N", "Rect", ctors=[["int"], ["double"]], instance=[("int", "Plus", ["int"])])
-        self.assertIn('"|Moitie(int)"', source)
-        self.assertIn('"|Moitie(double)"', source)
-        self.assertIn('"|new|Rect(double)"', source)
-        self.assertIn('"|Plus(int)"', source)
-        server = supervisor.cs_server_source(["Solution"])
-        self.assertEqual(server.count("Signe(c.GetParameters(), parts[2], parts.Length - 3)"), 1)
-        self.assertEqual(server.count("Signe(m.GetParameters(), parts[3], parts.Length - 4)"), 1)
-        self.assertEqual(server.count("Signe(m.GetParameters(), nom, parts.Length - 2)"), 1)
-
-
 class Review246bTest(unittest.TestCase):
     """Seconde revue de la PR #246 : faux verdicts sur du code juste, et masquage de java.lang."""
 
     NL = "\n"
-
-    def test_cs_object_api_check_ignores_the_harness(self):
-        # Solution ne porte qu'un Main ; l'objet note est Rectangle. Le harnais d'un canari ne
-        # nomme aucune classe : le controle doit trouver Rectangle quand meme, sinon le canari
-        # etait refuse alors que le vrai cas passait -> « falsification probable ».
-        src = self.NL.join([
-            "class Solution { static void Main() { } }",
-            "class Rectangle {",
-            "    int l, h;",
-            "    public Rectangle(int l, int h) { this.l = l; this.h = h; }",
-            "    public int aire() { return l * h; }",
-            "}", ""])
-        self.assertEqual(supervisor.cs_student_class(src, "return __MOODIT_A__ == __MOODIT_B__;"),
-                         "Solution")
-        self.assertTrue(supervisor.cs_has_object_api(src))
-        self.assertFalse(supervisor.cs_has_object_api("class Solution { static void Main() { } }"))
-
-    def test_cs_generic_class_left_out_of_typeof(self):
-        src = self.NL.join([
-            "public class Pile<T> { public void Empile(T x) { } }",
-            "public class Solution { public static int F(int n) { return n; } }", ""])
-        self.assertEqual(supervisor.cs_top_level_classes(src), ["Solution"])
-        server = supervisor.cs_server_source(supervisor.cs_student_classes(src))
-        self.assertNotIn("typeof(Pile)", server)
-        self.assertIn("typeof(Solution)", server)
-        # Un heritage d'interface generique n'est pas une classe generique.
-        self.assertEqual(supervisor.cs_top_level_classes(
-            "class Note : System.IComparable<Note> { }"), ["Note"])
 
     def test_rust_two_new_functions_get_distinct_arms(self):
         obj_list = [("Compteur", [("new", ["i32"])], [("i32", "plus", ["i32"])]),
@@ -6434,9 +5998,6 @@ class Review246bTest(unittest.TestCase):
         self.assertEqual(blank("x = y1'a'; int f();"), "x = y1   ; int f();")
         # Un commentaire ou une chaîne coupe le jeton : l'apostrophe qui suit ouvre un littéral.
         self.assertEqual(blank("1/**/'0'; int f();"), "1       ; int f();")
-        # Multi-lignes : le modificateur et le type sur deux lignes restent lus en C#.
-        self.assertEqual(supervisor.cs_signatures("class S {\n    public\n    static int F(int a) { return a; }\n}"),
-                         [("int", "F", ["int"])])
 
     def test_rust_impl_blocks_keep_only_their_direct_functions(self):
         # Lecture en une passe : chaque bloc garde ses fonctions directes, pas celles d'un
@@ -6463,7 +6024,7 @@ class Review246bTest(unittest.TestCase):
         cleaned = supervisor.cs_strip_comments(cs)
         self.assertNotIn("aide", cleaned)
         self.assertEqual(cleaned.count("\n"), cs.count("\n"))
-        self.assertEqual([n for _, n, _ in supervisor.cs_signatures(cleaned)], ["Doubler"])
+        self.assertIn("public static int Doubler(int n) { return n * 2; }", cleaned)
         # Un `#` qui n'ouvre pas la ligne n'est pas une directive.
         self.assertIn("int b = 2;", supervisor.cs_strip_comments('var s = "#"; int b = 2;\n'))
         # C et C++ : même défaut, le littéral de caractère s'arrête à la fin de sa ligne.
@@ -6503,33 +6064,6 @@ class Review246cTest(unittest.TestCase):
     CS_SRC = NL.join([
         "class Solution { public int Somme(int a, int b) => Calcul.Somme(a, b); }",
         "static class Calcul { public static int Somme(int a, int b) => a + b; }", ""])
-
-    def test_cs_canary_grader_has_no_duplicate_member(self):
-        # Le harnais d'un canari ne nomme aucune classe : les bouchons vont dans Solution, qui
-        # porte une méthode d'instance de même signature que la statique de Calcul. Deux
-        # membres identiques (CS0111) : le canari ne compilait pas, un vrai cas si → 0 et
-        # « falsification probable » sur une réponse juste.
-        extraction = supervisor.cs_canonical_types(supervisor.cs_strip_comments(self.CS_SRC))
-        methods = supervisor.cs_signatures(extraction)
-        canary_harness = "return __MOODIT_A__ == __MOODIT_B__;"
-        klass = supervisor.cs_student_class(extraction, canary_harness)
-        self.assertEqual(klass, "Solution")
-        ctors, instance = supervisor.cs_object_api(extraction, klass)
-        source = supervisor.cs_grader_source(methods, canary_harness, "N", klass, ctors, instance)
-        self.assertEqual(len(re.findall(r"public (?:static )?int Somme\(int a0, int a1\)", source)), 1)
-        self.assertIn("public int Somme(int a0, int a1)", source)
-        # Le vrai cas (harnais qui nomme Calcul) garde, lui, sa statique.
-        real = "return Calcul.Somme(2, 3) == 5;"
-        klass = supervisor.cs_student_class(extraction, real)
-        ctors, instance = supervisor.cs_object_api(extraction, klass)
-        source = supervisor.cs_grader_source(methods, real, "N", klass, ctors, instance)
-        self.assertIn("public static int Somme(int a0, int a1)", source)
-
-    def test_cs_static_named_like_the_class_is_left_out(self):
-        source = supervisor.cs_grader_source([("int", "Rect", ["int"]), ("int", "F", [])],
-                                             "return true;", "N", "Rect")
-        self.assertNotIn("public static int Rect(", source)
-        self.assertIn("public static int F(", source)
 
     def test_canary_grader_build_failure_never_accuses(self):
         cases = [{"index": 0}, {"index": 1, "canary": "pass"}, {"index": 2, "canary": "fail"}]
@@ -6610,12 +6144,13 @@ class Review246cTest(unittest.TestCase):
     def test_null_strings_travel_as_null(self):
         java_server = supervisor.java_server_source(["Solution"])
         self.assertIn('if (v.equals("null") && !type.isPrimitive()) { return null; }', java_server)
-        grader = supervisor.cs_grader_source([("string", "F", ["string"])], "return true;", "N", "Solution")
-        server = supervisor.cs_server_source(["Solution"])
+        grader = supervisor.cs_grader_source("return true;", "N")
+        server = supervisor.cs_server_source()
         for source in (grader, server):
             self.assertIn('if (s == null) { return "N"; }', source)
-            self.assertIn('if (v == "N") { return null; }', source)
-        self.assertIn("if (v == null) { return Hexe(null); }", server)
+            self.assertIn('if (v == null) { return "N"; }', source)
+        self.assertIn('if (v == "N") { return null; }', grader)
+        self.assertIn('if (jeton == "N") { return null; }', server)
 
 
 class Review246dTest(unittest.TestCase):
@@ -6670,10 +6205,12 @@ class Review246dTest(unittest.TestCase):
         self.assertNotIn("premier.clone()", server)
 
     def test_csharp_in_parameter_converted_by_value(self):
-        server = supervisor.cs_server_source(["Solution"])
-        self.assertIn("if (pt.IsByRef) { pt = pt.GetElementType(); }", server)
-        self.assertIn("Convert.ChangeType(brut, pt,", server)
-        self.assertNotIn("Convert.ChangeType(brut, attendus[i].ParameterType", server)
+        server = supervisor.cs_server_source()
+        # Inventaire : `in` se passe comme une valeur, `ref`/`out` ne sont pas transportables.
+        self.assertIn('r = pi.IsIn && !pi.IsOut ? Ref(pt.GetElementType()) : "x";', server)
+        # Conversion : vers le type ÉLÉMENT d'un paramètre `in` (int& -> int).
+        self.assertIn("if (cible.IsByRef) { cible = cible.GetElementType(); }", server)
+        self.assertIn("return Convert.ChangeType(v, cible, INV);", server)
 
     @unittest.skipUnless(os.name == "posix", "liens symboliques : POSIX requis")
     def test_go_student_dirs_reset_between_cases(self):
@@ -7166,19 +6703,6 @@ class Review246eTest(unittest.TestCase):
         _, shapes, _, _ = supervisor.java_api_model(javap, "Point", "")
         self.assertEqual([("boolean", "equals", ["Point"])], shapes[0]["methods"])
 
-    def test_csharp_value_equality_is_detected(self):
-        found = supervisor.CS_VALUE_EQUALITY.search
-        self.assertTrue(found("public override bool Equals(object o) { return true; }"))
-        self.assertTrue(found("public override bool Equals(object? o) => true;"))
-        self.assertTrue(found("public static bool operator ==(F a, F b) => true;"))
-        self.assertTrue(found("public override bool Equals(Object o) { return true; }"))
-        self.assertTrue(found("public override bool Equals(System.Object o) { return true; }"))
-        self.assertTrue(found("public sealed override bool Equals([AllowNull] object o) => true;"))
-        self.assertTrue(found("public bool Equals(Point o) { return true; }"))
-        self.assertTrue(found("bool IEquatable<Fraction>.Equals(Fraction o) { return true; }"))
-        self.assertTrue(found("public bool Equals<T>(T o) { return true; }"))
-        self.assertFalse(found("public bool Egal(int x) { return x == 1; }"))
-
     def test_harness_that_catches_flags_cross_checking(self):
         java = "try { Solution.fact(-1); return false; } catch (RuntimeException e) { return true; }"
         self.assertTrue(supervisor.harness_catches(java, "java"))
@@ -7228,7 +6752,7 @@ class Review246eTest(unittest.TestCase):
         cpp = 'const char *a = R"(x\ny)";\nreturn f() == 1;'
         self.assertIn(cpp, supervisor.direct_c_source("int f(){return 1;}", cpp, cpp=True))
         cs = 'string a = @"x\ny";\nreturn a.Length == 3;'
-        self.assertIn(cs, supervisor.cs_grader_source([], cs, "N", "Solution"))
+        self.assertIn(cs, supervisor.cs_grader_source(cs, "N"))
         java = 'String a = "x\u2028y";\nreturn a.length() == 3;'
         self.assertIn(java, supervisor.java_grader_source(java, "N"))
         self.assertIn(java, supervisor.direct_java_source(java))
@@ -7242,8 +6766,9 @@ class Review246eTest(unittest.TestCase):
         java = supervisor.java_grader_source("return true;", "N") + supervisor.java_server_source(["Solution"])
         self.assertEqual(2, java.count('String.format("%04x", (int) s.charAt(i))'))
         self.assertNotIn("getBytes(java.nio.charset.StandardCharsets.UTF_8)", java)
-        cs = supervisor.cs_grader_source([], "return true;", "N", "Solution") + supervisor.cs_server_source(["Solution"])
-        self.assertEqual(2, cs.count('((int) c).ToString("x4")'))
+        cs = supervisor.cs_grader_source("return true;", "N") + supervisor.cs_server_source()
+        # Hexe du noteur, Hexe et EnHex (état d'une structure) du serveur.
+        self.assertEqual(3, cs.count('((int) c).ToString("x4")'))
         self.assertNotIn("Encoding.UTF8.GetBytes(s)", cs)
         server = supervisor.go_server_source([("string", "Inverse", ["string"])], [], {})
         grader = supervisor.go_grader_source([("string", "Inverse", ["string"])], "return true", "N", [], {}, set())
@@ -7282,20 +6807,6 @@ class Review246eTest(unittest.TestCase):
         self.assertIn("t instanceof java.lang.reflect.InvocationTargetException", server)
         self.assertIn("String.valueOf(cause)", server)
         self.assertNotIn("String.valueOf(t)", server)
-
-    def test_csharp_static_constructor_does_not_duplicate_the_default_one(self):
-        src = self.NL.join([
-            "class Compteur {",
-            "    static int total;",
-            "    static Compteur() { total = 0; }",
-            "    public Compteur() { }",
-            "    public Compteur(int depart) { }",
-            "    public int Valeur() { return 1; }",
-            "}", ""])
-        extraction = supervisor.cs_canonical_types(supervisor.cs_strip_comments(src))
-        ctors, _ = supervisor.cs_object_api(extraction, "Compteur")
-        self.assertEqual(ctors, [[], ["int"]])
-
 
 class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
     """Le serveur généré partage la portée du code soumis : aucune de ses locales ne doit porter
@@ -7575,19 +7086,10 @@ class Review246ExtractionTest(unittest.TestCase):
             ("groupes Go jamais fermes", supervisor.go_package_names, ("var (" + NL) * 16000),
             ("groupes Go fermes", supervisor.go_package_names,
              ("var (" + NL + "a = 1" + NL + ")" + NL) * 8000),
-            ("classes C# vides", supervisor.cs_has_object_api,
-             "".join("class C%d { }%s" % (i, NL) for i in range(8000))),
-            ("classes C# homonymes imbriquees",
-             lambda s: (supervisor.cs_has_object_api(s), supervisor.cs_object_api(s, "X")),
-             "class X {" * 10000),
-            ("en-tetes C# sans corps", supervisor.cs_has_object_api, "class a " * 12000),
-            # L'ancre de debut de ligne et une repetition de modificateurs sans borne : chaque
-            # ligne relisait toutes les suivantes.
-            ("lignes C# d'un seul modificateur",
-             lambda s: (supervisor.cs_signatures(s), supervisor.cs_object_api(s, "X")),
-             ("static" + NL) * 14000),
-            ("lignes C# `new`", lambda s: supervisor.cs_object_api("class X {" + NL + s, "X"),
-             ("new" + NL) * 14000),
+            # C# : inventaire du serveur (réflexion) lu en une passe, même énorme et hostile.
+            ("inventaire C# de 200 000 lignes", supervisor.cs_api_model,
+             "".join("T\t%d\tclass\t\t\tC%d\t%d\t\t@%d\t@%d\t-\n" % (i, i, i + 1, i + 1, i + 1)
+                     for i in range(100000)) + "M\t1\t2\t\tF\t\t" + "?" * 100000 + "int\t\t-\n"),
             # Chaque apostrophe remontait jusqu'au debut de son jeton : quatre minutes a 100 Ko.
             ("separateurs de chiffres en chaine", supervisor.blank_code,
              "int x = 1" + "'a" * 50000 + ";"),
@@ -7664,47 +7166,6 @@ class Review246ExtractionTest(unittest.TestCase):
         # Groupe jamais ferme : rien n'en sort, et rien ne leve.
         self.assertEqual(supervisor.go_group_bodies("var (" + NL + "a = 1" + NL), [])
         self.assertEqual(supervisor.go_group_bodies(None), [])
-
-    def test_cs_object_classes(self):
-        NL = self.NL
-        nested = NL.join(["namespace Quiz {", "    class Aide { }", "    class Rect;",
-                          "    class Carre {",
-                          "        class Interne { public int G() { return 1; } }",
-                          "        public Carre(int c) { }", "    }",
-                          "    class Rect {", "        int l;",
-                          "        public Rect(int l) { this.l = l; }",
-                          "        public double Aire() { return l; }",
-                          "        public int Cote() { return l; }", "    }", "}",
-                          "class Pile<T> { public int Taille() { return 0; } }", ""])
-        expected = [
-            ("class Solution { static void Main() { } }", []),
-            ("class Rect { public int Aire() { return 1; } }", ["Rect"]),
-            ("class Rect { public Rect(int c) { } public int Aire() { return 1; } }", ["Rect"]),
-            # Constructeur aux types non transportables : pas d'API objet.
-            ("class Rect { public Rect(int[] c) { } public int Aire() { return 1; } }", []),
-            # Seulement une statique, ou seulement Main.
-            ("class S { public static int F(int n) { return n; } }", []),
-            ("class S { public int Main() { return 0; } }", []),
-            # Aide et Carre n'ont aucune methode a elles (G est a Interne, imbriquee) ; la
-            # declaration anticipee `class Rect;` ne prend pas le corps de Carre.
-            (nested, ["Rect"]),
-        ]
-        for src, classes in expected:
-            self.assertEqual(supervisor.cs_object_classes(src), classes, src)
-            self.assertEqual(supervisor.cs_has_object_api(src), bool(classes), src)
-            # Meme reponse que cs_object_api, classe par classe.
-            for ident in supervisor.cs_top_level_classes(src):
-                ctors, instance = supervisor.cs_object_api(src, ident)
-                self.assertEqual(bool(ctors and instance), ident in classes, (src, ident))
-        # Membres DIRECTS seulement, dans l'ordre du texte ; le resultat memoise n'est pas
-        # expose (une liste de types modifiee par l'appelant ne change pas l'appel suivant).
-        self.assertEqual(supervisor.cs_object_api(nested, "Rect"),
-                         ([["int"]], [("double", "Aire", []), ("int", "Cote", [])]))
-        self.assertEqual(supervisor.cs_object_api(nested, "Carre"), ([["int"]], []))
-        self.assertEqual(supervisor.cs_object_api(nested, "Interne")[1], [("int", "G", [])])
-        supervisor.cs_object_api(nested, "Rect")[1][0][2].append("int")
-        self.assertEqual(supervisor.cs_object_api(nested, "Rect")[1][0], ("double", "Aire", []))
-        self.assertEqual(supervisor.cs_object_classes(None), [])
 
     @unittest.skipUnless(os.path.exists("/proc/self/oom_score_adj"), "Linux ; couvert en CI")
     def test_student_process_is_the_oom_victim(self):
@@ -8210,7 +7671,11 @@ class StudentBuildMemoTest(unittest.TestCase):
             with self.subTest(runner=runner.__name__):
                 source = runner_source(runner)
                 self.assertIn("compile_student(", source)
-                if runner is not supervisor.run_c_rpc:
+                if runner is supervisor.run_csharp_rpc:
+                    # Une seule fois hors compilation : l'inventaire `--api` du serveur compilé.
+                    self.assertEqual(1, source.count("preexec_student_compile"))
+                    self.assertLess(source.index('"--api"'), source.index("preexec_student_compile"))
+                elif runner is not supervisor.run_c_rpc:
                     self.assertNotIn("preexec_student_compile", source)
 
 
@@ -8316,8 +7781,8 @@ class SubmittedCodeStageTest(unittest.TestCase):
 def runner_source(runner):
     """Source d'un runner compilé, AVEC celle de sa tentative par source d'API (c_rpc_attempt…) :
     depuis #116 (API de l'énoncé), le corps de la notation vit dans cette tentative."""
-    attempts = {"run_c_rpc": "c_rpc_attempt", "run_csharp_rpc": "csharp_rpc_attempt",
-                "run_go_rpc": "go_rpc_attempt", "run_rust_rpc": "rust_rpc_attempt"}
+    attempts = {"run_c_rpc": "c_rpc_attempt", "run_go_rpc": "go_rpc_attempt",
+                "run_rust_rpc": "rust_rpc_attempt"}
     source = inspect.getsource(runner)
     name = attempts.get(getattr(runner, "__name__", ""))
     return source + ("\n" + inspect.getsource(getattr(supervisor, name)) if name else "")
@@ -8426,15 +7891,8 @@ class ExtractionBoundsTest(unittest.TestCase):
         with self.assertRaises(supervisor.SubmissionRefused):
             supervisor.cpp_object_api(supervisor.blank_code(
                 "struct R { R(%s) {} int m() { return 0; } };\n" % defaults))
-        cs = "class Solution { static int F(int x, %s) { return x; } }" % defaults
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cs_signatures(supervisor.cs_strip_comments(cs))
-        # Constructeur d'une AUTRE classe que celle que vise le harnais : refusé quand même,
-        # pour que canaris (harnais muet) et cas réels soient refusés ensemble.
-        cs = ("class Solution { static int F(int x) { return x; } }\n"
-              "class Rect { public Rect(%s) {} public int Aire() { return 1; } }" % defaults)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cs_object_api(supervisor.cs_strip_comments(cs), "Solution")
+        # C# : les paramètres par défaut sont lus par réflexion, et chaque arité réduite compte
+        # dans la borne de l'API finale (cs_model_size, check_relayed_params).
         # 4 000 paramètres par défaut : refusés d'emblée, sans construire les arités réduites.
         many = ", ".join("int a%d=0" % i for i in range(4_000))
         started = time.perf_counter()
@@ -8465,13 +7923,10 @@ class ExtractionBoundsTest(unittest.TestCase):
         go = "package main\ntype A0 struct{}\nfunc (a A0) M0() int { return 0 }\n" + "".join(
             "type A%d struct{ A%d }\nfunc (a A%d) M%d() int { return 0 }\n" % (k, k - 1, k, k)
             for k in range(1, 2_000))
-        cs = "class A0 { public int M0() { return 0; } }\n" + "".join(
-            "class A%d : A%d { public int M%d() { return 0; } }\n" % (k, k - 1, k) for k in range(1, 2_000))
         rust = "trait T {\n" + "".join("fn d%d(&self) -> i32 { 0 }\n" % k for k in range(2_000)) + "}\n" + "".join(
             "struct U%d;\nimpl T for U%d {}\n" % (k, k) for k in range(2_000))
         for extract in (lambda: supervisor.cpp_object_api(supervisor.blank_code(cpp)),
                         lambda: supervisor.go_object_api(supervisor.blank_code(go, backticks=True)),
-                        lambda: supervisor.cs_object_api(supervisor.cs_strip_comments(cs), "A5"),
                         lambda: supervisor.rust_object_api(supervisor.blank_code(rust, rust=True))):
             started = time.perf_counter()
             with self.assertRaises(supervisor.SubmissionRefused):
@@ -8638,18 +8093,15 @@ class ExtractionBoundsTest(unittest.TestCase):
                                          "go_grader_source(")
 
     def test_relayed_params_bounded_csharp_and_java(self):
-        params = ", ".join("int a%d" % i for i in range(4_000))
-        src = ("class B { public int M(%s) { return 0; } }\n" % params
-               + "".join("class D%d : B {}\n" % k for k in range(30)))
-        ex = supervisor.cs_canonical_types(supervisor.cs_strip_comments(src))
-        self.assertGreater(supervisor.cs_relayed_params(ex)[0], supervisor.MAX_RELAYED_PARAMS)
-        # Constructeurs de TOUTES les classes, arités réduites comprises : 3 + 2 + 1 paramètres,
-        # trois entrées.
-        self.assertEqual((6, 3), supervisor.cs_relayed_params(
-            "class R { public R(int a, int b = 1, int c = 2) {} }"))
-        # Avant le choix de la classe que vise le harnais : canaris et cas réels ensemble.
-        self.assert_runner_checks_before(supervisor.run_csharp_rpc, "cs_student_class(",
-                                         "cs_grader_source(")
+        # C# : constructeurs, arités réduites comprises (3 + 2 + 1 paramètres, trois entrées), et
+        # implémentations d'interface recopiées dans CHAQUE classe qui l'implémente.
+        model = supervisor.cs_api_model("\n".join([
+            "T\t1\tclass\t\t\tR\t-\t\t-\t@2\t-", "C\t1\t10\tint int= int=",
+            "T\t2\tinterface\ta\t\tI\t-\t\t-\t\t-", "M\t2\t11\ta\tF\t\tint\tint int\t-",
+            "T\t3\tclass\t\t\tD\t-\t\t@1\t@2\t-"]))
+        self.assertEqual((3 + 1 + 1 + 1 + 1, 6 + 2 + 2 + 2 + 2), supervisor.cs_model_size(model))
+        # Sur l'API finale, avant la génération du noteur : canaris et cas réels ensemble.
+        self.assert_runner_checks_before(supervisor.run_csharp_rpc, "cs_grader_source(")
         self.assert_runner_checks_before(supervisor.run_java_rpc, "java_stub_file(",
                                          "java_grader_source(")
 
@@ -8673,9 +8125,9 @@ class ExtractionBoundsTest(unittest.TestCase):
         with self.assertRaises(supervisor.SubmissionRefused):
             supervisor.check_relayed_params(supervisor.c_signatures(ex, cpp=True),
                                             supervisor.cpp_object_api(ex))
-        cs = "class R {\n" + "".join("public int M%d() => 0;\n" % k for k in range(bound + 1)) + "}\n"
-        relayed, entries = supervisor.cs_relayed_params(cs)
-        self.assertEqual((0, bound + 1), (relayed, entries))
+        dump = "T\t1\tclass\t\t\tR\t-\t\t-\t\t-\n" + "".join(
+            "M\t1\t%d\t\tM%d\t\tint\t\t-\n" % (100 + k, k) for k in range(bound + 1))
+        self.assertEqual((bound + 1, 0), supervisor.cs_model_size(supervisor.cs_api_model(dump)))
         self.assertIn("extra_entries=entries", runner_source(supervisor.run_csharp_rpc))
         self.assertIn("extra_entries=", inspect.getsource(supervisor.run_java_rpc))
 
@@ -8683,27 +8135,6 @@ class ExtractionBoundsTest(unittest.TestCase):
         # 13 600 copies de champs (2 731 méthodes à récepteur pointeur, 5 champs) : noteur Go de
         # 495 Mo à la compilation. 20 000 copies admises rendaient l'OOM du conteneur possible.
         self.assertLessEqual(supervisor.MAX_FIELD_COPIES, 5_000)
-
-    def test_cs_class_choice_is_linear(self):
-        # Une expression par classe sur tout le harnais, et `not in` sur la liste des classes :
-        # ~7 600 classes vides en 100 Ko et un harnais de 10 Ko nommant la dernière tenaient le
-        # choix de la classe 6,3 s par cas (moodit-runner-csharp, 1 CPU) ; après : 0,03 s.
-        # Entrées UNIQUES à chaque appel : les fonctions sont mémoïsées.
-        counter = iter(range(10 ** 9))
-        def prepare(n):
-            k = next(counter)
-            source = "".join("class C%d {}\n" % i for i in range(n)) + "// %d\n" % k
-            harness = "return C%d.F() == 0; // %d\n" % (n - 1, k) + "x " * n
-            return source, harness
-        ratio = growth_ratio(supervisor.cs_student_class, prepare, 500, 8_000)
-        self.assertLess(ratio, 4, "choix de la classe C# quadratique (rapport %.1f)" % ratio)
-        source, harness = prepare(50)
-        self.assertEqual("C49", supervisor.cs_student_class(source, harness))
-        # `\bNom\b` : un nom qui n'est qu'une partie d'un mot ne désigne pas la classe.
-        self.assertEqual("Solution", supervisor.cs_student_class(
-            "class Aide {}\nclass Solution {}\n", "return Aide_bis.F() == 0;"))
-        self.assertEqual(["Q", "R"], supervisor.cs_namespaces(
-            "namespace Q { }\nnamespace R { }\nnamespace Q { }\n"))
 
     def test_go_embedded_types_are_deduplicated(self):
         # 19 000 lignes `B` dans une structure embarquée par 3 000 types : 57 millions de
@@ -9135,7 +8566,7 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertIn("while (moodit_fin > 0 && (((unsigned char) moodit_t[moodit_fin]) & 0xC0) == 0x80) {",
                       cpp)
         self.assertIn('fputs("%s", stderr);' % mark, cpp)
-        cs = supervisor.cs_grader_source([], "return true;", "N", "Compteur")
+        cs = supervisor.cs_grader_source("return true;", "N")
         self.assertIn("if (moodit_msg.Length > %s) {" % cap, cs)
         self.assertIn("int moodit_fin = char.IsHighSurrogate(moodit_msg[%d]) ? %d : %s;"
                       % (supervisor.GRADER_RELAY_CAP - 1, supervisor.GRADER_RELAY_CAP - 1, cap), cs)
@@ -9189,9 +8620,8 @@ class PlatformInterruptionTest(unittest.TestCase):
                      "-cp", ".", "MooditGrader"], "utf16"))
             if shutil.which("mcs") and shutil.which("mono"):
                 checks.append(("mcs hors BMP", "noteur.cs", supervisor.cs_grader_source(
-                    [], 'if (true) { throw new System.Exception("x" + string.Concat('
-                        'System.Linq.Enumerable.Repeat("😀", 3000))); }\nreturn true;',
-                    "NONCE42", "Compteur"),
+                    'if (true) { throw new System.Exception("x" + string.Concat('
+                    'System.Linq.Enumerable.Repeat("😀", 3000))); }\nreturn true;', "NONCE42"),
                     [["mcs", "-main:MooditGrader", "-out:noteur.exe", "noteur.cs"]],
                     ["mono", "noteur.exe"], "utf16"))
             if not checks:
@@ -9596,10 +9026,6 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertTrue(state.grader_lost)
         self.assertFalse(state.expired)
 
-    def test_csharp_top_level_structs_ignore_nested_ones(self):
-        self.assertEqual(frozenset({"P"}), supervisor._cs_top_level_structs(
-            "namespace N { struct P { } class Point { struct Q { } } } class Aide { struct Point { } }"))
-
     def test_unwritable_direct_sources_go_to_review(self):
         # /box rempli par le code soumis pendant le RPC : l'écriture des sources directes lève
         # ENOSPC. Le chemin direct n'a rien dit — relecture, pas un 0 « environnement ».
@@ -9992,8 +9418,13 @@ class ApiFromStartCodeTest(unittest.TestCase):
         self.assertFalse(supervisor.job_review("ok", [graded]))
 
     def test_every_compiled_runner_compiles_the_submission_alone_first(self):
-        for runner in (supervisor.run_c_rpc, supervisor.run_csharp_rpc,
-                       supervisor.run_go_rpc, supervisor.run_rust_rpc):
+        # C# : seule tentative, API lue par réflexion sur l'assemblage compilé (comme javap).
+        cs = inspect.getsource(supervisor.run_csharp_rpc)
+        self.assertNotIn("run_with_api_sources(", cs)
+        self.assertLess(cs.index('"-target:library"'), cs.index('"-main:MooditSrv.MooditServer"'))
+        self.assertLess(cs.index('"-main:MooditSrv.MooditServer"'), cs.index('"--api"'))
+        self.assertIn("api_mismatch_message(stderr_text)", cs)
+        for runner in (supervisor.run_c_rpc, supervisor.run_go_rpc, supervisor.run_rust_rpc):
             with self.subTest(runner=runner.__name__):
                 source = inspect.getsource(runner)
                 self.assertIn("seul.err", source)
@@ -10250,6 +9681,270 @@ class JavaOopProxyTest(unittest.TestCase):
             with self.subTest(harness=harness):
                 verdict, err = self._pair(self.GEN, harness)
                 self.assertEqual("PASS", verdict, err)
+
+
+class CsharpReflectionStubTest(unittest.TestCase):
+    """POO COMPLÈTE dans les bouchons C# (décision #116). L'API est l'inventaire par réflexion du
+    serveur compilé (`mono etu.exe --api`) : hiérarchie, interfaces (implémentations explicites
+    relayées), génériques réifiés (arguments de type sur le fil), opérateurs, propriétés, champs,
+    enums, et STRUCTURES en vraie sémantique de valeur — le bouchon porte l'état sérialisé, donc
+    `var b = a;` copie. Avant : une seule classe par question, structure à poignée partagée et
+    égalité comparant des poignées (contre-vérifiée)."""
+
+    # Inventaire RÉEL du serveur, sur un code soumis qui mêle tout cela (image runner C#).
+    DUMP = "\n".join(line.replace("|", "\t") for line in [
+        "T|33554437|interface|a||IForme|-||-||-",
+        "M|33554437|100663329|a|Aire||double||-",
+        "T|33554438|interface|a||IMap|-|T:|-||-",
+        "M|33554438|100663330|a|Appliquer|U:|!!0|x|-",
+        "M|33554438|100663331|a|Get||!0||-",
+        "P|33554438|Taille|a|int|100663332|-||-",
+        "T|33554439|class|||Cellule|-|T:|-|@33554438[!0]|-",
+        "C|33554439|100663333|!0",
+        "M|33554439|100663334||Appliquer|U:|!!0|x|-",
+        "F|33554439|67108874||v|!0",
+        "T|33554440|struct|s||Compteur|-||-|@33554437|-",
+        "M|33554440|100663337||Inc||void||-",
+        "M|33554440|100663338||Val||int||-",
+        "F|33554440|67108875||n|int",
+        "T|33554441|class|a||Animal|-||-||-",
+        "C|33554441|100663340|",
+        "M|33554441|100663341|a|Cri||string||-",
+        "M|33554441|100663342|s|Chat||@33554441||-",
+        "T|33554442|class|||Chat_|33554441||@33554441||-",
+        "C|33554442|100663343|",
+        "M|33554442|100663344||Cri||string||@",
+        "T|33554443|class|||MonErreur|-||x||-",
+        "C|33554443|100663345|int",
+        "M|33554443|100663346||Fois||int|int|-",
+        "F|33554443|67108876||Code|int",
+        "T|33554444|class|||Liste|-||x||-",
+        "C|33554444|100663347|",
+        "M|33554444|100663348||Somme||int||-",
+        "T|33554445|class|||Fraction|-||-||-",
+        "C|33554445|100663349|int int",
+        "M|33554445|100663350|sO|op_Equality||bool|@33554445 @33554445|-",
+        "M|33554445|100663351|sO|op_Inequality||bool|@33554445 @33554445|-",
+        "M|33554445|100663352||Equals||bool|object|B",
+        "M|33554445|100663353||GetHashCode||int||B",
+        "M|33554445|100663354|sO|op_Implicit||double|@33554445|-",
+        "M|33554445|100663355|sO|op_Explicit||@33554445|int|-",
+        "F|33554445|67108877|r|N|int",
+        "F|33554445|67108878|r|D|int",
+        "T|33554446|class|||Noeud|-||-||-",
+        "C|33554446|100663356|int @33554446",
+        "M|33554446|100663357||Dernier||@33554446||-",
+        "F|33554446|67108879||V|int",
+        "F|33554446|67108880||Suivant|@33554446",
+        "T|33554447|class|||Outer|-|T:|-||-",
+        "C|33554447|100663358|",
+        "T|33554448|class|||Inner|33554447|T:|-||-",
+        "C|33554448|100663359|!0",
+        "M|33554448|100663360||Get||!0||-",
+        "F|33554448|67108881||X|!0",
+        "T|33554449|class|as||Solution|-||-||-",
+        "M|33554449|100663361|s|F||string|int|-",
+        "M|33554449|100663362|s|F||string|long|-",
+        "M|33554449|100663363|s|F||string|double|-",
+        "M|33554449|100663364|s|F||string|char|-",
+        "M|33554449|100663365|s|F||string|object|-",
+        "M|33554449|100663366|s|Dec||decimal|decimal|-",
+        "M|33554449|100663367|s|Fl||float|float|-",
+        "M|33554449|100663368|s|Rien||object||-",
+        "M|33554449|100663369|s|Vide||@33554446||-",
+        "M|33554449|100663370|s|Lance||void||-",
+        "M|33554449|100663371|s|Echo||int|string|-",
+        "M|33554449|100663374|s|Fonc||x||-",
+        "M|33554449|100663375|s|Avec||int|x|-",
+        "F|33554449|67108882|s|Ev|x",
+        "T|33554450|struct|s||Sac|-||-||-",
+        "C|33554450|100663376|int",
+        "M|33554450|100663377||Ajout||void|int|-",
+        "M|33554450|100663378||N||int||-",
+        "F|33554450|67108883||L|x",
+        "T|33554451|struct|s||Paire|-|T:|-||-",
+        "C|33554451|100663379|!0 !0",
+        "M|33554451|100663380||Inverse||@33554451[!0]||-",
+        "F|33554451|67108884||A|!0",
+        "F|33554451|67108885||B|!0",
+        "T|33554452|struct|s||Grille|-||-||-",
+        "C|33554452|100663381|int",
+        "F|33554452|67108886||P|@33554451[int]",
+        "F|33554452|67108887|r|R|int",
+        "T|33554453|enum|sf||Droits|-||-||int",
+        "E|33554453|Aucun|0",
+        "E|33554453|Lire|1",
+        "E|33554453|Ecrire|2",
+        "T|33554454|class|as||Ext|-||-||-",
+        "M|33554454|100663382|sx|Carre||int|@33554446|-",
+    ])
+
+    def model(self):
+        return supervisor.cs_api_model(self.DUMP)
+
+    def test_type_references_are_parsed_strictly(self):
+        parse = supervisor.cs_parse_ref
+        self.assertEqual("int", parse("int"))
+        self.assertEqual(("g", 0), parse("!0"))
+        self.assertEqual(("mg", 1), parse("!!1"))
+        self.assertEqual(("n", "int"), parse("?int"))
+        self.assertEqual(("t", 5, ["int", ("g", 0)]), parse("@5[int,!0]"))
+        self.assertEqual(("i", "IComparable", [("t", 5, [])]), parse("#IComparable[@5]"))
+        for bad in ("x", "", "@5[", "@5]", "#IInconnue", "int[int]", "#IEquatable", "@5[int,]",
+                    "Int", "@", "!a", "?" * 40 + "int", "@1[" * 40 + "int" + "]" * 40):
+            self.assertIsNone(parse(bad), bad)
+
+    def test_inventory_lines_are_validated(self):
+        model = supervisor.cs_api_model("\n".join([
+            "T\t1\tclass\t\t\tBon\t-\t\t-\t\t-",
+            "T\t2\tclass\t\t\tMooditRpc\t-\t\t-\t\t-",      # espace réservé au noteur
+            "T\t3\tclass\t\t\t1Mauvais\t-\t\t-\t\t-",
+            "T\t4\tinterface\ta\t\tI\t-\t\t-\t\t-",
+            "T\t5\tclass\t\t\tDansI\t4\t\t-\t\t-",         # imbriquée dans une interface
+            "T\t6\tclass\t\t\tA\t7\t\t-\t\t-",             # englobants cycliques
+            "T\t7\tclass\t\t\tB\t6\t\t-\t\t-",
+            "T\t8\tclass\t\tQuiz.1x\tC\t-\t\t-\t\t-",       # espace de noms invalide
+            "T\t9\tclass\t\t\tOrpheline\t99\t\t-\t\t-",    # englobant absent
+            "M\t1\t10\t\tF\t\tint\tint x\t-",                # paramètre non transportable
+            "M\t1\t11\t\tG\t\tint\tint int=\t-",
+            "M\t1\tdouze\t\tH\t\tint\t\t-",
+            "M\t1\t13\t\t__mooditH\t\tint\t\t-",
+            "C\t1\t14\t",
+            "garbage"]))
+        self.assertEqual([1, 4], sorted(model))
+        self.assertEqual(["G"], [m["name"] for m in model[1]["methods"]])
+        self.assertEqual([("int", False), ("int", True)], model[1]["methods"][0]["params"])
+        self.assertEqual([{"tok": 14, "params": []}], model[1]["ctors"])
+
+    def test_stubs_reproduce_hierarchy_generics_and_value_types(self):
+        stub = supervisor.cs_stub_source(self.model())
+        # Interfaces, et leur implémentation relais pour un objet que rend le code soumis.
+        self.assertIn("public interface @IMap<@T> {", stub)
+        self.assertIn("    @T @Get();", stub)
+        self.assertIn("    int @Taille { get; }", stub)
+        self.assertNotIn("Appliquer", stub)                 # Func<T, U> : non transportable
+        self.assertIn("public sealed class MooditImpl_33554437 : global::MooditRt.MooditObjet, "
+                      "global::@IForme {", stub)
+        # Implémentation EXPLICITE dans la classe (Get et Taille y sont privées).
+        self.assertIn("public class @Cellule<@T> : global::MooditRt.MooditObjet, global::@IMap<@T> {", stub)
+        self.assertIn("@T global::@IMap<@T>.@Get() {", stub)
+        self.assertIn('("@33554438[" + global::MooditRt.MooditRpc.Tok(typeof(@T)) + "]")', stub)
+        # Structure : bouchon `struct` à état, mis à jour après chaque appel.
+        self.assertIn("public struct @Compteur : global::MooditRt.IMooditValeur, global::@IForme {", stub)
+        self.assertIn("internal string __mooditS;", stub)
+        self.assertIn("double global::@IForme.@Aire() {", stub)
+        self.assertIn("if (e != null) { __mooditS = e; }", stub)
+        self.assertIn("public override bool Equals(object o) { return global::MooditRt.MooditRpc"
+                      ".R<bool>(global::MooditRt.MooditRpc.Objet(\"eq\", global::MooditRt.MooditRpc"
+                      ".SoiV((\"@33554440\"), __mooditS), o)); }", stub)
+        self.assertIn("public struct @Paire<@T> : global::MooditRt.IMooditValeur {", stub)
+        self.assertIn("public global::@Paire<@T> @Inverse() {", stub)
+        self.assertIn("public global::@Paire<int> @P { get {", stub)
+        # Classe abstraite : pas de constructeur public, une implémentation relais imbriquée, et
+        # la classe privée qui en dérive, à sa place.
+        self.assertIn("public abstract class @Animal : global::MooditRt.MooditObjet {", stub)
+        self.assertNotIn("public @Animal(", stub)
+        self.assertIn("public sealed class MooditImpl : global::@Animal {", stub)
+        self.assertIn("    public class @Chat_ : global::@Animal {", stub)
+        self.assertNotIn("public string @Cri() {", stub.split("class @Chat_")[1].split("}\n}")[0])
+        # Mère du framework (Exception, List<int>) : racine des bouchons.
+        self.assertIn("public class @MonErreur : global::MooditRt.MooditObjet {", stub)
+        # Opérateurs, conversions ; Equals/GetHashCode redéfinis : relayés par la racine.
+        self.assertIn("public static bool operator ==(global::@Fraction a0, global::@Fraction a1) {", stub)
+        self.assertIn("public static implicit operator double(global::@Fraction a0) {", stub)
+        self.assertIn("public static explicit operator global::@Fraction(int a0) {", stub)
+        fraction = stub.split("class @Fraction")[1].split("\n}")[0]
+        self.assertNotIn("Equals", fraction)
+        self.assertIn("public int @N { get {", fraction)
+        self.assertNotIn("set {", fraction.split("public int @N")[1].split("\n")[0])
+        # Imbriquée dans un générique, extension, statiques surchargées, enum à drapeaux.
+        self.assertIn("public class @Outer<@T> : global::MooditRt.MooditObjet {", stub)
+        self.assertIn("    public class @Inner : global::MooditRt.MooditObjet {", stub)
+        self.assertIn("public static int @Carre(this global::@Noeud a0) {", stub)
+        self.assertIn("public static class @Solution {", stub)
+        self.assertEqual(5, stub.count("public static string @F("))
+        self.assertNotIn("@Fonc", stub)
+        self.assertNotIn("@Ev", stub)
+        self.assertIn("[global::System.Flags]\npublic enum @Droits : int {", stub)
+        self.assertIn("    @Ecrire = 2", stub)
+
+    def test_grader_imports_namespaces_and_has_no_shared_struct(self):
+        dump = "T\t1\tclass\t\tQuiz.Geo\tRect\t-\t\t-\t\t-\nC\t1\t2\tint int\nM\t1\t3\t\tAire\t\tint\t\t-"
+        grader = supervisor.cs_grader_source("return new Rect(2, 3).Aire() == 6;", "NONCE",
+                                             supervisor.cs_api_model(dump))
+        self.assertIn("using @Quiz.@Geo;\n", grader)
+        self.assertIn("namespace @Quiz.@Geo {", grader)
+        self.assertIn('public @Rect(int a0, int a1) : this(global::MooditRt.MooditRpc.Nouvelle(("@1"), '
+                      '"2", new object[] { a0, a1 })) { }', grader)
+        self.assertIn("return new Rect(2, 3).Aire() == 6;", grader)
+        self.assertIn('return global::MooditRt.MooditRpc.Verdict(Harnais, "NONCE");', grader)
+        # Plus aucune contre-vérification posée pour la sémantique de valeur C#.
+        self.assertNotIn("verify_pass", runner_source(supervisor.run_csharp_rpc))
+
+    def test_statics_of_other_classes_are_flattened_into_the_main_class(self):
+        # Comme en Java : `Solution.Doubler(5)` est noté quand Doubler est dans une classe à côté
+        # (privée comprise) ; l'appel est relayé à la classe qui DÉCLARE la méthode.
+        dump = "\n".join([
+            "T\t1\tclass\t\t\tSolution\t-\t\t-\t\t-", "C\t1\t10\t",
+            "T\t2\tclass\t\t\tOutils\t-\t\t-\t\t-",
+            "M\t2\t20\ts\tDoubler\t\tint\tint\t-",
+            "T\t3\tclass\t\t\tBoite\t-\tT:\t-\t\t-",
+            "M\t3\t30\ts\tVide\t\tint\t\t-"])
+        model = supervisor.cs_api_model(dump)
+        self.assertEqual(1, supervisor.cs_main_type(model, "return Solution.Doubler(5) == 10;"))
+        self.assertEqual(2, supervisor.cs_main_type(model, "return Outils.Doubler(5) == 10;"))
+        self.assertIsNone(supervisor.cs_main_type(model, "return true; // Solution.Doubler"))
+        self.assertIsNone(supervisor.cs_main_type(model, "return x.Solution.F();"))
+        grader = supervisor.cs_grader_source("return Solution.Doubler(5) == 10;", "N", model)
+        solution = grader.split("class @Solution")[1].split("\n}")[0]
+        self.assertIn('public static int @Doubler(int a0) {', solution)
+        self.assertIn('Appel(("@2"), "20", null, "-", new object[] { a0 }, out e)', solution)
+        self.assertNotIn("Vide", solution)  # classe générique : pas aplatie
+
+    def test_model_without_member_has_no_api(self):
+        enum_only = supervisor.cs_api_model("T\t1\tenum\ts\t\tE\t-\t\t-\t\tint\nE\t1\tA\t0")
+        self.assertFalse(supervisor.cs_model_has_api(enum_only))
+        ctor_only = supervisor.cs_api_model("T\t1\tclass\t\t\tSolution\t-\t\t-\t\t-\nC\t1\t2\t")
+        self.assertFalse(supervisor.cs_model_has_api(ctor_only))
+        self.assertTrue(supervisor.cs_model_has_api(self.model()))
+
+    def test_wire_is_tagged_and_identity_preserving(self):
+        grader = supervisor.cs_grader_source("return true;", "N")
+        server = supervisor.cs_server_source()
+        for tag in ("'H'", "'i'", "'l'", "'d'", "'o'", "'v'", "'e'"):
+            self.assertIn("case %s:" % tag, grader)
+            self.assertIn("case %s:" % tag, server)
+        # Même objet, même poignée (table d'identité) ; même poignée, même bouchon.
+        self.assertIn("new Dictionary<object, int>(new MooditIdentite())", server)
+        self.assertIn("if (CONNUS.TryGetValue(h, out connu)) { return connu; }", grader)
+        # Membres résolus par JETON parmi ceux que DÉCLARE un type soumis : ni le serveur, ni le
+        # framework ne sont atteignables par une requête.
+        self.assertIn("if (!Soumis(decl)) { throw new MooditAbsent(jm); }", server)
+        self.assertIn("decl.GetMembers(DECLARES)", server)
+        self.assertNotIn("ResolveMember", server)
+        # Inventaire sur les seules métadonnées : aucune valeur de champ statique lue.
+        inventory = server.split("static void Inventaire()")[1]
+        self.assertNotIn("GetValue(", inventory)
+        self.assertIn("GetRawConstantValue()", inventory)
+
+    def test_inventory_expiry_is_an_interruption(self):
+        message = supervisor.cs_inventory_aborted_message()
+        self.assertTrue(message.startswith(supervisor.TOOL_ABORTED))
+        source = inspect.getsource(supervisor.run_csharp_rpc)
+        self.assertIn("cs_inventory_aborted_message()", source)
+        self.assertLess(source.index('"--api"'), source.index("cs_api_model("))
+
+    @unittest.skipUnless(shutil.which("mcs") and shutil.which("mono"), "mcs et mono requis")
+    def test_grader_compiles_against_the_real_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "noteur.cs")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(supervisor.cs_grader_source(
+                    "var p = new Paire<int>(1, 2); var q = p; q.A = 5; return p.A == 1;", "N",
+                    self.model()))
+            done = subprocess.run(["mcs", "-main:MooditGrader", "-out:" + os.path.join(tmp, "n.exe"), path],
+                                  capture_output=True, text=True)
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -698,10 +698,11 @@ class DockerEvaluatorTest {
         assertThat(DockerEvaluator.compilesPerCase("cpp")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("go")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("java")).isEqualTo(3);
-        // Hors Java, le repli sur l'API du code soumis (#116) rejoue le cas entier, et le code
-        // soumis est compilé seul une fois par job : le mur compte les deux.
+        // En C, C++, Go et Rust, le repli sur l'API du code soumis (#116) rejoue le cas entier,
+        // et le code soumis est compilé seul une fois par job : le mur compte les deux. Java et C#
+        // lisent l'API sur le code soumis compilé : une seule tentative.
         assertThat(DockerEvaluator.attemptsPerCase("go")).isEqualTo(2);
-        assertThat(DockerEvaluator.attemptsPerCase("csharp")).isEqualTo(2);
+        assertThat(DockerEvaluator.attemptsPerCase("csharp")).isEqualTo(1);
         assertThat(DockerEvaluator.attemptsPerCase("java")).isEqualTo(1);
         assertThat(DockerEvaluator.toolsPerJobMs("go")).isEqualTo(90_000);
         assertThat(DockerEvaluator.toolsPerJobMs("java")).isZero();

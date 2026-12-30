@@ -277,21 +277,23 @@ public class DockerEvaluator {
     }
 
     /**
-     * Nombre de TENTATIVES complètes d'un cas : deux hors Java (#116). L'API est lue d'abord
-     * dans le code de départ ; si elle ne permet pas de faire tourner le harnais
-     * ({@code run_with_api_sources}), le cas est rejoué avec celle du code soumis — compilations,
-     * outils C/C++ (le budget des sondes repart à zéro) et, en C#, exécution de la paire
-     * comprises. Le code soumis décide de ce repli (il n'a qu'à ne pas fournir l'API de
-     * l'énoncé) : ne compter qu'une tentative rendait le mur plus court que le pire cas (#216).
+     * Nombre de TENTATIVES complètes d'un cas : deux en C, C++, Go et Rust (#116). L'API y est lue
+     * d'abord dans le code de départ ; si elle ne permet pas de faire tourner le harnais
+     * ({@code run_with_api_sources}), le cas est rejoué avec celle du code soumis — compilations
+     * et outils C/C++ (le budget des sondes repart à zéro) compris. Le code soumis décide de ce
+     * repli (il n'a qu'à ne pas fournir l'API de l'énoncé) : ne compter qu'une tentative rendait
+     * le mur plus court que le pire cas (#216). Une seule en Java et en C#, dont l'API est lue
+     * sur le code soumis COMPILÉ (javap ; inventaire par réflexion, dans le délai
+     * {@link #LIST_BUDGET_MS}).
      */
     static long attemptsPerCase(String runnerLanguage) {
-        return "java".equals(runnerLanguage) ? 1 : 2;
+        return "java".equals(runnerLanguage) || "csharp".equals(runnerLanguage) ? 1 : 2;
     }
 
     /**
      * Contre-vérification DIRECTE d'un cas en échec, ou réussi sur un objet relayé par poignée
-     * dont la sémantique de valeur compte — structure C#, égalité Java ou C#, comparaison ou
-     * copie d'un type Go — ou dont le harnais Java/Go attrape une erreur (#116,
+     * dont la sémantique de valeur compte — comparaison ou copie d'un type Go — ou dont le
+     * harnais Java/Go attrape une erreur (#116,
      * {@code cross_check} du superviseur) :
      * le harnais recompilé avec le code soumis, puis une exécution — une compilation et un temps
      * limite de plus, dans les six langages compilés. Le code soumis la déclenche à volonté (il
@@ -433,8 +435,8 @@ public class DockerEvaluator {
      * <p>Le budget porte un plancher PROPORTIONNEL (60 % du mur), en plus de la formule
      * stricte. Dériver le budget du seul pire cas THÉORIQUE (compilations au plafond de 90 s)
      * le faisait tomber à 1 s sous le plafond public de 4 min — le pire cas d'un SEUL cas y
-     * dépasse le mur entier (485 s en Java, 590 s en Go, Rust et C#, au temps limite par défaut,
-     * depuis les deux tentatives d'API et la contre-vérification directe) : le « Tester » du prof
+     * dépasse le mur entier (485 s en Java, 395 s en C#, 590 s en Go et Rust, au temps limite par
+     * défaut, depuis les deux tentatives d'API hors Java/C# et la contre-vérification directe) : le « Tester » du prof
      * ne notait qu'un cas, voire
      * aucun quand un canari passait en premier, sur les six langages compilés.
      *
