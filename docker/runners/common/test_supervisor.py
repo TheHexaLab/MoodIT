@@ -1862,6 +1862,16 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertEqual([("x", "i32"), ("y", "i32")], supervisor.rust_struct_fields(sup)["Point"])
         api = {t: [m[1] for m in methods] for t, _, methods in supervisor.rust_object_api(sup)}
         self.assertIn("somme", api.get("Point", []))
+        # Module IMBRIQUÉ (profondeur 2) : `pub(in crate)` vaut `pub(crate)`, relayé ;
+        # `pub(super)` ne remonte qu'à `a`, invisible du serveur.
+        deep = ("mod a { pub mod b {\n    pub struct P { pub(in crate) x: i32 }\n"
+                "    impl P { pub fn new(x: i32) -> P { P { x } }\n"
+                "             pub(in crate) fn double(&self) -> i32 { self.x * 2 }\n"
+                "             pub(super) fn cache(&self) -> i32 { 0 } } } }\nuse a::b::P;\n")
+        self.assertEqual([("x", "i32")], supervisor.rust_struct_fields(deep)["P"])
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.rust_object_api(deep)}
+        self.assertIn("double", api.get("P", []))
+        self.assertNotIn("cache", api.get("P", []))
 
     def test_rust_grader_reads_returns_strictly(self):
         # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
@@ -7090,6 +7100,54 @@ class Review246eTest(unittest.TestCase):
             [("int", "f", ["int"])], [], [("int", "f", ["int"])], [("int", "f", ["int"])], {f})
         self.assertEqual([("int", "f", ["int"])], statics)
         self.assertEqual([], instance)
+
+    def test_java_value_equality_classes_are_read_from_javap(self):
+        blocks = {
+            "Fraction": "final class Fraction {\n  public Fraction(int, int);\n"
+                        "  public boolean equals(java.lang.Object);\n}",
+            "Reduite": "class Reduite extends Fraction {\n  public Reduite(int, int);\n}",
+            "Point": "final class Point extends java.lang.Record {\n"
+                     "  public final boolean equals(java.lang.Object);\n}",
+            "Compte": "class Compte {\n  private boolean equals(java.lang.Object);\n"
+                      "  public static boolean equals(java.lang.Object);\n}",
+        }
+        supers = {"Reduite": "Fraction"}
+        self.assertEqual({"Fraction", "Reduite", "Point"},
+                         supervisor.java_equality_classes(blocks, supers))
+
+    def test_csharp_value_equality_is_detected(self):
+        found = supervisor.CS_VALUE_EQUALITY.search
+        self.assertTrue(found("public override bool Equals(object o) { return true; }"))
+        self.assertTrue(found("public override bool Equals(object? o) => true;"))
+        self.assertTrue(found("public static bool operator ==(F a, F b) => true;"))
+        self.assertFalse(found("public bool Egal(int x) { return x == 1; }"))
+
+    def test_go_handle_comparison_flags_cross_checking(self):
+        objects = [("Pile", [("NouvellePile", [], True)], [("int", "Taille", [])])]
+        self.assertTrue(supervisor.go_compares_handles(objects, {}, "return a != b"))
+        self.assertTrue(supervisor.go_compares_handles(objects, {}, "return reflect.DeepEqual(a, b)"))
+        self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
+        # Type CAPTURÉ (champs recopiés) : comparé par valeur des deux côtés, pas de drapeau.
+        self.assertFalse(supervisor.go_compares_handles(objects, {"Pile": [("n", "int")]}, "a != b"))
+        # Comparaison dans une chaîne ou un commentaire : ignorée.
+        self.assertFalse(supervisor.go_compares_handles(objects, {}, 'fmt.Println("a != b") // ==\nreturn true'))
+
+    def test_strings_travel_without_utf8_normalisation(self):
+        # Java et C# : unités UTF-16 (une demi-paire isolée survit) ; Go : octets en hexadécimal
+        # dans le JSON (un octet UTF-8 invalide survit), dans les deux sens.
+        java = supervisor.java_grader_source("return true;", "N") + supervisor.java_server_source(["Solution"])
+        self.assertEqual(2, java.count('String.format("%04x", (int) s.charAt(i))'))
+        self.assertNotIn("getBytes(java.nio.charset.StandardCharsets.UTF_8)", java)
+        cs = supervisor.cs_grader_source([], "return true;", "N", "Solution") + supervisor.cs_server_source(["Solution"])
+        self.assertEqual(2, cs.count('((int) c).ToString("x4")'))
+        self.assertNotIn("Encoding.UTF8.GetBytes(s)", cs)
+        server = supervisor.go_server_source([("string", "Inverse", ["string"])], [], {})
+        grader = supervisor.go_grader_source([("string", "Inverse", ["string"])], "return true", "N", [], {}, set())
+        self.assertIn("mooditReponse.Value = mooditVersFil(mooditValeur)", server)
+        self.assertIn("Inverse(mooditTexte(mooditDemande.Args[0]))", server)
+        self.assertIn('moodit_fmt.Sprintf("H%x", s)', server)
+        self.assertIn("req.Args, _ = mooditVersFil(req.Args).([]interface{})", grader)
+        self.assertIn("return mooditTexte(v)", grader)
 
     def test_go_embedded_type_on_one_line_with_a_semicolon(self):
         source = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"

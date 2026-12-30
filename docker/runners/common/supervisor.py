@@ -166,9 +166,10 @@ class ExitState:
         # expirée arrivait avec timed_out=False et passait pour une cause concluante : un code
         # lent à compiler se faisait accuser de sabotage.
         self.expired = False
-        # L'objet visé est une STRUCTURE C# du code soumis, proxifiée par un bouchon CLASSE :
-        # sémantique de référence côté noteur, un cas RÉUSSI y est donc aussi contre-vérifié
-        # (cross_check) — sinon `var b = a;` partageait l'objet et une réponse fausse passait.
+        # Objet relayé par POIGNÉE dont la sémantique de valeur compte : structure C# (bouchon
+        # CLASSE, `var b = a;` partage l'objet), égalité de valeur Java ou C# (`equals` comparait
+        # les poignées), type Go comparé par le harnais. Un cas RÉUSSI y est aussi
+        # contre-vérifié (cross_check) — sinon une réponse fausse passait.
         self.verify_pass = False
 
 
@@ -3013,6 +3014,30 @@ def java_inherited_statics(own_statics, superclasses):
     return result
 
 
+def java_equality_classes(blocks, superclasses):
+    """Classes soumises dont `equals(Object)` n'est pas celui d'Object : déclaré (non privé) par
+    elles ou par une classe mère soumise — un `record` compris, dont javap liste l'`equals`
+    généré. FONCTION PURE (testée).
+
+    Leur bouchon (une poignée) hérite de l'`equals` d'Object, qui compare deux POIGNÉES : un
+    harnais `!a.equals(b)` réussissait pour toute soumission (faux « réussi », jamais
+    contre-vérifié). Une telle classe fait contre-vérifier les réussites (ExitState.verify_pass)."""
+    declares = {name for name, block in blocks.items()
+                if any(re.search(r"\bboolean\s+equals\(java\.lang\.Object\)", line)
+                       and not re.search(r"\b(private|static)\b", line)
+                       for line in (block or "").splitlines())}
+    result = set()
+    for name in blocks:
+        current, seen = name, set()
+        while current in blocks and current not in seen:
+            seen.add(current)
+            if current in declares:
+                result.add(name)
+                break
+            current = superclasses.get(current)
+    return result
+
+
 def java_object_stub(source_name, ctors, method_list, statics=(), handle=True):
     """Bouchon d'une classe OBJET : constructeur → poignée, méthodes → appel sur la poignée.
 
@@ -3586,9 +3611,12 @@ final class MooditRpc {
 
     /** Mêmes codecs que le serveur : la chaîne ne voyage qu'en hexadécimal. */
     private static String hexe(String s) {
+        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : getBytes(UTF_8) changeait
+        // une demi-paire de substitution isolée en « ? », et l'argument arrivait mutilé —
+        // réponse juste notée fausse. Les deux programmes sont générés : même codec des deux côtés.
         StringBuilder sb = new StringBuilder("H");
-        for (byte x : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
-            sb.append(String.format("%02x", x));
+        for (int i = 0; i < s.length(); i++) {
+            sb.append(String.format("%04x", (int) s.charAt(i)));
         }
         return sb.toString();
     }
@@ -3596,11 +3624,11 @@ final class MooditRpc {
     private static String dehexe(String v) {
         v = v.trim();
         if (!v.startsWith("H")) { return v; }
-        byte[] out = new byte[(v.length() - 1) / 2];
+        char[] out = new char[(v.length() - 1) / 4];
         for (int i = 0; i < out.length; i++) {
-            out[i] = (byte) Integer.parseInt(v.substring(1 + i * 2, 3 + i * 2), 16);
+            out[i] = (char) Integer.parseInt(v.substring(1 + i * 4, 5 + i * 4), 16);
         }
-        return new String(out, java.nio.charset.StandardCharsets.UTF_8);
+        return new String(out);
     }
 
 }
@@ -3836,9 +3864,12 @@ public final class MooditServer {
 
     /** Chaîne → HEXADÉCIMAL sur le fil. Un ] ou un " dans la valeur cassait l'analyse. */
     private static String hexe(String s) {
+        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : getBytes(UTF_8) changeait
+        // une demi-paire de substitution isolée en « ? », et l'argument arrivait mutilé —
+        // réponse juste notée fausse. Les deux programmes sont générés : même codec des deux côtés.
         StringBuilder sb = new StringBuilder("H");
-        for (byte x : s.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
-            sb.append(String.format("%02x", x));
+        for (int i = 0; i < s.length(); i++) {
+            sb.append(String.format("%04x", (int) s.charAt(i)));
         }
         return sb.toString();
     }
@@ -3846,11 +3877,11 @@ public final class MooditServer {
     private static String dehexe(String v) {
         v = v.trim();
         if (!v.startsWith("H")) { return v; }
-        byte[] out = new byte[(v.length() - 1) / 2];
+        char[] out = new char[(v.length() - 1) / 4];
         for (int i = 0; i < out.length; i++) {
-            out[i] = (byte) Integer.parseInt(v.substring(1 + i * 2, 3 + i * 2), 16);
+            out[i] = (char) Integer.parseInt(v.substring(1 + i * 4, 5 + i * 4), 16);
         }
-        return new String(out, java.nio.charset.StandardCharsets.UTF_8);
+        return new String(out);
     }
 
     private static String encode(Object valeur) {
@@ -3948,7 +3979,7 @@ def go_reserved_names(names):
 # sur une réponse juste. Ces imports passent donc sous un alias `moodit_…`, sauf ceux que le
 # harnais du PROF peut utiliser par leur nom (fmt, math, strings), réservés ci-dessous.
 GO_GRADER_ALIASED = ("bufio", "crypto/rand", "encoding/hex", "encoding/json", "os")
-GO_SERVER_ALIASED = ("bufio", "encoding/json", "fmt", "os", "strings")
+GO_SERVER_ALIASED = ("bufio", "encoding/hex", "encoding/json", "fmt", "os", "strings")
 GO_HARNESS_PACKAGES = frozenset(("fmt", "math", "strings"))
 
 
@@ -4392,11 +4423,41 @@ type mooditRep struct {
     Value interface{} `json:"value"`
     Error string      `json:"error"`
 }
+
+// Chaîne en HEXADÉCIMAL dans le JSON (« H » + octets), comme sur le fil des autres langages :
+// encoding/json remplace tout octet UTF-8 INVALIDE par U+FFFD, et un exercice sur
+// utf8.ValidString("\\xff") recevait "\\uFFFD" — réponse juste notée fausse. Les deux
+// programmes importent encoding/hex sous l'alias moodit_hex (go_alias_imports).
+func mooditVersFil(v interface{}) interface{} {
+    switch x := v.(type) {
+    case string:
+        return mooditHexe(x)
+    case []interface{}:
+        // Sans `make` ni `byte` : le serveur partage le paquet du code soumis, et n'emploie
+        // que les identifiants prédéclarés de GO_SERVER_PREDECLARED.
+        out := []interface{}{}
+        for _, e := range x {
+            out = append(out, mooditVersFil(e))
+        }
+        return out
+    }
+    return v
+}
+
+func mooditTexte(v interface{}) string {
+    s := v.(string)
+    if len(s) > 0 && s[0] == 'H' {
+        if b, err := moodit_hex.DecodeString(s[1:]); err == nil {
+            return string(b)
+        }
+    }
+    panic("moodit: chaîne illisible")
+}
 '''
 
 
 GO_CONV = {"int": "int(mooditEntier(%s))", "int64": "mooditEntier(%s)",
-           "float64": "mooditNombre(%s)", "bool": "%s.(bool)", "string": "%s.(string)"}
+           "float64": "mooditNombre(%s)", "bool": "%s.(bool)", "string": "mooditTexte(%s)"}
 
 
 # Corps en `[^{}]*` et non `[^}]*` : sans accolade fermante, le motif courait de CHAQUE
@@ -4676,6 +4737,14 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
     return "\n\n".join(pieces)
 
 
+def go_compares_handles(grader_objects, field_list, harness):
+    """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) et que le harnais
+    compare (`==`, `!=`, reflect.DeepEqual) : ses réussites sont contre-vérifiées. PURE (testée).
+    Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
+    return (any(typ not in (field_list or {}) for typ, _, _ in grader_objects)
+            and bool(re.search(r"==|!=|\bDeepEqual\b", blank_code(harness or ""))))
+
+
 def go_object_dispatch(obj_list, field_list=None):
     """Aiguillage OBJET côté étudiant : construit et appelle POUR DE VRAI. PURE (testée).
 
@@ -4764,6 +4833,10 @@ import (
 // risque de collision : les bouchons vivent au niveau du paquet, `math.X` sous son espace.
 var _ = math.Abs
 %s
+func mooditHexe(s string) string {
+    return "H" + hex.EncodeToString([]byte(s))
+}
+
 var mooditLecteur = bufio.NewReader(os.Stdin)
 
 // Identifiant IMPRÉVISIBLE par appel : sans lui, le code noté — dont le stdout EST le canal de
@@ -4828,6 +4901,7 @@ func mooditAppel(nom string, args []interface{}) interface{} {
 func mooditEnvoie(req mooditReq) interface{} {
     id := mooditId()
     req.Id = id
+    req.Args, _ = mooditVersFil(req.Args).([]interface{})
     // json.Marshal ECHOUE sur NaN et sur +/-Inf. L'erreur ignoree donnait une ligne VIDE, que
     // le decodeur d'en face rejette : les deux processus s'attendaient et le cas consommait tout
     // son temps limite pour rendre « Interrompu » au lieu d'un verdict.
@@ -4937,12 +5011,18 @@ def go_server_source(methods, obj_list=(), field_list=None):
 
 import (
     "bufio"
+    "encoding/hex"
     "encoding/json"
     "fmt"
     "os"
     "strings"
 )
 %s
+// `%%x` d'une chaîne : ses OCTETS en hexadécimal, sans `byte` (cf. mooditVersFil).
+func mooditHexe(s string) string {
+    return fmt.Sprintf("H%%x", s)
+}
+
 func mooditNombre(v interface{}) float64 {
     if n, ok := v.(json.Number); ok {
         f, _ := n.Float64()
@@ -5010,7 +5090,7 @@ func mooditServe() {
                     panic("fonction inconnue : " + mooditDemande.Name)
                 }
             }
-            mooditReponse.Value = mooditValeur
+            mooditReponse.Value = mooditVersFil(mooditValeur)
         }()
         brut, errRep := json.Marshal(mooditReponse)
         if errRep != nil {
@@ -7333,7 +7413,7 @@ def _rust_impl_entries(source):
         # fonctions `pub` / `pub(crate)` — une aide privée (`fn carre_x(&self)`) relayée faisait
         # refuser tout le serveur (E0624). Celles d'un `impl Trait` suivent la visibilité du
         # trait (cf. _rust_trait_resolutions).
-        # `pub(super)` / `pub(in crate)` ne valent que dans un module de PREMIER niveau
+        # `pub(super)` / `pub(in super)` ne valent que dans un module de PREMIER niveau
         # (profondeur 1) : ils y remontent à la racine, que voit `moodit_srv`.
         if depths[impl.start("kw")] != 0 and not impl.group("trait"):
             visible = RUST_ROOT_VISIBLE if depths[impl.start("kw")] == 1 else RUST_CRATE_VISIBLE
@@ -7357,10 +7437,10 @@ def _rust_impl_entries(source):
 
 
 # Visibilités qui laissent `mod moodit_srv` (enfant de la racine) voir un élément de module :
-# `pub` et `pub(crate)` partout ; `pub(super)` et `pub(in crate)` seulement depuis un module de
-# premier niveau, d'où ils remontent à la racine.
-RUST_CRATE_VISIBLE = r"\bpub(?:\(\s*crate\s*\))?"
-RUST_ROOT_VISIBLE = r"\bpub(?:\(\s*(?:crate|super|in\s+crate)\s*\))?"
+# `pub`, `pub(crate)` et `pub(in crate)` partout ; `pub(super)` et `pub(in super)` seulement
+# depuis un module de premier niveau, d'où ils remontent à la racine.
+RUST_CRATE_VISIBLE = r"\bpub(?:\(\s*(?:crate|in\s+crate)\s*\))?"
+RUST_ROOT_VISIBLE = r"\bpub(?:\(\s*(?:crate|super|in\s+(?:crate|super))\s*\))?"
 
 MAX_RUST_MODULE_DEPTH = 32
 
@@ -8318,6 +8398,15 @@ CS_READ = {"int": "int.Parse(v)", "long": "long.Parse(v)",
               "bool": "bool.Parse(v)", "string": "MooditRpc.Dehexe(v)"}
 
 
+# Égalité de VALEUR déclarée dans le code soumis (C#) : `Equals(object)` redéfini, ou
+# `operator ==` / `!=`. Le bouchon est une classe à poignée, et son égalité héritée d'object
+# comparait deux POIGNÉES — `!a.Equals(b)` réussissait pour toute soumission (faux « réussi »,
+# jamais contre-vérifié) : les réussites sont alors contre-vérifiées (ExitState.verify_pass).
+# Code passé par cs_canonical_types (`System.Object` → `object`).
+CS_VALUE_EQUALITY = re.compile(
+    r"\boverride\s+bool\s+Equals\s*\(\s*object\s*\??\s+\w+\s*\)|\boperator\s*(?:==|!=)")
+
+
 def cs_object_stub(klass, ctors, method_list):
     """Bouchons OBJET C# : constructeur → poignée, méthodes d'instance → appel sur la poignée.
 
@@ -8397,19 +8486,22 @@ public static class MooditRpc {
         // null voyage en JETON « N » (une chaîne, même vide, commence par « H ») : rendu par
         // « H » vide, il arrivait en "" — `== null` noté faux sur une réponse juste.
         if (s == null) { return "N"; }
-        byte[] brut = global::System.Text.Encoding.UTF8.GetBytes(s);
-        return "H" + BitConverter.ToString(brut).Replace("-", "").ToLowerInvariant();
+        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : UTF8.GetBytes changeait une
+        // demi-paire de substitution isolée en U+FFFD — réponse juste notée fausse.
+        var sb = new global::System.Text.StringBuilder("H");
+        foreach (char c in s) { sb.Append(((int) c).ToString("x4")); }
+        return sb.ToString();
     }
 
     public static string Dehexe(string v) {
         v = (v ?? "").Trim();
         if (v == "N") { return null; }
         if (!v.StartsWith("H")) { return v; }
-        byte[] octets = new byte[(v.Length - 1) / 2];
-        for (int i = 0; i < octets.Length; i++) {
-            octets[i] = Convert.ToByte(v.Substring(1 + i * 2, 2), 16);
+        char[] unites = new char[(v.Length - 1) / 4];
+        for (int i = 0; i < unites.Length; i++) {
+            unites[i] = (char) Convert.ToUInt16(v.Substring(1 + i * 4, 4), 16);
         }
-        return global::System.Text.Encoding.UTF8.GetString(octets);
+        return new string(unites);
     }
 
     public static string Id() {
@@ -8542,19 +8634,22 @@ public static class MooditServer {
         // null voyage en JETON « N » (une chaîne, même vide, commence par « H ») : rendu par
         // « H » vide, il arrivait en "" — `== null` noté faux sur une réponse juste.
         if (s == null) { return "N"; }
-        byte[] brut = global::System.Text.Encoding.UTF8.GetBytes(s);
-        return "H" + BitConverter.ToString(brut).Replace("-", "").ToLowerInvariant();
+        // Unités UTF-16 (4 chiffres chacune) et non octets UTF-8 : UTF8.GetBytes changeait une
+        // demi-paire de substitution isolée en U+FFFD — réponse juste notée fausse.
+        var sb = new global::System.Text.StringBuilder("H");
+        foreach (char c in s) { sb.Append(((int) c).ToString("x4")); }
+        return sb.ToString();
     }
 
     public static string Dehexe(string v) {
         v = (v ?? "").Trim();
         if (v == "N") { return null; }
         if (!v.StartsWith("H")) { return v; }
-        byte[] octets = new byte[(v.Length - 1) / 2];
-        for (int i = 0; i < octets.Length; i++) {
-            octets[i] = Convert.ToByte(v.Substring(1 + i * 2, 2), 16);
+        char[] unites = new char[(v.Length - 1) / 4];
+        for (int i = 0; i < unites.Length; i++) {
+            unites[i] = (char) Convert.ToUInt16(v.Substring(1 + i * 4, 4), 16);
         }
-        return global::System.Text.Encoding.UTF8.GetString(octets);
+        return new string(unites);
     }
 
     static object[] Convertis(ParameterInfo[] attendus, string[] parts, int depart) {
@@ -9618,6 +9713,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                 harness = body_text.split("__MOODIT_HARNAIS__", 1)[1].lstrip("\n")
     shells = [(name, None, None) for name in class_statics
               if name not in {o[0] for o in obj_list}]
+    stubbed = {o[0] for o in obj_list} | ({klass} if own_ctors and own_instance else set())
+    if stubbed & java_equality_classes(blocks, superclasses):
+        EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [name for name, _, _ in obj_list + shells if "." not in name], harness)
     if shadowed:
@@ -9773,7 +9871,7 @@ def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, stu
     # Premier niveau seulement, des deux côtés : une `struct Point` imbriquée ailleurs ne change
     # pas la nature de la classe `Point` visée.
     student_structs = _cs_top_level_structs(student_extraction)
-    if klass and klass in student_structs:
+    if klass and (klass in student_structs or CS_VALUE_EQUALITY.search(student_extraction)):
         EXIT_STATE.verify_pass = True
     if (klass and reference != student_extraction
             and klass in cs_top_level_classes(reference)
@@ -10431,6 +10529,11 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
     if packages:
         return None, go_package_message(packages)
     grader_methods, grader_objects = go_without_hidden(method_list, obj_list, hidden)
+    # Type relayé PAR POIGNÉE (champs non capturés) que le harnais peut comparer (`==`, `!=`,
+    # reflect.DeepEqual) : deux bouchons se comparent par poignée, pas par valeur — `a != b`
+    # réussissait pour toute soumission. Les réussites sont contre-vérifiées (verify_pass).
+    if go_compares_handles(grader_objects, field_list, harness):
+        EXIT_STATE.verify_pass = True
 
     # Deux modules Go indépendants : le harnais n'est NI compilé avec le code étudiant, NI
     # présent dans l'arborescence que son processus peut lire.
@@ -11142,16 +11245,17 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return outcome, compile_error
     if (outcome is not None and outcome.passed and verify_pass and outcome.ran
             and not (outcome.skipped or outcome.timed_out or outcome.killed or outcome.cause)):
-        # Structure C# proxifiée par une classe (ExitState.verify_pass) : la réussite du noteur
-        # ne vaut que si le chemin direct, sémantique de valeur réelle, l'accorde. Son jeton
+        # Objet relayé par poignée dont la sémantique de VALEUR compte (ExitState.verify_pass :
+        # structure C#, égalité de valeur Java ou C#, type Go comparé) : la réussite du noteur
+        # ne vaut que si le chemin direct, sémantique réelle, l'accorde. Son jeton
         # n'est pas secret : un faussaire qui l'imite garde la réussite, mais une réponse
         # honnêtement fausse (copie attendue, partage obtenu) ne passe plus.
         verdict, _ = direct()
         if verdict == DIRECT_PASS:
             return outcome, compile_error
         return None, api_mismatch_message(
-            "l'objet visé est une structure dans le code soumis : le noteur, qui le partage par "
-            "référence, a réussi là où l'appel direct ne réussit pas")
+            "le noteur, qui manipule les objets par poignée (copie partagée, égalité comparée "
+            "sur les poignées), a réussi là où l'appel direct ne réussit pas")
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error
