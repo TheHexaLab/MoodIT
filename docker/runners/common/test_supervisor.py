@@ -7162,6 +7162,23 @@ class Review246eTest(unittest.TestCase):
         # Comparaison dans une chaîne ou un commentaire : ignorée.
         self.assertFalse(supervisor.go_compares_handles(objects, {}, 'note := "a != b" // ==\nreturn note > ""'))
 
+    def test_harness_is_inserted_verbatim_in_every_compiled_program(self):
+        # Une chaîne sur PLUSIEURS lignes garde sa valeur (indentée, `a<saut>b` devenait
+        # `a<saut>    b` : 0 sans relecture sur une réponse juste) ; U+2028 et \x0c restent dans
+        # leur chaîne (splitlines() y coupait).
+        go = 'attendu := `a\nb`\nreturn Joindre("a", "b") == attendu + "\u2028\x0c"'
+        self.assertIn(go, supervisor.go_grader_source([("string", "Joindre", ["string", "string"])],
+                                                      go, "N", [], {}, set()))
+        self.assertIn(go, supervisor.direct_go_source(go))
+        rust = 'let attendu = "a\nb";\nf() == attendu'
+        self.assertIn(rust, supervisor.direct_rust_source("fn f() -> String { String::new() }", rust))
+        cpp = 'const char *a = R"(x\ny)";\nreturn f() == 1;'
+        self.assertIn(cpp, supervisor.direct_c_source("int f(){return 1;}", cpp, cpp=True))
+        cs = 'string a = @"x\ny";\nreturn a.Length == 3;'
+        self.assertIn(cs, supervisor.cs_grader_source([], cs, "N", "Solution"))
+        java = 'String a = "x\u2028y";\nreturn a.length() == 3;'
+        self.assertIn(java, supervisor.java_grader_source(java, "N"))
+
     def test_strings_travel_without_utf8_normalisation(self):
         # Java et C# : unités UTF-16 (une demi-paire isolée survit) ; Go : octets en hexadécimal
         # dans le JSON (un octet UTF-8 invalide survit), dans les deux sens.
@@ -9647,7 +9664,7 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertTrue(c.startswith("#define main __moodit_student_main\n"))
         self.assertLess(c.index("int main(void){return 0;}"), c.index("#undef main"))
         self.assertLess(c.index("#undef main"), c.index("#include <math.h>"))
-        self.assertIn("    return 1;", c)
+        self.assertIn("{\nreturn 1;\n}", c)   # harnais mot pour mot (harness_verbatim)
         self.assertNotIn("catch", c)
         macros = supervisor.direct_c_source("#define return return 1 ||\n# define N 3\n"
                                             "/* #define CACHE 1 */\nint f(void){return N;}",

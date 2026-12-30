@@ -3685,8 +3685,20 @@ __CORPS__
 
 
 def indent_java(body):
-    """Corps du harnais indenté dans la méthode. FONCTION PURE (testée)."""
-    return "\n".join("        " + l if l.strip() else l for l in (body or "").splitlines())
+    """Corps du harnais dans la méthode, MOT POUR MOT (cf. harness_verbatim). PURE (testée)."""
+    return harness_verbatim(body)
+
+
+def harness_verbatim(code):
+    """Harnais inséré TEL QUEL dans un programme généré. FONCTION PURE (testée).
+
+    Il était indenté ligne à ligne : une chaîne qui s'étend sur plusieurs lignes (brute Go entre
+    accents graves, chaîne Rust, `R"(…)"` C++, `@"…"` C#, ligne continuée en C) changeait de
+    valeur — `a<saut>b` devenait `a<saut>    b`, les deux chemins s'accordaient sur « faux »,
+    et une réponse juste recevait 0 sans relecture (revue #246). Et `splitlines()` coupait
+    aussi sur U+2028, U+0085 ou le saut de page, que Java et Go laissent dans une chaîne. Seule
+    une fin de fichier est retirée ; l'indentation n'a de sens dans aucun de ces langages."""
+    return (code or "").rstrip("\r\n")
 
 
 # Serveur RPC du code soumis (cf. java_server_source, qui qualifie les types de java.lang).
@@ -5014,7 +5026,7 @@ func main() {
 }
 ''', GO_GRADER_ALIASED) % (GO_RPC_RUNTIME, "\n\n".join(stubs),
                            go_object_stub(obj_list, field_list, pointer_methods),
-       "\n".join("    " + l if l.strip() else l for l in (harness_code or "").splitlines()),
+       harness_verbatim(harness_code),
        nonce)
 
 
@@ -7123,8 +7135,7 @@ static void moodit_identifiant(char *sortie) {
 ''' + "\n\n".join(stubs) + "\n\n" + renames + cpp_object_stub(obj_list) + r'''
 
 static int moodit_harnais(void) {
-''' + "\n".join("    " + l if l.strip() else l
-                for l in (harness_code or "").splitlines()) + r'''
+''' + harness_verbatim(harness_code) + r'''
 }
 
 int main(void) {
@@ -8204,7 +8215,7 @@ fn main() {
     ::std::process::exit(1);
 }
 ''' % ("\n\n".join(stubs), rust_object_stub(obj_list, field_list),
-       "\n".join("    " + l if l.strip() else l for l in (harness_code or "").splitlines()),
+       harness_verbatim(harness_code),
        nonce)
 
 
@@ -8633,8 +8644,7 @@ public static class MooditGrader {
     }
 }
 ''' % (klass, cs_object_stub(klass, ctors, instance), "\n\n".join(stubs),
-       "\n".join("        " + l if l.strip() else l
-                 for l in (harness_code or "").splitlines()), nonce)
+       harness_verbatim(harness_code), nonce)
 
 
 def cs_server_source(classes, namespaces=()):
@@ -10743,8 +10753,9 @@ DIRECT_LANGUAGES = ("c", "cpp", "java", "csharp", "go", "rust")
 
 
 def indent_body(code, prefix="    "):
-    """Corps indenté ligne à ligne (lignes vides laissées vides). PURE."""
-    return "\n".join(prefix + l if l.strip() else l for l in (code or "").splitlines())
+    """Harnais d'un programme DIRECT, mot pour mot (harness_verbatim : `prefix` n'est plus
+    appliqué, il déformait les chaînes sur plusieurs lignes). PURE."""
+    return harness_verbatim(code)
 
 
 C_MACRO_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)", re.M)
