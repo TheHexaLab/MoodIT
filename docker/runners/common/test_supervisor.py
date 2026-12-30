@@ -7116,6 +7116,15 @@ class Review246eTest(unittest.TestCase):
         supers = {"Reduite": "Fraction"}
         self.assertEqual({"Fraction", "Reduite", "Point", "Surcharge"},
                          supervisor.java_equality_classes(blocks, supers))
+        # Mère du JDK à égalité de valeur ; Enum et Object, non.
+        jdk = {"Pile": "class Pile extends java.util.ArrayList<java.lang.Integer> {\n}",
+               "Couleur": "final class Couleur extends java.lang.Enum<Couleur> {\n}",
+               "Simple": "class Simple {\n}"}
+        self.assertEqual({"Pile"}, supervisor.java_equality_classes(
+            jdk, {"Pile": "java.util.ArrayList", "Couleur": "java.lang.Enum", "Simple": None}))
+        # Interface soumise qui déclare un `equals` par défaut : toutes les classes.
+        self.assertEqual(set(jdk), supervisor.java_equality_classes(
+            jdk, {}, ["interface Egal {\n  public default boolean equals(Point);\n}"]))
 
     def test_csharp_value_equality_is_detected(self):
         found = supervisor.CS_VALUE_EQUALITY.search
@@ -7126,6 +7135,8 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(found("public override bool Equals(System.Object o) { return true; }"))
         self.assertTrue(found("public sealed override bool Equals([AllowNull] object o) => true;"))
         self.assertTrue(found("public bool Equals(Point o) { return true; }"))
+        self.assertTrue(found("bool IEquatable<Fraction>.Equals(Fraction o) { return true; }"))
+        self.assertTrue(found("public bool Equals<T>(T o) { return true; }"))
         self.assertFalse(found("public bool Egal(int x) { return x == 1; }"))
 
     def test_go_handle_comparison_flags_cross_checking(self):
@@ -7133,6 +7144,9 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "return a != b"))
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "return reflect.DeepEqual(a, b)"))
         self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
+        # Constructeur qui rend une VALEUR : `q := p` partage l'objet, contre-vérifié.
+        valued = [("Pile", [("NouvellePile", [], False)], [("int", "Taille", [])])]
+        self.assertTrue(supervisor.go_compares_handles(valued, {}, "q := p; return q.Taille() > 0"))
         # Type CAPTURÉ (champs recopiés) : comparé par valeur des deux côtés, pas de drapeau.
         self.assertFalse(supervisor.go_compares_handles(objects, {"Pile": [("n", "int")]}, "a != b"))
         # Chaîne BRUTE qui contient un guillemet : la comparaison qui suit compte toujours.
@@ -9182,7 +9196,8 @@ class PlatformInterruptionTest(unittest.TestCase):
 
 class DirectCrossCheckTest(unittest.TestCase):
     """#116 : contre-vérification DIRECTE. Un 0 n'est mis que si le chemin sans pont l'accorde ;
-    son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant."""
+    son « vrai » ne fait jamais réussir un cas, il l'envoie à l'enseignant — sauf pour garder une
+    réussite du noteur déjà acquise et contre-vérifiée (ExitState.verify_pass)."""
 
     def test_execute_case_cross_checks_real_cases_only(self):
         # Garde de execute_case : un canari ne passe JAMAIS par le chemin direct (falsifiable :
@@ -9463,6 +9478,14 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIsNone(out)
         self.assertEqual(supervisor.DIRECT_PASS_UNCONFIRMED, err)
         self.assertTrue(supervisor.needs_review(err))
+        # Direct qui ne COMPILE pas : le diagnostic suit, pour l'enseignant.
+        state = supervisor.ExitState(0)
+        state.verify_pass = True
+        (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_NOBUILD, "CS0122: inaccessible"),
+                                       language="csharp", state=state)
+        self.assertIsNone(out)
+        self.assertTrue(err.startswith(supervisor.DIRECT_PASS_UNCONFIRMED))
+        self.assertIn("CS0122: inaccessible", err)
         state = supervisor.ExitState(0)
         state.verify_pass = True
         (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_PASS, None),

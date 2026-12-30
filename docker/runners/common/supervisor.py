@@ -3014,11 +3014,22 @@ def java_inherited_statics(own_statics, superclasses):
     return result
 
 
-def java_equality_classes(blocks, superclasses):
+# Classes mères HORS du code soumis dont l'`equals` est celui d'Object (identité, comme le
+# bouchon) ou final et d'identité (Enum). `Record` : son `equals` est déclaré par le record
+# lui-même, que javap liste. Toute autre (ArrayList, HashMap…) a une égalité de valeur.
+JAVA_IDENTITY_PARENTS = frozenset(("java.lang.Object", "java.lang.Enum", "java.lang.Record"))
+
+
+def java_equality_classes(blocks, superclasses, interface_blocks=()):
     """Classes soumises dont `equals(Object)` n'est pas celui d'Object : déclaré (non privé) par
     elles ou par une classe mère soumise — un `record` compris, dont javap liste l'`equals`
     généré. FONCTION PURE (testée). Une SURCHARGE `equals(Point)` compte aussi : entre deux
     `Point`, Java la choisit en direct, alors que le bouchon prend l'`equals` d'Object.
+
+    Comptent aussi : une classe dont la chaîne de mères SORT du code soumis vers une classe du
+    JDK à égalité de valeur (`extends ArrayList<Integer>`, hors JAVA_IDENTITY_PARENTS), et,
+    si une interface soumise déclare un `equals` (`default boolean equals(Point o)`), toutes
+    les classes — large exprès : un faux positif ne coûte qu'une exécution directe.
 
     Leur bouchon (une poignée) hérite de l'`equals` d'Object, qui compare deux POIGNÉES : un
     harnais `!a.equals(b)` réussissait pour toute soumission (faux « réussi », jamais
@@ -3027,6 +3038,8 @@ def java_equality_classes(blocks, superclasses):
                 if any(re.search(r"\bboolean\s+equals\([^,()]+\)", line)
                        and not re.search(r"\b(private|static)\b", line)
                        for line in (block or "").splitlines())}
+    if any(re.search(r"\bboolean\s+equals\([^,()]+\)", block or "") for block in interface_blocks):
+        return set(blocks)
     result = set()
     for name in blocks:
         current, seen = name, set()
@@ -3036,6 +3049,9 @@ def java_equality_classes(blocks, superclasses):
                 result.add(name)
                 break
             current = superclasses.get(current)
+        else:
+            if current is not None and current not in blocks and current not in JAVA_IDENTITY_PARENTS:
+                result.add(name)
     return result
 
 
@@ -4739,10 +4755,16 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
 
 
 def go_compares_handles(grader_objects, field_list, harness):
-    """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) et que le harnais
-    compare (`==`, `!=`, reflect.DeepEqual) : ses réussites sont contre-vérifiées. PURE (testée).
+    """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) que le harnais
+    compare (`==`, `!=`, reflect.DeepEqual), ou qui se construit en VALEUR (copie partagée) :
+    ses réussites sont contre-vérifiées. PURE (testée).
     Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
-    return (any(typ not in (field_list or {}) for typ, _, _ in grader_objects)
+    handles = [(typ, ctors) for typ, ctors, _ in grader_objects if typ not in (field_list or {})]
+    # Constructeur qui rend une VALEUR (`func NewPile() Pile`) : `q := p` recopie la poignée,
+    # et les deux variables partagent l'objet de l'étudiant, là où Go en ferait deux valeurs.
+    if any(not pointer for _, ctors in handles for _, _, pointer in ctors):
+        return True
+    return (bool(handles)
             and bool(re.search(r"==|!=|\bDeepEqual\b", blank_code(harness or "", backticks=True))))
 
 
@@ -8404,9 +8426,11 @@ CS_READ = {"int": "int.Parse(v)", "long": "long.Parse(v)",
 # comparait deux POIGNÉES — `!a.Equals(b)` réussissait pour toute soumission (faux « réussi »,
 # jamais contre-vérifié) : les réussites sont alors contre-vérifiées (ExitState.verify_pass).
 # TOUTE méthode `bool Equals(…)` compte, quels que soient ses modificateurs et son paramètre
-# (`Object`, `System.Object`, `IEquatable<Point>` → `Equals(Point o)`) : large exprès, le prix
+# (`Object`, `System.Object`, `IEquatable<Point>` → `Equals(Point o)`, implémentation
+# explicite `bool IEquatable<Point>.Equals(…)`, générique `Equals<T>(…)`) : large exprès, le prix
 # d'un faux positif n'est qu'une exécution directe.
-CS_VALUE_EQUALITY = re.compile(r"\bbool\s+Equals\s*\(|\boperator\s*(?:==|!=)")
+CS_VALUE_EQUALITY = re.compile(
+    r"\bbool\s+(?:[\w.]+(?:<[^<>;{}]*>)?\s*\.\s*)?Equals\s*[<(]|\boperator\s*(?:==|!=)")
 
 
 def cs_object_stub(klass, ctors, method_list):
@@ -9626,9 +9650,11 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     apis, parents = {}, {}
     superclasses = {}      # classe -> sa classe mère (None sans `extends`)
     statics_only = {}      # classe ou interface sans objet transportable -> ses statiques
+    interface_blocks = []  # blocs javap des interfaces soumises (java_equality_classes)
     for block in re.split(r"(?=^Compiled from )", javap, flags=re.M):
         interface, defaults = java_interface_defaults(block)
         if interface:
+            interface_blocks.append(block)
             # Interface du code soumis : ses méthodes `default` comptent comme héritées, et
             # celles des interfaces qu'elle étend aussi (`interface Polygone extends Forme`).
             apis[interface] = ((), defaults)
@@ -9716,7 +9742,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     shells = [(name, None, None) for name in class_statics
               if name not in {o[0] for o in obj_list}]
     stubbed = {o[0] for o in obj_list} | ({klass} if own_ctors and own_instance else set())
-    if stubbed & java_equality_classes(blocks, superclasses):
+    if stubbed & java_equality_classes(blocks, superclasses, interface_blocks):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [name for name, _, _ in obj_list + shells if "." not in name], harness)
@@ -10654,7 +10680,10 @@ def substitute_placeholders(case_dir, mapping):
 # non plus avec le harnais (le `void main()` C++ y aurait été rattrapé sans qu'on le prévoie).
 #
 # Ce chemin est FALSIFIABLE (le harnais y est dans le processus étudiant) et ne sert donc
-# qu'à DOUTER : son « vrai » ne fait jamais réussir un cas, il l'envoie en relecture. Un code
+# qu'à DOUTER : son « vrai » ne fait jamais réussir un cas, il l'envoie en relecture. Seule
+# exception, la réussite CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont
+# la sémantique de valeur compte) : le noteur a déjà réussi, et le « vrai » direct la garde —
+# un code qui forge ce « vrai » retrouve la réussite qu'il avait sans contre-vérification. Un code
 # soumis qui le forge n'obtient que ce qu'il obtient déjà en ne fournissant pas l'API de l'énoncé.
 # Il voit en revanche le harnais de CE cas, après son verdict RPC : aucune sortie de ce chemin ne
 # remonte à l'étudiant (seul le diagnostic de compilation va à l'enseignant), et le seul canal
@@ -11263,10 +11292,15 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         # ne vaut que si le chemin direct, sémantique réelle, l'accorde. Son jeton
         # n'est pas secret : un faussaire qui l'imite garde la réussite, mais une réponse
         # honnêtement fausse (copie attendue, partage obtenu) ne passe plus.
-        verdict, _ = direct()
+        verdict, diag = direct()
         if verdict == DIRECT_PASS:
             return outcome, compile_error
-        return None, (DIRECT_PASS_DISAGREES if verdict == DIRECT_FAIL else DIRECT_PASS_UNCONFIRMED)
+        if verdict == DIRECT_FAIL:
+            return None, DIRECT_PASS_DISAGREES
+        if verdict == DIRECT_NOBUILD:
+            # Diagnostic gardé pour l'enseignant, comme sur le chemin d'un échec (DIRECT_NO_BUILD).
+            return None, DIRECT_PASS_UNCONFIRMED + " :\n" + redact_tokens(diag or "")[:1500]
+        return None, DIRECT_PASS_UNCONFIRMED
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error
