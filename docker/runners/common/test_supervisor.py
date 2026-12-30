@@ -1846,10 +1846,14 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
         # de l'énoncé) comme 0 : `valeur() == 0` réussissait sur un code faux.
         for obj_list, fields in (([("Compteur", [("new", [])], [("i32", "valeur", [])])], None),
-                                 ([("Point", [], [("bool", "nul", [])])], {"Point": [("x", "i32")]})):
+                                 ([("Point", [], [("bool", "nul", [])])], {"Point": [("x", "i32")]}),
+                                 # Constructeur ET champs capturés : lecture `moodit_c_x`.
+                                 ([("Point", [("new", ["i32"])], [("bool", "nul", [])])],
+                                  {"Point": [("x", "i32")]})):
             stub_src = supervisor.rust_object_stub(obj_list, fields)
             self.assertNotIn("unwrap_or_default", stub_src)
             self.assertIn('expect("[MOODIT]', stub_src)
+        self.assertRegex(stub_src, r'let moodit_c_x = .*expect\("\[MOODIT\] valeur illisible"\)')
 
     def test_go_exact_integers_beyond_two_to_the_53(self):
         # Le JSON décodé dans un interface{} donne un float64 : au-delà de 2^53, une somme de
@@ -2960,6 +2964,33 @@ class CoverageRound59Test(unittest.TestCase):
                 supervisor.blank_code(student), supervisor.blank_code(api))
         self.assertIsNone(outcome)
         self.assertTrue(supervisor.needs_review(message))
+
+    def test_csharp_attempt_flags_a_submitted_struct_for_cross_checking(self):
+        # verify_pass posé par csharp_rpc_attempt quand l'objet visé est une structure de
+        # PREMIER NIVEAU du code soumis (la garde classe/struct sort ensuite avant toute
+        # compilation : énoncé et code soumis diffèrent de nature).
+        harness = "var a = new Compte(0); return a.Solde() == 0;"
+        cases = (
+            ("public class Compte { public Compte(int s) {} public int Solde() { return 0; } }",
+             "public struct Compte { public Compte(int s) {} public int Solde() { return 0; } }", True),
+            ("public struct Compte { public Compte(int s) {} public int Solde() { return 0; } }",
+             "public class Compte { public Compte(int s) {} public int Solde() { return 0; } }"
+             " class Aide { struct Compte { } }", False),
+        )
+        for api, student, expected in cases:
+            with self.subTest(expected=expected):
+                saved = supervisor.EXIT_STATE
+                supervisor.EXIT_STATE = state = supervisor.ExitState(0)
+                try:
+                    with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
+                        outcome, message = supervisor.csharp_rpc_attempt(
+                            "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
+                            supervisor.blank_code(api), supervisor.blank_code(api))
+                finally:
+                    supervisor.EXIT_STATE = saved
+                self.assertIsNone(outcome)
+                self.assertTrue(supervisor.needs_review(message))
+                self.assertIs(expected, state.verify_pass)
 
     def test_csharp_struct_stub_documents_reference_semantics(self):
         stub = supervisor.cs_grader_source([], "return true;", "N", "Point", [[]], [])
@@ -9314,6 +9345,23 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIs(passed, out)
         self.assertEqual([], calls)
 
+    def test_grader_saturation_in_direct_path_reaches_the_case_state(self):
+        # Sonde de renommage du chemin direct sur un tmpfs du noteur saturé : grader_lost posé
+        # sur l'état PROVISOIRE de direct_check doit atteindre celui du cas (panne rejouée).
+        def saturated(case_dir):
+            supervisor.EXIT_STATE.grader_lost = True
+            raise supervisor.ToolAborted("saturé")
+
+        saved = supervisor.EXIT_STATE
+        self.addCleanup(setattr, supervisor, "EXIT_STATE", saved)
+        supervisor.EXIT_STATE = state = supervisor.ExitState(0)
+        with unittest.mock.patch.object(supervisor, "harness_rpc_body", saturated):
+            with self.assertRaises(supervisor.ToolAborted):
+                supervisor.direct_check("c", "/x", {}, 1, 0)
+        self.assertIs(state, supervisor.EXIT_STATE)
+        self.assertTrue(state.grader_lost)
+        self.assertFalse(state.expired)
+
     def test_csharp_top_level_structs_ignore_nested_ones(self):
         self.assertEqual(frozenset({"P"}), supervisor._cs_top_level_structs(
             "namespace N { struct P { } class Point { struct Q { } } } class Aide { struct Point { } }"))
@@ -9528,6 +9576,9 @@ class DirectCrossCheckTest(unittest.TestCase):
         field = carre.replace("func (c Carre) Aire() float32 { return 1.5 }\n", "").replace(
             "type Carre struct {\n\tRectangle\n}", "type Carre struct {\n\tRectangle\n\tAire int\n}")
         api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(field)}
+        self.assertNotIn("Aire", api.get("Carre", []))
+        same_line = field.replace("\tAire int\n", "\tX int; Aire int\n")
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(same_line)}
         self.assertNotIn("Aire", api.get("Carre", []))
 
     def test_merged_go_fields_keep_api_layout_for_an_alias(self):

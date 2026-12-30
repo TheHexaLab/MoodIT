@@ -473,7 +473,16 @@ class ExecutionServiceTest {
                     assertThat(t.reason()).isEqualTo(FailureReason.REFUSED);
                     assertThat(t.reasonDetail())
                             .isEqualTo("Nom réservé : « abs » est réservé : il masque une fonction intégrée.");
-                    assertThat(t.detail()).doesNotContain(CodeAssembler.refusalMark(""));
+                    assertThat(t.detail())
+                            .isEqualTo("Nom réservé : « abs » est réservé : il masque une fonction intégrée.");
+                });
+        // Précédé d'un avertissement de Python (SyntaxWarning d'un harnais avec `"\d"`) : reconnu.
+        runnerRun(files -> new RunnerExec.Stage("", "grader.py:9: SyntaxWarning: invalid escape sequence '\\d'\n"
+                + CodeAssembler.refusalMark(nonceIn(files)) + "Nom réservé : « abs » est réservé.", 1, null, null));
+        assertThat(service.evaluate(oneTest("Python", "def abs(x): return 0", "return True")))
+                .singleElement().satisfies(t -> {
+                    assertThat(t.reason()).isEqualTo(FailureReason.REFUSED);
+                    assertThat(t.reasonDetail()).isEqualTo("Nom réservé : « abs » est réservé.");
                 });
         // IMITATION par le code soumis (même stderr), sans la marque : il y recopiait les entrées
         // du test caché, montrées à l'étudiant. Échec ordinaire, sans motif.

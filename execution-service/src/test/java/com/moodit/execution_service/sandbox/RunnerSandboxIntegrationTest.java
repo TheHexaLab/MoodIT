@@ -9,6 +9,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -801,10 +802,12 @@ class RunnerSandboxIntegrationTest {
     void infinite_loop_is_interrupted() {
         require("Go");
         String infiniteLoop = "package main\n\nfunc doubler(n int) int { for {} }\n\nfunc main() {}\n";
-        List<TestResult> r = evaluator.evaluate("Go", infiniteLoop,
-                List.of(new TestCaseInput("t", GO_HARNESS, 1)), 2000);
-        assertThat(r.get(0).passed()).isFalse();
-        assertThat(r.get(0).detail()).contains("Interrompu");
+        // Correction INTERNE (mur par défaut) : un temps limite sur un cas réel part en relecture
+        // (#116), jamais un 0.
+        assertThatThrownBy(() -> evaluator.evaluate("Go", infiniteLoop,
+                List.of(new TestCaseInput("t", GO_HARNESS, 1)), 2000))
+                .isInstanceOf(NeedsReviewException.class)
+                .hasMessageContaining("Temps limite");
     }
 
     @Test

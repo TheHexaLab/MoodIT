@@ -198,11 +198,15 @@ public class ExecutionService {
      */
     private static void noteShadowRefusal(RunnerExec.Stage run, String nonce) {
         String mark = CodeAssembler.refusalMark(nonce);
-        if (run == null || run.signal() != null || !Integer.valueOf(1).equals(run.code())
-                || run.stderr() == null || !run.stderr().startsWith(mark + CodeAssembler.SHADOW_PREFIX)) {
+        // N'importe où dans le stderr, pas seulement en tête : Python écrit ses SyntaxWarning
+        // (harnais avec `"\d"`) à la compilation, avant toute ligne du noteur. Aussi sûr : la
+        // marque est secrète, et aucun code soumis n'a tourné quand le noteur écrit le refus.
+        int at = run == null || run.stderr() == null ? -1
+                : run.stderr().indexOf(mark + CodeAssembler.SHADOW_PREFIX);
+        if (at < 0 || run.signal() != null || !Integer.valueOf(1).equals(run.code())) {
             return;
         }
-        String line = run.stderr().substring(mark.length()).lines().findFirst().orElse("");
+        String line = run.stderr().substring(at + mark.length()).lines().findFirst().orElse("");
         TRACE.get().refusal = line.length() > 500 ? line.substring(0, 500) : line;
     }
 

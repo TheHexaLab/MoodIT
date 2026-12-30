@@ -536,7 +536,9 @@ class RpcGradingIntegrationTest {
                 return doubler(5) == 10;""",
                 "int doubler(int n) { return n * 2; }");
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
+        // grader.err au plafond sur un cas réel : verdict perdu par la faute du harnais, à revoir
+        // (#116), jamais un 0.
+        assertThat(r.detail()).isEqualTo(REVIEW + GRADER_ERR_CAPPED);
     }
 
     @Test
@@ -550,7 +552,9 @@ class RpcGradingIntegrationTest {
                 doubler(5) == 10""",
                 "fn doubler(n: i32) -> i32 { n * 2 }\n");
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
+        // grader.err au plafond sur un cas réel : verdict perdu par la faute du harnais, à revoir
+        // (#116), jamais un 0.
+        assertThat(r.detail()).isEqualTo(REVIEW + GRADER_ERR_CAPPED);
     }
 
     @Test
@@ -566,7 +570,9 @@ class RpcGradingIntegrationTest {
                 }
                 """);
         assertThat(r.passed()).isFalse();
-        assertThat(r.detail()).isEqualTo(GRADER_ERR_CAPPED);
+        // grader.err au plafond sur un cas réel : verdict perdu par la faute du harnais, à revoir
+        // (#116), jamais un 0.
+        assertThat(r.detail()).isEqualTo(REVIEW + GRADER_ERR_CAPPED);
     }
 
     /**

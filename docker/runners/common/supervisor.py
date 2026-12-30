@@ -4178,7 +4178,8 @@ def go_object_api(source):
             hiding[receiver].add(ident)
     for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
         if typ in hiding:
-            for field_line in body.splitlines():
+            # go_field_lines : découpe aussi sur `;` (`X int; Aire int` sur une ligne).
+            for field_line in go_field_lines(body):
                 named = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+\S", field_line)
                 if named:
                     hiding[typ].update(re.findall(r"\w+", named.group(1)))
@@ -11007,6 +11008,11 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             return DIRECT_UNFINISHED, None
         return (DIRECT_PASS if verdict else DIRECT_FAIL), None
     finally:
+        # Saturation du tmpfs du NOTEUR vue ici (sonde de renommage : ToolAborted avalé par
+        # direct_renames) : panne de plateforme, reportée sur l'état du CAS pour qu'il soit
+        # interrompu et rejoué (execute_case), pas mis en relecture. Le reste reste à part.
+        if EXIT_STATE.grader_lost:
+            saved.grader_lost = True
         EXIT_STATE = saved
 
 
@@ -11114,8 +11120,9 @@ def execute_case(language, case, timeout_s):
         # devient une relecture si l'autre chemin n'est pas d'accord. Jamais sur un canari : son
         # harnais n'appelle pas le code soumis, il n'y a pas de pont à vérifier.
         # Pas de try/except BoxExhausted : rien sur ce chemin ne la lève (require_box_room n'y
-        # est pas appelé) ; une saturation pendant le chemin direct reste dans SON ExitState et
-        # donne « sans verdict », donc une relecture.
+        # est pas appelé). Une saturation de /box pendant le chemin direct reste dans SON
+        # ExitState et donne une relecture ; celle du tmpfs du NOTEUR (panne de plateforme)
+        # atteint l'état du cas (direct_check, cross_check) : interrompu et rejoué.
         outcome, compile_error = cross_check(language, case_dir, env, timeout_s,
                                              case["index"], outcome, compile_error)
     elapsed_ms = int((time.monotonic() - start) * 1000)
