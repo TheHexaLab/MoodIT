@@ -3074,6 +3074,20 @@ def java_private_members(javap_output):
     return found
 
 
+def java_hidden_privates(name, declared, privates, superclasses):
+    """Clés (nom, types) que `name` N'HÉRITE PAS parce que la déclaration la plus proche dans
+    sa chaîne de classes mères est `private`. FONCTION PURE (testée). `declared` : classe →
+    toutes ses clés ; `privates` : classe → ses clés privées ; `superclasses` : classe → mère."""
+    hidden, decided = set(), set()
+    current, seen = superclasses.get(name), {name}
+    while current in declared and current not in seen:
+        seen.add(current)
+        hidden |= (declared[current] - decided) & privates.get(current, set())
+        decided |= declared[current]
+        current = superclasses.get(current)
+    return hidden
+
+
 def java_signatures(javap_output):
     """Méthodes STATIQUES du code étudiant → [(retour, nom, [types])], visibilité indifférente.
 
@@ -7300,7 +7314,15 @@ def _rust_impl_entries(source):
         # « impl » et fausser une recherche du mot.
         if depths[impl.start("kw")] != 0 and impl.group("type") not in rooted:
             continue
-        functions = [(h.group(1), h.group(2), h.group(3)) for h in direct_functions(impl.end() - 1)]
+        hits = direct_functions(impl.end() - 1)
+        # `impl` PROPRE d'un type de MODULE : le serveur (`mod moodit_srv`) n'en voit que les
+        # fonctions `pub` / `pub(crate)` — une aide privée (`fn carre_x(&self)`) relayée faisait
+        # refuser tout le serveur (E0624). Celles d'un `impl Trait` suivent la visibilité du
+        # trait (cf. _rust_trait_resolutions).
+        if depths[impl.start("kw")] != 0 and not impl.group("trait"):
+            hits = [h for h in hits if re.search(r"\bpub(?:\(crate\))?\s+(?:(?:const|unsafe)\s+){0,2}fn\b",
+                                                 h.group(0))]
+        functions = [(h.group(1), h.group(2), h.group(3)) for h in hits]
         declared = {f[0] for f in functions}
         added = [f for f in defaults.get(_rust_trait_name(impl.group("trait")), [])
                  if f[0] not in declared]
@@ -9516,13 +9538,15 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     all_statics = java_inherited_statics(own_statics, superclasses)
     # Membres PRIVÉS des classes mères : non hérités en Java, retirés de ce que chaque classe
     # reçoit de ses mères (ses propres membres restent, privés compris).
+    # Décidé par la déclaration la PLUS PROCHE dans la chaîne : une classe intermédiaire peut
+    # redéclarer en public une signature privée d'un ancêtre plus haut, et c'est elle qui
+    # s'hérite (masquer toute clé privée quelque part retirait cette méthode publique).
     privates = {name: java_private_members(block) for name, block in blocks.items()}
+    declared = {name: ({(m[1], tuple(m[2])) for m in own_statics[name]}
+                       | {(m[1], tuple(m[2])) for m in apis[name][1]} | privates[name])
+                for name in blocks}
     for name in blocks:
-        hidden, current, seen = set(), superclasses.get(name), {name}
-        while current in blocks and current not in seen:
-            seen.add(current)
-            hidden |= privates[current]
-            current = superclasses.get(current)
+        hidden = java_hidden_privates(name, declared, privates, superclasses)
         if not hidden:
             continue
         own_keys = ({(m[1], tuple(m[2])) for m in own_statics[name]}

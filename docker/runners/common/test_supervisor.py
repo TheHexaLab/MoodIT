@@ -1850,6 +1850,12 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertNotIn("Point", supervisor.rust_struct_fields(source))
         public = source.replace("{ x: i32, y: i32 }", "{ pub x: i32, pub y: i32 }")
         self.assertEqual([("x", "i32"), ("y", "i32")], supervisor.rust_struct_fields(public)["Point"])
+        # Fonction PRIVÉE de l'`impl` d'un type de module : non relayée (E0624 au serveur).
+        helper = public.replace("        pub fn somme(&self)",
+                                "        fn carre_x(&self) -> i32 { self.x * self.x }\n        pub fn somme(&self)")
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.rust_object_api(helper)}
+        self.assertIn("somme", api["Point"])
+        self.assertNotIn("carre_x", api["Point"])
 
     def test_rust_grader_reads_returns_strictly(self):
         # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
@@ -7056,6 +7062,15 @@ class Review246eTest(unittest.TestCase):
         block = ("class Base {\n  private static int calc(int);\n  private int f();\n"
                  "  int g(int, long);\n}\n")
         self.assertEqual({("calc", ("int",)), ("f", ())}, supervisor.java_private_members(block))
+
+    def test_java_nearest_declaration_decides_private_inheritance(self):
+        f, u, g = ("f", ("int",)), ("u", ("int",)), ("g", ())
+        declared = {"Base": {f, u, g}, "Mid": {f, u}, "D": set()}
+        privates = {"Base": {f, u, g}, "Mid": set(), "D": set()}
+        supers = {"D": "Mid", "Mid": "Base", "Base": None}
+        # Mid redéclare f et u en public : D les hérite ; g, privée dans Base, non.
+        self.assertEqual({g}, supervisor.java_hidden_privates("D", declared, privates, supers))
+        self.assertEqual({f, u, g}, supervisor.java_hidden_privates("Mid", declared, privates, supers))
 
     def test_go_embedded_type_on_one_line_with_a_semicolon(self):
         source = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"
