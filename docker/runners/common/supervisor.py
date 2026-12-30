@@ -10971,10 +10971,20 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     state = EXIT_STATE
     if state.expired or state.killed_by_signal or state.lost or state.grader_lost:
         return outcome, compile_error
+    def direct(**kw):
+        # Écriture IMPOSSIBLE des sources directes (/box rempli par le code soumis pendant le
+        # RPC : ENOSPC, inodes) : le chemin direct n'a rien dit. Coupé, donc relecture — l'OSError
+        # remontait à main, classée « environnement », et le 0 tombait sans l'accord des deux
+        # chemins (revue #246).
+        try:
+            return direct_check(language, case_dir, env, timeout_s, case_index, **kw)
+        except OSError:
+            return DIRECT_CUT, ""
+
     if compile_error is not None:
         if not compile_error.startswith(STUDENT_BUILD_ERROR):
             return outcome, compile_error
-        verdict, _ = direct_check(language, case_dir, env, timeout_s, case_index, build_only=True)
+        verdict, _ = direct(build_only=True)
         if verdict == DIRECT_CUT:
             return None, DIRECT_CUT_REVIEW
         if verdict != DIRECT_NOBUILD:
@@ -10983,7 +10993,7 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error
-    verdict, diag = direct_check(language, case_dir, env, timeout_s, case_index)
+    verdict, diag = direct()
     if verdict == DIRECT_PASS:
         return None, DIRECT_DISAGREES
     if verdict == DIRECT_NOBUILD:

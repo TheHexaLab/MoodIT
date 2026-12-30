@@ -9273,6 +9273,20 @@ class DirectCrossCheckTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         return result, calls
 
+    def test_unwritable_direct_sources_go_to_review(self):
+        # /box rempli par le code soumis pendant le RPC : l'écriture des sources directes lève
+        # ENOSPC. Le chemin direct n'a rien dit — relecture, pas un 0 « environnement ».
+        def full(*args, **kw):
+            raise OSError(28, "No space left on device")
+
+        for compile_error in (None, supervisor.STUDENT_BUILD_ERROR + " : x"):
+            with self.subTest(compile_error=compile_error), \
+                    unittest.mock.patch.object(supervisor, "direct_check", full):
+                out, err = supervisor.cross_check("go", "/x", {}, 1, 0, self.outcome(), compile_error)
+                self.assertIsNone(out)
+                self.assertEqual(supervisor.DIRECT_CUT_REVIEW, err)
+                self.assertTrue(supervisor.needs_review(err))
+
     def test_unfinished_direct_run_never_confirms_the_zero(self):
         # Plantage, expiration ou lancement impossible en direct : aucun verdict, donc rien
         # n'accorde le 0 du chemin RPC — relecture.
