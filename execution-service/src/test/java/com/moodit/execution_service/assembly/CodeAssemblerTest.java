@@ -376,6 +376,7 @@ class CodeAssemblerTest {
                 .contains("[\"bool\", \"f\"] if hasattr(__moodit_builtins, __n)")
                 // Présents tous deux : sinon indexOf vaut -1 et l'ordre ci-dessous passe à vide.
                 .contains("if __moodit_shadow:")
+                .contains("\"" + CodeAssembler.refusalMark("N") + "Nom r")
                 .contains("__moodit_subprocess.Popen");
         assertThat(grader.indexOf("if __moodit_shadow:"))
                 .isLessThan(grader.indexOf("__moodit_subprocess.Popen"));
@@ -436,11 +437,14 @@ class CodeAssemblerTest {
                 "export function parseInt(s) {}\nconst Number = (x) => 0;\nclass Map {}")
                 .files().get(0).content();
         assertThat(js).startsWith("const __moodit_shadow=[\"isNaN\"]");
+        // Le refus porte la MARQUE secrète du cas (nonce « N ») que lit noteShadowRefusal.
+        assertThat(js).contains(CodeAssembler.refusalMark("N") + "Nom r");
 
         String sh = assembler.assemble("Bash", "test() { echo 1; }\nexpr() { echo 2; }",
                 "[ \"$(test)\" = 1 ] && [ \"$(expr)\" = 2 ]", "N",
                 "function test() {\n  :\n}").files().get(0).content();
-        assertThat(sh).contains("for __moodit_n in expr; do");
+        assertThat(sh).contains("for __moodit_n in expr; do")
+                .contains("'" + CodeAssembler.refusalMark("N") + "Nom r");
 
         // Tout imposé : aucune vérification n'est générée en bash.
         String allImposed = assembler.assemble("Bash", "test() { echo 1; }", "[ \"$(test)\" = 1 ]",

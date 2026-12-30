@@ -48,6 +48,8 @@ class ExecutionServiceTest {
 
     /** Retrouve le nonce injecté dans les fichiers assemblés (pour simuler un harnais qui réussit). */
     private static String nonceIn(List<RunnerExec.File> files) {
+        // Restub par when(...) : la réponse précédente est rappelée avec des arguments nuls.
+        if (files == null) return "";
         for (RunnerExec.File f : files) {
             Matcher m = NONCE.matcher(f.content());
             if (m.find()) return m.group();
@@ -471,6 +473,7 @@ class ExecutionServiceTest {
                     assertThat(t.reason()).isEqualTo(FailureReason.REFUSED);
                     assertThat(t.reasonDetail())
                             .isEqualTo("Nom réservé : « abs » est réservé : il masque une fonction intégrée.");
+                    assertThat(t.detail()).doesNotContain(CodeAssembler.refusalMark(""));
                 });
         // IMITATION par le code soumis (même stderr), sans la marque : il y recopiait les entrées
         // du test caché, montrées à l'étudiant. Échec ordinaire, sans motif.

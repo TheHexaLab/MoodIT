@@ -450,7 +450,10 @@ public class ExecutionService {
         boolean passed = run != null && run.signal() == null
                 && Integer.valueOf(0).equals(run.code())
                 && (contains(run.stderr(), nonce) || contains(run.stdout(), nonce));
-        return new TestResult(testCase.name(), weight, passed, passed ? null : runFailureDetail(run));
+        // Refus reconnu : son texte SANS la marque secrète (le « Tester » du prof l'affichait).
+        String refusal = TRACE.get().refusal;
+        return new TestResult(testCase.name(), weight, passed,
+                passed ? null : refusal != null ? refusal : runFailureDetail(run));
     }
 
     /**

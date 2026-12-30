@@ -312,33 +312,56 @@ class QuizHarnessGuardTest {
     }
 
     private void publish(List<QuizService.HarnessProbeTask> list) {
+        publish(guard, list);
+    }
+
+    private void publish(QuizHarnessGuard target, List<QuizService.HarnessProbeTask> list) {
         when(quizService.harnessProbeTasks(7, dto)).thenReturn(list);
-        guard.requirePublishable(7, dto, USER);
+        target.requirePublishable(7, dto, USER);
+    }
+
+    /**
+     * Garde à attente LARGE pour les tests de bornes : ~1 000 sondes d'un coup dépassaient
+     * parfois les 300 ms du garde partagé sur une machine chargée (503 RUNNING), alors que
+     * ces tests ne vérifient pas le délai.
+     */
+    private QuizHarnessGuard patientGuard() {
+        return new QuizHarnessGuard(quizService, client, executor, 10_000, now::get);
     }
 
     @Test
     @DisplayName("Résultats bornés, plein sans expiré : tout vidé")
     void resultatsBornes_videSiRienNExpire() {
-        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
-        List<QuizService.HarnessProbeTask> fill = distinctTasks("x", QuizHarnessGuard.MAX_RESULTS);
-        publish(fill);
-        publish(distinctTasks("neuf", 1));
-        publish(List.of(fill.get(0))); // vidé : resondé
-        verify(client, times(QuizHarnessGuard.MAX_RESULTS + 2)).probe(any(), any(), any(), any(), anyLong());
+        QuizHarnessGuard patient = patientGuard();
+        try {
+            when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+            List<QuizService.HarnessProbeTask> fill = distinctTasks("x", QuizHarnessGuard.MAX_RESULTS);
+            publish(patient, fill);
+            publish(patient, distinctTasks("neuf", 1));
+            publish(patient, List.of(fill.get(0))); // vidé : resondé
+            verify(client, times(QuizHarnessGuard.MAX_RESULTS + 2)).probe(any(), any(), any(), any(), anyLong());
+        } finally {
+            patient.shutdown();
+        }
     }
 
     @Test
     @DisplayName("Résultats bornés : les expirés retirés d'abord, un récent reste gardé")
     void resultatsBornes_expiresDAbord() {
-        when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
-        publish(distinctTasks("x", QuizHarnessGuard.MAX_RESULTS - 1));
-        now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2);
-        List<QuizService.HarnessProbeTask> kept = distinctTasks("garde", 1);
-        publish(kept);
-        now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2); // les premiers expirent, pas `kept`
-        publish(distinctTasks("neuf", 1));
-        publish(kept); // toujours gardé
-        verify(client, times(QuizHarnessGuard.MAX_RESULTS + 1)).probe(any(), any(), any(), any(), anyLong());
+        QuizHarnessGuard patient = patientGuard();
+        try {
+            when(client.probe(any(), any(), any(), any(), anyLong())).thenReturn(List.of());
+            publish(patient, distinctTasks("x", QuizHarnessGuard.MAX_RESULTS - 1));
+            now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2);
+            List<QuizService.HarnessProbeTask> kept = distinctTasks("garde", 1);
+            publish(patient, kept);
+            now.addAndGet(QuizHarnessGuard.RESULT_TTL_MS / 2); // les premiers expirent, pas `kept`
+            publish(patient, distinctTasks("neuf", 1));
+            publish(patient, kept); // toujours gardé
+            verify(client, times(QuizHarnessGuard.MAX_RESULTS + 1)).probe(any(), any(), any(), any(), anyLong());
+        } finally {
+            patient.shutdown();
+        }
     }
 
     /** Lance {@code requirePublishable} sur un fil à part ; rend ce fil, l'issue dans {@code thrown}

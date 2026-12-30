@@ -166,6 +166,10 @@ class ExitState:
         # expirée arrivait avec timed_out=False et passait pour une cause concluante : un code
         # lent à compiler se faisait accuser de sabotage.
         self.expired = False
+        # L'objet visé est une STRUCTURE C# du code soumis, proxifiée par un bouchon CLASSE :
+        # sémantique de référence côté noteur, un cas RÉUSSI y est donc aussi contre-vérifié
+        # (cross_check) — sinon `var b = a;` partageait l'objet et une réponse fausse passait.
+        self.verify_pass = False
 
 
 EXIT_STATE = ExitState()
@@ -4165,10 +4169,19 @@ def go_object_api(source):
                for t, embedded in go_embedded_types(source).items()}
     # TOUTES les méthodes déclarées masquent, transportables ou non : une `Aire() float32` de
     # `Carre` masque l'`Aire() int` promue de `Rectangle`, que le serveur n'appellerait jamais.
+    # En-tête SEUL (GO_METHOD_HEAD), quels que soient paramètres et résultats : `Aire() (int,
+    # error)` ou `Aire(f func(int) int) int`, que go_methods ne lit pas, masquent aussi. Un
+    # CHAMP nommé masque de même (`Aire int`).
     hiding = {t: {m[1] for m in by_type[t][1]} for t in by_type}
-    for _, receiver, ident, _, _ in go_methods(source):
+    for receiver, ident in GO_METHOD_HEAD.findall(blank_code(source, backticks=True)):
         if receiver in structs:
             hiding[receiver].add(ident)
+    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
+        if typ in hiding:
+            for field_line in body.splitlines():
+                named = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+\S", field_line)
+                if named:
+                    hiding[typ].update(re.findall(r"\w+", named.group(1)))
     merged = inherit_instance_methods(by_type, parents, hiding)
     # Ambiguïté comptée sur TOUS les types embarqués, interfaces et types nommés non structures
     # compris (jamais relayés, mais leurs méthodes promues rendent le sélecteur ambigu : le
@@ -4345,6 +4358,7 @@ GO_CONV = {"int": "int(mooditEntier(%s))", "int64": "mooditEntier(%s)",
 # `type X struct{` jusqu'au bout de la source (temps quadratique). Le resultat est le meme : un
 # corps qui contient `{` (champ `struct{...}` anonyme) etait deja ecarte par go_struct_fields.
 GO_STRUCT_BODY = re.compile(r"^type\s+(\w+)\s+struct\s*\{([^{}]*)\}", re.M | re.S)
+GO_METHOD_HEAD = re.compile(r"^func\s*\(\s*(?:\w+\s+)?\*?\s*(\w+)\s*\)\s*(\w+)\s*\(", re.M)
 GO_INTERFACE_BODY = re.compile(r"^type\s+(\w+)\s+interface\s*\{([^{}]*)\}", re.M | re.S)
 
 
@@ -6654,14 +6668,15 @@ def c_probe_source(names, cpp=False, classes=()):
     aucun de ces en-tetes ne declare deja ce nom (fonction, surcharge C++ ou mot-cle), et le
     #ifdef attrape les macros (`isnan`, `true` en C), qu'une variable ne heurterait pas."""
     includes = "".join(l + "\n" for l in C_RUNTIME.splitlines() if l.startswith("#include"))
-    # `struct N { … };` en plus de `int N;`, pour une CLASSE C++ seulement (`classes`) : une
+    # `struct N { … };` en plus de `int N;`, pour un TYPE seulement (`classes` : classe C++ du
+    # bouchon, ou type déclaré par le code soumis dans le programme direct, en C aussi) : une
     # fonction est renommée par #define après les en-têtes et ne heurte pas une structure
     # homonyme (`int timespec(int)` est libre). En C++, une variable peut masquer une classe de
     # même portée, donc `int timeval;` passait alors que l'en-tête définit `struct timeval` — le
     # bouchon `class timeval` du noteur ne compilait plus (« Le harnais ne compile pas » au lieu
     # du refus qui nomme la classe). La redéfinition d'une structure existante, elle, échoue.
     checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n" % (n, n)
-                     + ("struct %s { int moodit_x; };\n" % n if cpp and n in classes else "")
+                     + ("struct %s { int moodit_x; };\n" % n if n in classes else "")
                      for n in names)
     return c_grader_header(cpp) + includes + checks
 
@@ -7501,6 +7516,12 @@ RUST_CONV = {"i32": "%s.parse::<i32>().unwrap_or_default()",
              "f64": "%s.parse::<f64>().unwrap_or_default()",
              "bool": "%s.parse::<bool>().unwrap_or_default()",
              "String": "moodit_dehexe(%s)"}
+# Lecture STRICTE côté NOTEUR d'une valeur rendue par le serveur de l'étudiant (retour de
+# méthode, champ capturé) : `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend
+# String au lieu de l'i32 de l'énoncé) comme 0, et `valeur() == 0` réussissait sur un code faux.
+# Arrêt du noteur : le cas échoue, la contre-vérification directe tranche (comme en Go).
+RUST_READ = {t: v.replace("unwrap_or_default()", 'expect("[MOODIT] valeur illisible")')
+             for t, v in RUST_CONV.items()}
 
 
 def _rust_param_types(params):
@@ -7715,7 +7736,7 @@ def rust_object_stub(obj_list, field_list=None):
                 # l'itérateur dont les champs suivants sont lus.
                 reads = "\n".join(
                     "        let moodit_c_%s = %s;"
-                    % (n, RUST_CONV[t] % 'parts.next().unwrap_or("")')
+                    % (n, RUST_READ[t] % 'parts.next().unwrap_or("")')
                     for n, t in field_list[typ])
                 literal = ", ".join("%s: moodit_c_%s" % (n, n) for n, _ in field_list[typ])
                 body.append('''    fn %s(%s) -> %s {
@@ -7729,7 +7750,7 @@ def rust_object_stub(obj_list, field_list=None):
                 params = ", ".join(["&self"] + ["a%d: %s" % (i, t) for i, t in enumerate(types)])
                 send_args = rust_send_args(types)
                 parse = ("moodit_dehexe(brut.as_str())" if ret == "String"
-                         else "brut.parse::<%s>().unwrap_or_default()" % ret)
+                         else "brut.parse::<%s>().expect(\"[MOODIT] valeur illisible\")" % ret)
                 body.append('''    fn %s(%s) -> %s {
         let cid = moodit_id();
         let h = moodit_appel(&cid, &(cid.clone() + "|new|%s"%s));
@@ -7748,13 +7769,13 @@ def rust_object_stub(obj_list, field_list=None):
             body.append('''    fn %s(%s) -> %s {
         let id = moodit_id();
         let requete = id.clone() + "|new|%s::%s"%s;
-        %s { __h: moodit_appel(&id, &requete).parse::<i64>().unwrap_or_default() }
+        %s { __h: moodit_appel(&id, &requete).parse::<i64>().expect("[MOODIT] poignée illisible") }
     }''' % (ident, params, typ, typ, ident, send_args, typ))
         for ret, ident, types in method_list:
             params = ", ".join(["&self"] + ["a%d: %s" % (i, t) for i, t in enumerate(types)])
             send_args = rust_send_args(types)
             parse = ("moodit_dehexe(brut.as_str())" if ret == "String"
-                     else "brut.parse::<%s>().unwrap_or_default()" % ret)
+                     else "brut.parse::<%s>().expect(\"[MOODIT] valeur illisible\")" % ret)
             # Ordre du protocole, commun à tous les langages à protocole texte :
             #   id|op|nom|poignée|args…   (la poignée ne vaut que pour `method`)
             body.append('''    fn %s(%s) -> %s {
@@ -9015,6 +9036,27 @@ def cs_strip_comments(src_text):
 
 
 CS_TOKENS = re.compile(r"[{};]|\b(?:class|struct)\s+(?!where\b)(\w+)(\s*<)?")
+
+
+@functools.lru_cache(maxsize=8)
+def _cs_top_level_structs(source):
+    """Structures (`struct`) de PREMIER NIVEAU (enfermées seulement dans des `namespace`),
+    même balayage que _cs_top_level_classes. FONCTION PURE (testée) : une `struct Point`
+    imbriquée dans une autre classe ne fait pas de la classe `Point` de premier niveau une
+    structure."""
+    src_text = source or ""
+    found, stack, segment = set(), [], 0
+    for m in CS_TOKENS.finditer(src_text):
+        if m.group(1):
+            if all(stack) and m.group(0).startswith("struct"):
+                found.add(m.group(1))
+            continue
+        if m.group(0) == "{":
+            stack.append(bool(re.match(r"\s*namespace\s+[\w.]+\s*$", src_text[segment:m.start()])))
+        elif m.group(0) == "}" and stack:
+            stack.pop()
+        segment = m.end()
+    return frozenset(found)
 def cs_top_level_classes(source):
     """Classes de PREMIER NIVEAU du code soumis, dans l'ordre, sans doublon. PURE (testee).
 
@@ -9639,10 +9681,14 @@ def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, stu
     # Comparé à l'ÉNONCÉ à chaque tentative : la seconde (API du code soumis) contournait sinon
     # la garde, et le bouchon classe revenait devant la structure (revue #246).
     reference = start_extraction if start_extraction is not None else extraction
+    # Premier niveau seulement, des deux côtés : une `struct Point` imbriquée ailleurs ne change
+    # pas la nature de la classe `Point` visée.
+    student_structs = _cs_top_level_structs(student_extraction)
+    if klass and klass in student_structs:
+        EXIT_STATE.verify_pass = True
     if (klass and reference != student_extraction
-            and klass in CS_CLASS.findall(reference)
-            and (klass in _cs_struct_names(reference))
-            != (klass in _cs_struct_names(student_extraction))):
+            and klass in cs_top_level_classes(reference)
+            and (klass in _cs_top_level_structs(reference)) != (klass in student_structs)):
         return None, api_mismatch_message(
             "« %s » est une classe dans l'énoncé et une structure dans le code soumis (ou "
             "l'inverse) : sémantique de référence différente" % klass)
@@ -10834,7 +10880,11 @@ def direct_renames(language, student_source, harness, case_dir, env):
         return (), ()
     compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")
     try:
-        found = tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env)))
+        # Types et autres noms non fonctions sondés AUSSI comme structure : une `struct timeval`
+        # soumise heurte celle de <sys/select.h> (que <stdlib.h> amène) en C comme en C++, et
+        # `int timeval;` ne le voit pas (espace des étiquettes à part, ou masquage C++).
+        found = tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env,
+                                                     set(names) - set(functions))))
     except ToolAborted:
         return (), ()
     function_names = set(functions)
@@ -10971,6 +11021,8 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     state = EXIT_STATE
     if state.expired or state.killed_by_signal or state.lost or state.grader_lost:
         return outcome, compile_error
+    verify_pass = EXIT_STATE.verify_pass
+
     def direct(**kw):
         # Écriture IMPOSSIBLE des sources directes (/box rempli par le code soumis pendant le
         # RPC : ENOSPC, inodes) : le chemin direct n'a rien dit. Coupé, donc relecture — l'OSError
@@ -10978,7 +11030,11 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         # chemins (revue #246).
         try:
             return direct_check(language, case_dir, env, timeout_s, case_index, **kw)
-        except OSError:
+        except OSError as e:
+            # Saturation du tmpfs du NOTEUR (sonde, sources privées) : panne de plateforme, que
+            # le code soumis ne provoque pas — interrompu et rejoué (main), pas une relecture.
+            if grader_fs_full(e):
+                raise
             return DIRECT_CUT, ""
 
     if compile_error is not None:
@@ -10990,6 +11046,18 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         if verdict != DIRECT_NOBUILD:
             return None, DIRECT_BUILD_DISAGREES
         return outcome, compile_error
+    if (outcome is not None and outcome.passed and verify_pass and outcome.ran
+            and not (outcome.skipped or outcome.timed_out or outcome.killed or outcome.cause)):
+        # Structure C# proxifiée par une classe (ExitState.verify_pass) : la réussite du noteur
+        # ne vaut que si le chemin direct, sémantique de valeur réelle, l'accorde. Son jeton
+        # n'est pas secret : un faussaire qui l'imite garde la réussite, mais une réponse
+        # honnêtement fausse (copie attendue, partage obtenu) ne passe plus.
+        verdict, _ = direct()
+        if verdict == DIRECT_PASS:
+            return outcome, compile_error
+        return None, api_mismatch_message(
+            "l'objet visé est une structure dans le code soumis : le noteur, qui le partage par "
+            "référence, a réussi là où l'appel direct ne réussit pas")
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error

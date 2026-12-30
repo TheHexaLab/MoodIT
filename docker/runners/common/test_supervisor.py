@@ -1842,6 +1842,15 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertIn("&moodit_hexe(&self.nom)", stub_src)
         self.assertIn("&self.age.to_string()", stub_src)
 
+    def test_rust_grader_reads_returns_strictly(self):
+        # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
+        # de l'énoncé) comme 0 : `valeur() == 0` réussissait sur un code faux.
+        for obj_list, fields in (([("Compteur", [("new", [])], [("i32", "valeur", [])])], None),
+                                 ([("Point", [], [("bool", "nul", [])])], {"Point": [("x", "i32")]})):
+            stub_src = supervisor.rust_object_stub(obj_list, fields)
+            self.assertNotIn("unwrap_or_default", stub_src)
+            self.assertIn('expect("[MOODIT]', stub_src)
+
     def test_go_exact_integers_beyond_two_to_the_53(self):
         # Le JSON décodé dans un interface{} donne un float64 : au-delà de 2^53, une somme de
         # grands nombres revenait fausse, et une réponse juste était notée fausse.
@@ -1851,6 +1860,9 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
                        supervisor.go_server_source([("int64", "somme", ["int64"])])):
             self.assertIn(".UseNumber()", source)
             self.assertIn("func mooditEntier(", source)
+            # Strict : une valeur non entière arrête le noteur, jamais tronquée (faux réussi).
+            self.assertIn('panic("moodit: valeur non entière")', source)
+            self.assertNotIn("int64(f)", source)
             # Une seule table de conversion : l'aiguillage du serveur avait la sienne, restée sur
             # la lecture en flottant. Aucun chemin ne doit lire un entier autrement.
             self.assertNotIn("int64(mooditNombre(", source)
@@ -4639,9 +4651,9 @@ class ReservedNamesTest(unittest.TestCase):
                 # classe C++ (son bouchon redéfinirait la structure).
                 self.assertEqual(supervisor.c_reserved_names(["timeval"], compiler, std, d,
                                                              dict(os.environ)), [])
-                if compiler == "g++":
-                    self.assertEqual(supervisor.c_reserved_names(
-                        ["timeval"], compiler, std, d, dict(os.environ), {"timeval"}), ["timeval"])
+                # Type (classe C++, ou structure soumise du programme direct, en C aussi).
+                self.assertEqual(supervisor.c_reserved_names(
+                    ["timeval"], compiler, std, d, dict(os.environ), {"timeval"}), ["timeval"])
 
     def test_c_implementation_reserved_names(self):
         # `HUGE_VAL` se developpe en `__builtin_huge_val ()` : une fonction soumise de ce nom,
@@ -6829,7 +6841,7 @@ class Review246eTest(unittest.TestCase):
                       supervisor.c_probe_source(["timeval"], cpp=True, classes={"timeval"}))
         # Une FONCTION de ce nom (renommée par #define) n'est pas sondée comme structure.
         self.assertNotIn("struct timeval", supervisor.c_probe_source(["timeval"], cpp=True))
-        self.assertNotIn("struct timeval", supervisor.c_probe_source(["timeval"], classes={"timeval"}))
+        self.assertIn("struct timeval", supervisor.c_probe_source(["timeval"], classes={"timeval"}))
         stacks, branches = supervisor.cpp_object_dispatch(obj_list)
         self.assertIn("::Calculatrice *moodit_o = moodit_cree< ::Calculatrice >();", branches)
         self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
@@ -9202,7 +9214,7 @@ class DirectCrossCheckTest(unittest.TestCase):
     def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
         seen = []
 
-        def probe(names, compiler, std, case_dir, env):
+        def probe(names, compiler, std, case_dir, env, classes=()):
             seen.append((tuple(names), compiler))
             return [n for n in names if n in ("pow", "abs")]
 
@@ -9214,6 +9226,14 @@ class DirectCrossCheckTest(unittest.TestCase):
             # cube est nommée par le harnais, main n'est jamais renommée.
             self.assertEqual([(("pow",), "gcc")], seen)
             self.assertEqual(((), ()), supervisor.direct_renames("go", "func pow() {}", "return true", "/x", {}))
+        # Une STRUCTURE soumise est sondée comme type (`struct timeval` des en-têtes), en C aussi.
+        types = []
+        with unittest.mock.patch.object(
+                supervisor, "c_reserved_names",
+                lambda names, compiler, std, case_dir, env, classes=(): types.append(set(classes)) or []):
+            supervisor.direct_renames("c", "struct timeval { int s; };\nint f(int x) { return x; }",
+                                      "return f(3) == 3;", "/x", {})
+        self.assertEqual([{"timeval"}], types)
 
         def aborted(*args):
             raise supervisor.ToolAborted("sonde expirée")
@@ -9273,12 +9293,42 @@ class DirectCrossCheckTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         return result, calls
 
+    def test_csharp_struct_success_is_cross_checked(self):
+        # Objet visé = structure C# (verify_pass) : la réussite du noteur (bouchon classe,
+        # partage par référence) n'est gardée que si le chemin direct l'accorde.
+        state = supervisor.ExitState(0)
+        state.verify_pass = True
+        passed = self.outcome(passed=True, detail="")
+        (out, err), calls = self.run_cross(passed, None, (supervisor.DIRECT_FAIL, None),
+                                           language="csharp", state=state)
+        self.assertIsNone(out)
+        self.assertTrue(supervisor.needs_review(err))
+        self.assertEqual([False], calls)
+        state = supervisor.ExitState(0)
+        state.verify_pass = True
+        (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_PASS, None),
+                                       language="csharp", state=state)
+        self.assertIs(passed, out)
+        # Sans structure : une réussite n'est jamais contre-vérifiée.
+        (out, _), calls = self.run_cross(passed, None, (supervisor.DIRECT_FAIL, None), language="csharp")
+        self.assertIs(passed, out)
+        self.assertEqual([], calls)
+
+    def test_csharp_top_level_structs_ignore_nested_ones(self):
+        self.assertEqual(frozenset({"P"}), supervisor._cs_top_level_structs(
+            "namespace N { struct P { } class Point { struct Q { } } } class Aide { struct Point { } }"))
+
     def test_unwritable_direct_sources_go_to_review(self):
         # /box rempli par le code soumis pendant le RPC : l'écriture des sources directes lève
         # ENOSPC. Le chemin direct n'a rien dit — relecture, pas un 0 « environnement ».
         def full(*args, **kw):
             raise OSError(28, "No space left on device")
 
+        # État NEUF : des drapeaux laissés par un test précédent (expired, lost…) faisaient sortir
+        # cross_check avant le chemin direct.
+        saved = supervisor.EXIT_STATE
+        self.addCleanup(setattr, supervisor, "EXIT_STATE", saved)
+        supervisor.EXIT_STATE = supervisor.ExitState(0)
         for compile_error in (None, supervisor.STUDENT_BUILD_ERROR + " : x"):
             with self.subTest(compile_error=compile_error), \
                     unittest.mock.patch.object(supervisor, "direct_check", full):
@@ -9286,6 +9336,17 @@ class DirectCrossCheckTest(unittest.TestCase):
                 self.assertIsNone(out)
                 self.assertEqual(supervisor.DIRECT_CUT_REVIEW, err)
                 self.assertTrue(supervisor.needs_review(err))
+        # Saturation du tmpfs du NOTEUR : panne de plateforme, l'exception remonte (rejouée).
+        grader_full = OSError(28, "No space left on device",
+                              os.path.join(supervisor.GRADER_PRIVATE, "c0", "sonde.c"))
+
+        def grader(*args, **kw):
+            raise grader_full
+
+        with unittest.mock.patch.object(supervisor, "direct_check", grader):
+            with self.assertRaises(OSError):
+                supervisor.cross_check("c", "/x", {}, 1, 0, self.outcome(), None)
+        self.assertEqual("interrompu", supervisor.exception_cause(grader_full))
 
     def test_unfinished_direct_run_never_confirms_the_zero(self):
         # Plantage, expiration ou lancement impossible en direct : aucun verdict, donc rien
@@ -9455,6 +9516,19 @@ class DirectCrossCheckTest(unittest.TestCase):
                  "func (c Carre) Aire() float32 { return 1.5 }\nfunc (c Carre) Cote() int { return 1 }\n")
         api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(carre)}
         self.assertNotIn("Aire", api["Carre"])
+        # Formes que go_methods ne lit pas (plusieurs résultats, paramètre fonction) et champ
+        # du même nom : masquent aussi.
+        for own in ("func (c Carre) Aire() (int, error) { return 1, nil }\n",
+                    "func (c *Carre) Aire(f func(int) int) int { return 1 }\n"):
+            with self.subTest(own=own):
+                variant = carre.replace("func (c Carre) Aire() float32 { return 1.5 }\n", own)
+                api = {t: [m[1] for m in methods]
+                       for t, _, methods in supervisor.go_object_api(variant)}
+                self.assertNotIn("Aire", api["Carre"])
+        field = carre.replace("func (c Carre) Aire() float32 { return 1.5 }\n", "").replace(
+            "type Carre struct {\n\tRectangle\n}", "type Carre struct {\n\tRectangle\n\tAire int\n}")
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(field)}
+        self.assertNotIn("Aire", api.get("Carre", []))
 
     def test_merged_go_fields_keep_api_layout_for_an_alias(self):
         api = "package main\ntype Point struct {\n\tX int\n\tY int\n}\n"
