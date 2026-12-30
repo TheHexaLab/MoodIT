@@ -1247,27 +1247,39 @@ class SignatureFormsTest(unittest.TestCase):
 
     def test_java_default_method_through_a_parent_interface(self):
         polygone = ('Compiled from "S.java"\ninterface Polygone extends Forme, java.io.Serializable {\n}\n')
-        self.assertEqual(["Forme", "java.io.Serializable"], supervisor.java_interfaces(polygone))
-        merged = supervisor.inherit_instance_methods(
-            {"Forme": ((), [("int", "doubleAire", [])]), "Polygone": ((), []),
-             "Carre": ([[]], [("int", "aire", [])])},
-            {"Carre": ["Polygone"], "Polygone": ["Forme"]})
-        self.assertIn(("int", "doubleAire", []), merged["Carre"])
+        self.assertEqual(["Forme", "java.io.Serializable"],
+                         supervisor.java_header(polygone)["implements"])
+        javap = "\n".join([
+            'Compiled from "S.java"', "interface Forme {", "  public abstract int aire();",
+            "  public default int doubleAire();", "}",
+            'Compiled from "S.java"', "interface Polygone extends Forme, java.io.Serializable {", "}",
+            'Compiled from "S.java"', "class Carre implements Polygone {", "  Carre();",
+            "  public int aire();", "}", ""])
+        _, shapes, _, _ = supervisor.java_api_model(javap, "Carre", "")
+        by = {s["name"]: s for s in shapes}
+        # Polygone hérite de Forme, et garde l'interface du JDK sans méthode à relayer.
+        self.assertEqual(["Forme", "java.io.Serializable"], by["Polygone"]["implements"])
+        self.assertEqual(["Polygone"], by["Carre"]["implements"])
+        # La méthode `default` est relayée par l'interface (corps), pas recopiée dans Carre.
+        self.assertIn(("doubleAire", ()), by["Forme"]["defaults"])
+        self.assertNotIn("doubleAire", [m[1] for m in by["Carre"]["methods"]])
+        self.assertIn("doubleAire", [m[1] for m in by["Polygone"]["impl"]])
 
     def test_java_interface_default_methods(self):
         iface = ('Compiled from "S.java"\ninterface Forme {\n  public abstract int aire();\n'
                  '  public default int doubleAire();\n}\n')
-        self.assertEqual(("Forme", [("int", "doubleAire", [])]),
-                         supervisor.java_interface_defaults(iface))
-        self.assertEqual((None, []), supervisor.java_interface_defaults(
-            'Compiled from "S.java"\nclass Carre implements Forme {\n}\n'))
-        self.assertEqual(["Forme", "java.lang.Comparable"], supervisor.java_interfaces(
-            "class Cube extends Carre implements Forme, java.lang.Comparable<Cube> {\n"))
-        merged = supervisor.inherit_instance_methods(
-            {"Forme": ((), [("int", "doubleAire", [])]), "Carre": ([[]], [("int", "aire", [])])},
-            {"Carre": ["Forme"]})
-        self.assertEqual([("int", "aire", []), ("int", "doubleAire", [])], merged["Carre"])
-
+        _, shapes, _, _ = supervisor.java_api_model(iface, "Forme", "")
+        forme = shapes[0]
+        self.assertEqual("interface", forme["kind"])
+        self.assertEqual([("int", "aire", []), ("int", "doubleAire", [])], forme["methods"])
+        self.assertEqual({("doubleAire", ())}, forme["defaults"])
+        stub = supervisor.java_stub_file("Forme", [], shapes)
+        self.assertIn("public interface Forme {", stub)
+        self.assertIn("    public int aire();", stub)
+        self.assertIn("public default int doubleAire() {", stub)
+        self.assertIn('MooditRpc.minteger(MooditRpc.poignee(this), "doubleAire()"', stub)
+        self.assertEqual(["Forme", "java.lang.Comparable<Cube>"], supervisor.java_header(
+            "class Cube extends Carre implements Forme, java.lang.Comparable<Cube> {\n")["implements"])
 
 class IsolationInvariantsTest(unittest.TestCase):
     """Revue #246 : ces propriétés de cloisonnement pouvaient régresser sans qu'aucun test
@@ -1405,17 +1417,20 @@ class InheritanceTest(unittest.TestCase):
         self.assertNotIn("Seule", merged)
 
     def test_java_superclass(self):
-        self.assertEqual("Forme", supervisor.java_superclass(
+        extends = lambda text: supervisor.java_header(text)["extends"]
+        self.assertEqual("Forme", extends(
             'Compiled from "S.java"\nclass Carre extends Forme {\n  Carre(int);\n}\n'))
-        self.assertEqual("Outer.Base", supervisor.java_superclass(
+        self.assertEqual("Outer$Base", extends(
             "public final class Outer$Inner extends Outer$Base implements X {\n}\n"))
-        self.assertIsNone(supervisor.java_superclass("class Forme {\n  int aire();\n}\n"))
+        self.assertIsNone(extends("class Forme {\n  int aire();\n}\n"))
         # Classe GÉNÉRIQUE : sa mère est lue, sa borne de type n'en est pas une.
-        self.assertEqual("java.util.ArrayList", supervisor.java_superclass(
+        self.assertEqual("java.util.ArrayList<T>", extends(
             "class Compteur<T> extends java.util.ArrayList<T> {\n}\n"))
-        self.assertEqual("Base", supervisor.java_superclass(
+        self.assertEqual("Base", extends(
             "class B<T extends java.lang.Comparable<T>> extends Base {\n}\n"))
-        self.assertIsNone(supervisor.java_superclass("class B<T extends Base2> {\n}\n"))
+        self.assertIsNone(extends("class B<T extends Base2> {\n}\n"))
+        self.assertEqual("<T extends Base2>", supervisor.java_header(
+            "class B<T extends Base2> {\n}\n")["tparams"])
 
     def test_csharp_inherited_methods(self):
         src = ("class Forme { protected int c; public Forme(int c) { this.c = c; }"
@@ -2227,13 +2242,15 @@ class VisibilityNotRequiredTest(unittest.TestCase):
         self.assertNotIn("Zero", [n for _, n, _ in method_list])
 
     def test_java_static_without_modifier_is_extracted(self):
-        self.assertEqual(supervisor.java_signatures(self.JAVAP),
-                         [("int", "doubler", ["int"])])
+        method_list, _, _, _ = supervisor.java_api_model(self.JAVAP, "Rectangle", "")
+        self.assertEqual(method_list, [("int", "doubler", ["int"])])
 
     def test_java_object_api_without_modifier(self):
-        klass, ctors, method_list = supervisor.java_class_api(self.JAVAP)
-        self.assertEqual(klass, "Rectangle")
-        self.assertEqual(ctors, [["int", "int"]])
+        _, shapes, _, _ = supervisor.java_api_model(self.JAVAP, "Rectangle", "")
+        rect = shapes[0]
+        self.assertEqual(rect["name"], "Rectangle")
+        self.assertEqual(rect["ctors"], [["int", "int"]])
+        method_list = rect["methods"]
         self.assertEqual(sorted(n for _, n, _ in method_list),
                          ["aire", "perimetre", "secret"])
         # Un CHAMP (`int largeur;`) n'a pas de parenthese : il ne doit pas devenir une methode.
@@ -2264,8 +2281,8 @@ class InsignificantModifiersTest(unittest.TestCase):
                  "  static final int doubler(int);\n"
                  "  public static final int tripler(int);\n"
                  "}\n")
-        self.assertEqual(sorted(n for _, n, _ in supervisor.java_signatures(javap)),
-                         ["doubler", "tripler"])
+        method_list, _, _, _ = supervisor.java_api_model(javap, "Solution", "")
+        self.assertEqual(sorted(n for _, n, _ in method_list), ["doubler", "tripler"])
 
     def test_java_instance_with_final_and_synchronized(self):
         javap = ("class Rectangle {\n"
@@ -2274,8 +2291,9 @@ class InsignificantModifiersTest(unittest.TestCase):
                  "  synchronized int perimetre();\n"
                  "  static int zero();\n"
                  "}\n")
-        _, ctors, method_list = supervisor.java_class_api(javap)
-        self.assertEqual(ctors, [["int", "int"]])
+        _, shapes, _, _ = supervisor.java_api_model(javap, "Rectangle", "")
+        self.assertEqual(shapes[0]["ctors"], [["int", "int"]])
+        method_list = shapes[0]["methods"]
         self.assertEqual(sorted(n for _, n, _ in method_list), ["aire", "perimetre"])
         # `static` reste DECISIF : une statique proxifiee comme methode d'instance ferait
         # appeler une poignee qui n'existe pas.
@@ -4042,11 +4060,11 @@ class Review24Test(unittest.TestCase):
             ("Solution.Carre", [["int"]], [("int", "aire", [])])])
         solution_end = stub.index(self.NL + "}" + self.NL)
         # Premier niveau : classe du fichier, accessible comme « new Rectangle(...) ».
-        self.assertIn(self.NL + "final class Rectangle {", stub)
+        self.assertIn(self.NL + "final class Rectangle extends MooditObjet {", stub)
         self.assertNotIn("public static final class Rectangle", stub)
         self.assertGreater(stub.index("final class Rectangle"), solution_end)
         # Imbriquee : reste dans sa coquille, « new Solution.Carre(...) » marche toujours.
-        self.assertIn("public static final class Carre", stub)
+        self.assertIn("public static final class Carre extends MooditObjet", stub)
         self.assertLess(stub.index("class Carre"), solution_end)
 
     def test_zombie_with_live_threads_is_a_survivor(self):
@@ -4619,8 +4637,8 @@ class Review30Test(unittest.TestCase):
             "  static int calcul(int);",
             "  static int autre(int);",
             "}", ""])
-        self.assertEqual(supervisor.java_signatures(javap),
-                         [("int", "calcul", ["int"]), ("int", "autre", ["int"])])
+        method_list, _, _, _ = supervisor.java_api_model(javap, "Solution", "")
+        self.assertEqual(method_list, [("int", "calcul", ["int"]), ("int", "autre", ["int"])])
 
     def test_cs_same_static_in_two_classes(self):
         src = self.NL.join(["class Solution {", "    public static int Calcul(int n) { return n; }",
@@ -6169,14 +6187,14 @@ class Review246Test(unittest.TestCase):
                  "  Solution$1();\n"
                  "  public int compare(java.lang.Integer, java.lang.Integer);\n"
                  "}\n")
-        self.assertEqual(supervisor.java_class_api(javap), (None, [], []))
+        self.assertEqual(supervisor.java_api_model(javap, "Solution", "")[1], [])
         local = ("Compiled from \"Solution.java\"\n"
                  "class Solution$1Acc {\n"
                  "  int t;\n"
                  "  Solution$1Acc();\n"
                  "  int total();\n"
                  "}\n")
-        self.assertEqual(supervisor.java_class_api(local), (None, [], []))
+        self.assertEqual(supervisor.java_api_model(local, "Solution", "")[1], [])
 
     def test_rpc_name_carries_parameter_types(self):
         self.assertEqual(supervisor.rpc_name("f", ["int", "double"]), "f(int,double)")
@@ -6292,19 +6310,25 @@ class Review246bTest(unittest.TestCase):
     def test_java_lang_named_helper_class_gets_no_stub(self):
         # Une `class Long` d'aide, que le harnais ne nomme pas : son bouchon masquait
         # java.lang.Long dans le runtime du noteur (`Long.toHexString`) — « Le harnais ne
-        # compile pas » sur une réponse juste. Elle n'a plus de bouchon ; les autres le gardent.
-        long_class = ("Long", [["int"]], [("int", "get", [])])
-        rect = ("Rectangle", [["int", "int"]], [("int", "aire", [])])
-        nested = ("Solution.Object", [[]], [("int", "f", [])])
+        # compile pas » sur une réponse juste. Elle n'a plus de bouchon, ni les signatures qui
+        # la citent ; les autres le gardent.
+        javap = self.NL.join([
+            'Compiled from "S.java"', "class Long {", "  Long(int);", "  int get();", "}",
+            'Compiled from "S.java"', "class Rectangle {", "  Rectangle(int, int);", "  int aire();",
+            "  Long enLong();", "}",
+            'Compiled from "S.java"', "public class Solution {", "  public Solution();",
+            "  static int doubler(int);", "}",
+            'Compiled from "S.java"', "class Solution$Object {", "  Solution$Object();", "  int f();", "}",
+            ""])
         harness = "// Long\nreturn Solution.doubler(2) == 4 && new Rectangle(1, 2).aire() == 2;"
-        kept = supervisor.java_grader_objects([long_class, rect, nested], harness)
-        self.assertEqual(kept, [rect])
-        stub = supervisor.java_stub_source("Solution", [("int", "doubler", ["int"])], kept)
-        self.assertNotIn("class Long", stub)
-        self.assertIn("final class Rectangle", stub)
+        _, shapes, stubbed, _ = supervisor.java_api_model(javap, "Solution", harness)
+        self.assertEqual(["Rectangle", "Solution"], sorted(s["name"] for s in shapes))
+        self.assertEqual(["aire"], [m[1] for s in shapes if s["name"] == "Rectangle"
+                                    for m in s["methods"]])
+        self.assertNotIn("Long", stubbed)
         # Nommée par le harnais : le bouchon reste (et java_shadowed_names la refuse en amont).
-        self.assertEqual(supervisor.java_grader_objects([long_class], "return new Long(1).get() == 1;"),
-                         [long_class])
+        _, shapes, _, _ = supervisor.java_api_model(javap, "Solution", "return new Long(1).get() == 1;")
+        self.assertIn("Long", [s["name"] for s in shapes])
 
     def test_java_grader_runtime_names_java_lang_types_in_full(self):
         # Le bouchon de la classe principale est toujours écrit : une `class Exception {}`
@@ -6944,7 +6968,7 @@ class Review246eTest(unittest.TestCase):
         source = supervisor.java_stub_source(
             "Aide", statics, [("Solution", [[]], [])],
             class_statics={"Solution": [("int", "sommeCarres", ["int", "int"])]})
-        solution = source.split("final class Solution {", 1)[1]
+        solution = source.split("final class Solution extends MooditObjet {", 1)[1]
         self.assertIn("public static int sommeCarres(int a0, int a1) {", solution)
         # La classe voyage avec le nom : le serveur cherche dans CETTE classe, et non d'abord
         # dans la principale, qui peut avoir une statique homonyme.
@@ -6969,14 +6993,16 @@ class Review246eTest(unittest.TestCase):
                    ("Solution.A.Feuille", [[]], [("int", "v", [])])]
         stub = supervisor.java_stub_source("Solution", [], objects)
         solution, rest = stub.split(self.NL + "}" + self.NL, 1)
-        self.assertEqual(solution.count("class Node {"), 1)
-        tree = rest.split("final class Tree {", 1)[1].split(self.NL + "    }" + self.NL + "final", 1)[0]
-        self.assertIn("public static final class Node {", tree)
+        self.assertEqual(solution.count("class Node extends MooditObjet {"), 1)
+        tree = rest.split("final class Tree extends MooditObjet {", 1)[1].split(
+            self.NL + "    }" + self.NL + "final", 1)[0]
+        self.assertIn("public static final class Node extends MooditObjet {", tree)
         self.assertIn('"%s"' % supervisor.rpc_name("Tree.Node", ["int"]), tree)
         # Englobante sans bouchon : coquille fermée, sans constructeur public.
         self.assertIn("final class Graphe {" + self.NL + "        private Graphe() {}", rest)
         self.assertIn("    public static final class A {" + self.NL + "        private A() {}"
-                      + self.NL + "        public static final class Feuille {", solution)
+                      + self.NL + "        public static final class Feuille extends MooditObjet {",
+                      solution)
         if shutil.which("javac"):
             harness = self.NL.join([
                 "class H {",
@@ -6988,8 +7014,13 @@ class Review246eTest(unittest.TestCase):
                 "}", ""])
             rpc = self.NL.join([
                 "final class MooditRpc {",
+                "    static final class Poignee { final int h; Poignee(int h) { this.h = h; } }",
                 "    static int nouvelle(String n, Object[] a) { return 0; }",
                 "    static int minteger(int h, String n, Object[] a) { return 1; }",
+                "}",
+                "abstract class MooditObjet {",
+                "    final int __h;",
+                "    protected MooditObjet(MooditRpc.Poignee p) { __h = p.h; }",
                 "}", ""])
             with tempfile.TemporaryDirectory() as tmp:
                 for name, text in (("Solution.java", stub), ("H.java", harness),
@@ -7025,7 +7056,11 @@ class Review246eTest(unittest.TestCase):
                 "}", ""])
             rpc = self.NL.join([
                 "final class MooditRpc {",
+                "    static final class Poignee { final int h; Poignee(int h) { this.h = h; } }",
                 "    static int integer(String n, Object[] a) { return 1; }",
+                "}",
+                "abstract class MooditObjet {",
+                "    protected MooditObjet(MooditRpc.Poignee p) {}",
                 "}", ""])
             with tempfile.TemporaryDirectory() as tmp:
                 for name, text in (("Solution.java", stub), ("H.java", harness),
@@ -7084,56 +7119,52 @@ class Review246eTest(unittest.TestCase):
                                                     "use x::{Y, Z as W};\n"), {"Write", "Y"})
 
     def test_java_private_members_are_read_from_javap(self):
-        block = ("class Base {\n  private static int calc(int);\n  private int f();\n"
-                 "  int g(int, long);\n}\n")
-        self.assertEqual({("calc", ("int",)), ("f", ())}, supervisor.java_private_members(block))
+        self.assertEqual({"private", "static"},
+                         supervisor.java_member("  private static int calc(int);")["mods"])
+        member = supervisor.java_member("  int g(int, java.util.Map<java.lang.String, java.lang.Integer>);")
+        self.assertEqual(["int", "java.util.Map<java.lang.String, java.lang.Integer>"], member["params"])
+        self.assertIsNone(supervisor.java_member("  int largeur;"))
+        self.assertIsNone(supervisor.java_member("  static {};"))
 
     def test_java_nearest_declaration_decides_private_inheritance(self):
-        f, u, g = ("f", ("int",)), ("u", ("int",)), ("g", ())
-        declared = {"Base": {f, u, g}, "Mid": {f, u}, "D": set()}
-        privates = {"Base": {f, u, g}, "Mid": set(), "D": set()}
-        supers = {"D": "Mid", "Mid": "Base", "Base": None}
-        # Mid redéclare f et u en public : D les hérite ; g, privée dans Base, non.
-        self.assertEqual({g}, supervisor.java_hidden_privates("D", declared, privates, supers))
-        self.assertEqual({f, u, g}, supervisor.java_hidden_privates("Mid", declared, privates, supers))
+        # Base : f privée ; D, sa fille, déclare une STATIQUE f() : le bouchon de Base ne la porte
+        # plus (le bouchon public serait hérité, « static method cannot hide »). Mid redéclare
+        # u en public : c'est son bouchon qui la porte, D l'hérite de lui.
+        javap = self.NL.join([
+            'Compiled from "S.java"', "class Base {", "  Base();", "  private int f();",
+            "  private int u(int);", "  private int g();", "}",
+            'Compiled from "S.java"', "class Mid extends Base {", "  Mid();", "  public int u(int);", "}",
+            'Compiled from "S.java"', "class D extends Mid {", "  D();", "  static int f();", "}", ""])
+        _, shapes, _, _ = supervisor.java_api_model(javap, "D", "")
+        by = {s["name"]: s for s in shapes}
+        self.assertEqual(["g"], sorted(m[1] for m in by["Base"]["methods"]))
+        self.assertEqual([("int", "u", ["int"])], by["Mid"]["methods"])
+        self.assertEqual("Base", by["Mid"]["extends"])
+        self.assertEqual([("int", "f", [])], by["D"]["statics"])
 
     def test_java_hidden_inherited_member_of_the_other_form_is_dropped(self):
-        f = ("f", ("int",))
-        # Base : statique privée f(int) ; D : méthode d'instance f(int).
-        statics, instance = supervisor.java_drop_hidden_inherited(
-            [], [("int", "f", ["int"])], [("int", "f", ["int"])], [("int", "f", ["int"])], {f})
-        self.assertEqual([], statics)
-        self.assertEqual([("int", "f", ["int"])], instance)
-        # Inverse : Base méthode d'instance privée, D statique.
-        statics, instance = supervisor.java_drop_hidden_inherited(
-            [("int", "f", ["int"])], [], [("int", "f", ["int"])], [("int", "f", ["int"])], {f})
-        self.assertEqual([("int", "f", ["int"])], statics)
-        self.assertEqual([], instance)
+        # Inverse : Base a une STATIQUE privée f(int), D une méthode d'instance f(int).
+        javap = self.NL.join([
+            'Compiled from "S.java"', "class Base {", "  Base();", "  private static int f(int);", "}",
+            'Compiled from "S.java"', "class D extends Base {", "  D();", "  int f(int);", "}", ""])
+        _, shapes, _, _ = supervisor.java_api_model(javap, "D", "")
+        by = {s["name"]: s for s in shapes}
+        self.assertEqual([], by["Base"]["statics"])
+        self.assertEqual([("int", "f", ["int"])], by["D"]["methods"])
 
-    def test_java_value_equality_classes_are_read_from_javap(self):
-        blocks = {
-            "Fraction": "final class Fraction {\n  public Fraction(int, int);\n"
-                        "  public boolean equals(java.lang.Object);\n}",
-            "Reduite": "class Reduite extends Fraction {\n  public Reduite(int, int);\n}",
-            "Point": "final class Point extends java.lang.Record {\n"
-                     "  public final boolean equals(java.lang.Object);\n}",
-            "Compte": "class Compte {\n  private boolean equals(java.lang.Object);\n"
-                      "  public static boolean equals(java.lang.Object);\n}",
-            "Surcharge": "class Surcharge {\n  public boolean equals(Surcharge);\n}",
-            "Deux": "class Deux {\n  public boolean equals(Deux, int);\n}",
-        }
-        supers = {"Reduite": "Fraction"}
-        self.assertEqual({"Fraction", "Reduite", "Point", "Surcharge"},
-                         supervisor.java_equality_classes(blocks, supers))
-        # Mère du JDK à égalité de valeur ; Enum et Object, non.
-        jdk = {"Pile": "class Pile extends java.util.ArrayList<java.lang.Integer> {\n}",
-               "Couleur": "final class Couleur extends java.lang.Enum<Couleur> {\n}",
-               "Simple": "class Simple {\n}"}
-        self.assertEqual({"Pile"}, supervisor.java_equality_classes(
-            jdk, {"Pile": "java.util.ArrayList", "Couleur": "java.lang.Enum", "Simple": None}))
-        # Interface soumise qui déclare un `equals` par défaut : toutes les classes.
-        self.assertEqual(set(jdk), supervisor.java_equality_classes(
-            jdk, {}, ["interface Egal {\n  public default boolean equals(Point);\n}"]))
+    def test_java_equality_is_relayed_to_the_submitted_object(self):
+        # L'égalité, le hachage et le texte des bouchons sont RELAYÉS (MooditObjet) : equals
+        # redéfini, record ou mère du JDK décident côté code soumis, comme en direct. Le bouchon
+        # héritait de l'égalité d'identité, et `!a.equals(b)` réussissait pour toute soumission.
+        grader = supervisor.java_grader_source("return true;", "N")
+        self.assertIn('MooditRpc.mboolean(__h, "equals(java.lang.Object)"', grader)
+        self.assertIn('MooditRpc.minteger(__h, "hashCode()"', grader)
+        self.assertIn('MooditRpc.mstring(__h, "toString()"', grader)
+        # Une surcharge `equals(Point)` est relayée telle quelle : Java la choisit entre deux Point.
+        javap = ('Compiled from "S.java"\nclass Point {\n  Point(int);\n'
+                 '  public boolean equals(Point);\n}\n')
+        _, shapes, _, _ = supervisor.java_api_model(javap, "Point", "")
+        self.assertEqual([("boolean", "equals", ["Point"])], shapes[0]["methods"])
 
     def test_csharp_value_equality_is_detected(self):
         found = supervisor.CS_VALUE_EQUALITY.search
@@ -7161,7 +7192,8 @@ class Review246eTest(unittest.TestCase):
         self.assertIn("go_compares_handles(grader_objects, field_list, harness)", go_src)
         java_src = inspect.getsource(supervisor.run_java_rpc)
         self.assertIn('harness_catches(harness, "java")', java_src)
-        self.assertIn("java_equality_classes(blocks, superclasses, interface_blocks)", java_src)
+        # L'égalité Java n'en a plus besoin : equals est relayé au code soumis (MooditObjet).
+        self.assertNotIn("java_equality_classes", java_src)
 
     def test_go_handle_comparison_flags_cross_checking(self):
         objects = [("Pile", [("NouvellePile", [], True)], [("int", "Taille", [])])]
@@ -8618,8 +8650,8 @@ class ExtractionBoundsTest(unittest.TestCase):
         # Avant le choix de la classe que vise le harnais : canaris et cas réels ensemble.
         self.assert_runner_checks_before(supervisor.run_csharp_rpc, "cs_student_class(",
                                          "cs_grader_source(")
-        self.assert_runner_checks_before(supervisor.run_java_rpc, "java_stub_source(",
-                                         "java_grader_objects(")
+        self.assert_runner_checks_before(supervisor.run_java_rpc, "java_stub_file(",
+                                         "java_grader_source(")
 
     def test_relayed_entries_bounded(self):
         # La compilation du NOTEUR expirée ou tuée est « interrompue », sans note : elle ne doit
@@ -9145,9 +9177,10 @@ class PlatformInterruptionTest(unittest.TestCase):
                 checks.append(("go utf8", "noteur.go", supervisor.go_grader_source(
                     [], 'panic("x" + strings.Repeat("é", 5000))', "NONCE42"), go_build, ["noteur"], "octets"))
             if shutil.which("javac") and shutil.which("java"):
+                # La fabrique des bouchons est générée avec eux (java_stub_file) : ici, vide.
                 checks.append(("java hors BMP", "MooditGrader.java", supervisor.java_grader_source(
                     'if (true) { throw new RuntimeException("x" + "😀".repeat(3000)); }\nreturn true;',
-                    "NONCE42"),
+                    "NONCE42") + supervisor.java_factory_source([]),
                     [["javac", "-encoding", "UTF-8", "-d", ".", "MooditGrader.java"]],
                     # Encodage de stderr FORCÉ : sous une locale non UTF-8 (console Windows,
                     # hôte de CI sans LANG) la JVM écrit « ? » pour tout caractère hors de sa
@@ -9968,6 +10001,255 @@ class ApiFromStartCodeTest(unittest.TestCase):
                 self.assertLess(source.index("compile_student("),
                                 source.index("run_with_api_sources("))
                 self.assertIn("api_mismatch_message(stderr_text)", runner_source(runner))
+
+
+def java_pair(student, harness, klass="Solution"):
+    """Fait tourner pour de vrai (javac, javap, deux JVM reliées par des tubes croisés) le noteur
+    et le serveur Java générés : « PASS » si le nonce sort, sinon « FAIL » ou l'étape en échec."""
+    import threading
+    work = tempfile.mkdtemp()
+    try:
+        dirs = {d: os.path.join(work, d) for d in ("es", "ec", "gs", "gc")}
+        for d in dirs.values():
+            os.makedirs(d)
+        source = os.path.join(dirs["es"], klass + ".java")
+        with open(source, "w", encoding="utf-8") as fh:
+            fh.write(student)
+        javac = ["javac", "-encoding", "UTF-8", "-nowarn"]
+        done = subprocess.run(javac + ["-d", dirs["ec"], source], capture_output=True, text=True)
+        if done.returncode:
+            return "STUDENT_BUILD", done.stderr
+        names = sorted(f[:-6] for f in os.listdir(dirs["ec"])
+                       if f.endswith(".class") and supervisor.java_listed_class(f[:-6]))
+        javap = subprocess.run(["javap", "-p", "-cp", dirs["ec"]] + names,
+                               capture_output=True, text=True).stdout
+        method_list, shapes, stubbed, main_statics = supervisor.java_api_model(javap, klass, harness)
+        files = {klass + ".java": supervisor.java_stub_file(
+                     klass, method_list, shapes, {(i, tuple(t)) for _, i, t in main_statics}),
+                 "MooditGrader.java": supervisor.java_grader_source(harness, "NONCE42")}
+        for name, text in files.items():
+            with open(os.path.join(dirs["gs"], name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        done = subprocess.run(javac + ["-d", dirs["gc"]] + [os.path.join(dirs["gs"], n) for n in files],
+                              capture_output=True, text=True)
+        if done.returncode:
+            return "GRADER_BUILD", done.stderr + files[klass + ".java"]
+        server = os.path.join(dirs["es"], "MooditServer.java")
+        with open(server, "w", encoding="utf-8") as fh:
+            fh.write(supervisor.java_server_source([klass] + [n for n in names if n != klass], stubbed))
+        done = subprocess.run(javac + ["-cp", dirs["ec"], "-d", dirs["ec"], server],
+                              capture_output=True, text=True)
+        if done.returncode:
+            return "SERVER_BUILD", done.stderr
+        grader = subprocess.Popen(["java", "-cp", dirs["gc"], "MooditGrader"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        student_proc = subprocess.Popen(["java", "-cp", dirs["ec"], "MooditServer"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+
+        def pump(src, dst):
+            try:
+                while True:
+                    data = src.read1(4096)
+                    if not data:
+                        break
+                    dst.write(data)
+                    dst.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                dst.close()
+            except OSError:
+                pass
+
+        for a, b in ((grader.stdout, student_proc.stdin), (student_proc.stdout, grader.stdin)):
+            threading.Thread(target=pump, args=(a, b), daemon=True).start()
+        try:
+            grader.wait(timeout=60)
+        finally:
+            student_proc.kill()
+            student_proc.wait()
+        err = grader.stderr.read().decode("utf-8", "replace")
+        grader.stderr.close()
+        return ("PASS" if "NONCE42" in err else "FAIL"), err
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+class JavaOopProxyTest(unittest.TestCase):
+    """POO COMPLÈTE dans les bouchons Java (décision #116) : hiérarchie (`Forme f = new Carre(2)`),
+    génériques (`Boite<Integer>`), méthodes `void`, objets passés et rendus par poignée, égalité,
+    hachage et texte relayés. Avant, le bouchon était une classe finale isolée : le harnais
+    polymorphe ou générique ne compilait pas (relecture), et `equals` comparait les poignées."""
+
+    POLY = "\n".join([
+        "interface Forme { double aire(); default String nom() { return \"forme\"; }",
+        "  static int compte() { return 7; } }",
+        "abstract class Base implements Forme, Comparable<Base> {",
+        "  protected int c; Base(int c) { this.c = c; }",
+        "  public abstract double aire();",
+        "  public int compareTo(Base o) { return Double.compare(aire(), o.aire()); } }",
+        "class Carre extends Base { Carre(int c) { super(c); } public double aire() { return c * c; }",
+        "  public String nom() { return \"carre\"; } Carre copie() { return new Carre(c); }",
+        "  public boolean equals(Object o) { return o instanceof Carre && ((Carre) o).c == c; }",
+        "  public int hashCode() { return c; } }",
+        "class Cercle extends Base { Cercle(int r) { super(r); } public double aire() { return 3 * c * c; } }",
+        "public class Solution {",
+        "  public static Forme fabrique(int c) { return c > 0 ? new Carre(c)",
+        "      : new Forme() { public double aire() { return 1; } }; }",
+        "  static Base plusGrand(Base a, Base b) { return a.compareTo(b) >= 0 ? a : b; } }", ""])
+    GEN = "\n".join([
+        "import java.util.*;",
+        "class Boite<T extends Comparable<T>> { private List<T> l = new ArrayList<>();",
+        "  void ajouter(T x) { l.add(x); } T get(int i) { return l.get(i); }",
+        "  int taille() { return l.size(); }",
+        "  static <V extends Comparable<V>> V plusGrand(V a, V b) { return a.compareTo(b) > 0 ? a : b; } }",
+        "class IntBoite extends Boite<Integer> { void ajouter(Integer x) { super.ajouter(x * 10); } }",
+        "record Point(int x, int y) { int somme() { return x + y; } }",
+        "public class Solution { static Integer suivant(Integer x) { return x == null ? null : x + 1; } }",
+        ""])
+
+    def test_header_and_members_of_javap(self):
+        header = supervisor.java_header(
+            "abstract class Base<T extends java.lang.Comparable<T>> extends Racine<T> "
+            "implements Forme, java.lang.Comparable<Base<T>> {")
+        self.assertEqual(("class", True, "<T extends java.lang.Comparable<T>>", "Racine<T>"),
+                         (header["kind"], header["abstract"], header["tparams"], header["extends"]))
+        self.assertEqual(["Forme", "java.lang.Comparable<Base<T>>"], header["implements"])
+        self.assertEqual({"T": "java.lang.Comparable<T>", "U": None, "V": "A"},
+                         supervisor.java_type_vars("<T extends java.lang.Comparable<T>, U, V extends A & B>"))
+        member = supervisor.java_member("  static <V extends java.lang.Comparable<V>> V max(V, V);")
+        self.assertEqual(("<V extends java.lang.Comparable<V>>", "V", "max", ["V", "V"]),
+                         (member["tparams"], member["ret"], member["name"], member["params"]))
+        self.assertIsNone(supervisor.java_member("  Solution$Noeud<T> suivant;"))
+        ctor = supervisor.java_member("  Solution$Noeud(T) throws java.lang.Exception;")
+        self.assertEqual((None, "Solution$Noeud", ["T"]), (ctor["ret"], ctor["name"], ctor["params"]))
+
+    def test_transportable_types_and_erasure(self):
+        tvars = {"T": "java.lang.Comparable<T>"}
+        kinds = {t: supervisor.java_transportable(t, tvars, {"Carre", "Boite"}, {"Carre", "Boite", "Cache"})
+                 for t in ("int", "java.lang.String", "T", "java.lang.Integer", "java.lang.Object",
+                           "Carre", "Boite<T>", "Boite<Cache>", "int[]", "java.util.List<T>", "Cache")}
+        self.assertEqual({"int": "prim", "java.lang.String": "chaine", "T": "objet",
+                          "java.lang.Integer": "objet", "java.lang.Object": "objet", "Carre": "objet",
+                          "Boite<T>": "objet", "Boite<Cache>": None, "int[]": None,
+                          "java.util.List<T>": None, "Cache": None}, kinds)
+        self.assertEqual("void", supervisor.java_transportable("void", {}, set(), returning=True))
+        self.assertIsNone(supervisor.java_transportable("void", {}, set()))
+        self.assertEqual("java.lang.Comparable", supervisor.java_erasure("T", tvars))
+        self.assertEqual("java.lang.Object", supervisor.java_erasure("U", {"U": None}))
+        self.assertEqual("Boite", supervisor.java_erasure("Boite<T>", tvars))
+
+    def test_bridges_are_dropped_but_real_overloads_stay(self):
+        methods = [("int", "compareTo", ["Base"]), ("int", "compareTo", ["java.lang.Object"]),
+                   ("Carre", "copie", []), ("Forme", "copie", []),
+                   ("int", "f", ["Forme"]), ("int", "f", ["Carre"]),
+                   ("void", "ajouter", ["java.lang.Integer"]), ("void", "ajouter", ["java.lang.Comparable"])]
+        kept = supervisor.java_drop_bridges(methods, {"java.lang.Object", "java.lang.Comparable"})
+        self.assertEqual([("int", "compareTo", ["Base"]), ("Carre", "copie", []),
+                          ("int", "f", ["Forme"]), ("int", "f", ["Carre"]),
+                          ("void", "ajouter", ["java.lang.Integer"])], kept)
+
+    def test_stub_reproduces_the_hierarchy(self):
+        javap = "\n".join([
+            'Compiled from "S.java"', "interface Forme {", "  public abstract double aire();",
+            "  public default java.lang.String nom();", "  public static int compte();", "}",
+            'Compiled from "S.java"', "abstract class Base implements Forme, java.lang.Comparable<Base> {",
+            "  protected int c;", "  Base(int);", "  public abstract double aire();",
+            "  public int compareTo(Base);", "  public int compareTo(java.lang.Object);", "}",
+            'Compiled from "S.java"', "class Carre extends Base {", "  Carre(int);",
+            "  public double aire();", "  Carre copie();", "}", ""])
+        method_list, shapes, stubbed, _ = supervisor.java_api_model(javap, "Carre", "")
+        by = {s["name"]: s for s in shapes}
+        self.assertEqual(["Forme", "java.lang.Comparable<Base>"], by["Base"]["implements"])
+        self.assertEqual("Base", by["Carre"]["extends"])
+        self.assertEqual([], by["Base"]["ctors"])               # abstraite : pas de `new Base(…)`
+        self.assertEqual([("int", "compareTo", ["Base"])], [m for m in by["Base"]["methods"]
+                                                             if m[1] == "compareTo"])
+        self.assertEqual(sorted(["Forme", "Base", "Carre"]), sorted(stubbed))
+        stub = supervisor.java_stub_file("Carre", method_list, shapes)
+        self.assertIn("public class Carre extends Base {", stub.replace("final ", ""))
+        self.assertIn("abstract class Base extends MooditObjet implements Forme, java.lang.Comparable<Base> {", stub)
+        self.assertIn("interface Forme {", stub)
+        self.assertIn("public static final class MooditImpl extends Base {", stub)
+        self.assertIn("final class MooditImpl extends MooditObjet implements Forme {", stub)
+        self.assertIn('super(new MooditRpc.Poignee(MooditRpc.nouvelle("Carre(int)"', stub)
+        self.assertIn('return (Carre) MooditRpc.mobjet(__h, "copie()"', stub)
+        self.assertIn('case "Base": return new Base.MooditImpl(p);', stub)
+        self.assertIn('case "Carre": return new Carre(p);', stub)
+
+    def test_stub_of_a_generic_class(self):
+        javap = "\n".join([
+            'Compiled from "S.java"', "class Boite<T extends java.lang.Comparable<T>> {",
+            "  private java.util.List<T> l;", "  Boite();", "  void ajouter(T);", "  T get(int);",
+            "  java.util.List<T> tout();",
+            "  static <V extends java.lang.Comparable<V>> V plusGrand(V, V);", "}",
+            'Compiled from "S.java"', "class IntBoite extends Boite<java.lang.Integer> {",
+            "  IntBoite();", "  void ajouter(java.lang.Integer);",
+            "  void ajouter(java.lang.Comparable);", "}", ""])
+        method_list, shapes, _, _ = supervisor.java_api_model(javap, "Boite", "")
+        by = {s["name"]: s for s in shapes}
+        self.assertEqual("<T extends java.lang.Comparable<T>>", by["Boite"]["tparams"])
+        self.assertEqual(["ajouter", "get"], [m[1] for m in by["Boite"]["methods"]])   # sans List
+        self.assertEqual([("void", "ajouter", ["java.lang.Integer"])], by["IntBoite"]["methods"])
+        self.assertEqual("Boite<java.lang.Integer>", by["IntBoite"]["extends"])
+        stub = supervisor.java_stub_file("Boite", method_list, shapes)
+        self.assertIn("public final class Boite<T extends java.lang.Comparable<T>> extends MooditObjet {",
+                      stub.replace("public class", "public final class"))
+        self.assertIn('MooditRpc.mvoid(__h, "ajouter(java.lang.Comparable)", '
+                      'new java.lang.Object[]{MooditRpc.dyn(a0)});', stub)
+        self.assertIn('return (T) MooditRpc.mobjet(__h, "get(int)"', stub)
+        self.assertIn("public static <V extends java.lang.Comparable<V>> V plusGrand(V a0, V a1) {", stub)
+        # Nom EFFACÉ sur le fil : la réflexion du serveur compare les types effacés.
+        self.assertIn('"plusGrand(java.lang.Comparable,java.lang.Comparable)"', stub)
+
+    def test_wire_values_are_tagged_on_both_sides(self):
+        grader = supervisor.java_grader_source("return true;", "N")
+        server = supervisor.java_server_source(["Solution"], ["Solution", "Carre"])
+        for tag in ("I", "J", "D", "O"):
+            self.assertIn("case '%s':" % tag, grader)
+            self.assertIn("case '%s':" % tag, server)
+        self.assertIn('new java.lang.String[] {"Solution", "Carre"}', server)
+        self.assertIn("encode(m.invoke(instance, convertis), m.getReturnType())", server)
+        # Même objet, même poignée (`==`), et RPC sérialisés (un fil à la fois sur le tube).
+        self.assertIn("POIGNEES.get(objet)", server)
+        self.assertIn("private static synchronized java.lang.String attend(", grader)
+
+    def _pair(self, student, harness, klass="Solution"):
+        if not (shutil.which("javac") and shutil.which("java") and shutil.which("javap")):
+            self.skipTest("javac, javap ou java absents : aller-retour non exécuté")
+        return java_pair(student, harness, klass)
+
+    def test_polymorphism_round_trip(self):
+        for harness in (
+                "Forme f = new Carre(2); Base b = new Cercle(1);"
+                " return f.aire() == 4 && b.aire() == 3 && f.nom().equals(\"carre\") && b.nom().equals(\"forme\");",
+                "Forme f = Solution.fabrique(3); Forme g = Solution.fabrique(0);"
+                " return f instanceof Carre && f.aire() == 9 && !(g instanceof Carre) && g.aire() == 1;",
+                "Carre a = new Carre(2); return Solution.plusGrand(a, new Cercle(0)) == a && Forme.compte() == 7;",
+                "Carre a = new Carre(2), b = new Carre(2); java.util.Set<Carre> s = new java.util.HashSet<>();"
+                " s.add(a); s.add(b); return a.equals(b) && a != b && s.size() == 1 && a.copie().equals(a);",
+                "java.util.List<Base> l = new java.util.ArrayList<>(java.util.List.of(new Carre(3), new Cercle(1)));"
+                " java.util.Collections.sort(l); return l.get(0).aire() == 3;"):
+            with self.subTest(harness=harness):
+                verdict, err = self._pair(self.POLY, harness)
+                self.assertEqual("PASS", verdict, err)
+        verdict, _ = self._pair(self.POLY, "return new Carre(2).aire() == 5;")
+        self.assertEqual("FAIL", verdict)
+
+    def test_generics_round_trip(self):
+        for harness in (
+                "Boite<Integer> b = new Boite<>(); b.ajouter(3); b.ajouter(9);"
+                " return b.taille() == 2 && b.get(1) == 9;",
+                "Boite<String> b = new Boite<>(); b.ajouter(\"zèbre\"); return b.get(0).equals(\"zèbre\");",
+                "return Boite.plusGrand(3, 8) == 8 && Boite.plusGrand(\"a\", \"b\").equals(\"b\");",
+                "IntBoite b = new IntBoite(); b.ajouter(2); Boite<Integer> p = b; p.ajouter(1);"
+                " return b.get(0) == 20 && b.get(1) == 10;",
+                "return new Point(1, 2).equals(new Point(1, 2)) && !new Point(1, 2).equals(new Point(2, 1))"
+                " && new Point(1, 2).somme() == 3 && Solution.suivant(4) == 5 && Solution.suivant(null) == null;"):
+            with self.subTest(harness=harness):
+                verdict, err = self._pair(self.GEN, harness)
+                self.assertEqual("PASS", verdict, err)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -2739,23 +2739,13 @@ def run_rust(case_dir, env, timeout_s, case_index):
 # est du Java normal, surtout dans un exercice a une seule classe, et le refuser mettait en echec
 # une soumission correcte. Le serveur invoque par reflexion (setAccessible), et le bouchon du
 # noteur est une classe separee qui declare la methode publique de son cote.
-# Modificateurs Java d une methode, ENUMERES et non significatifs (ordre quelconque) :
-# `static final int f(int)` et `synchronized int g()` sont du code legal, et les refuser
-# mettait en echec une soumission correcte. Enumeres, et non `\w+` : n importe quel mot
-# aurait laisse un appel passer pour une declaration.
-JAVA_MODS = (r"(?:public|protected|private|static|final|synchronized|native|strictfp"
-             r"|abstract|default)")
-# `static` present : chemin FONCTION.
 PACKAGE_JAVA = re.compile(r"^[ \t]*package\s+[\w.]+\s*;", re.M)
 
 
-JAVAP_SIGNATURE = re.compile(
-    r"^[ \t]+(?=(?:" + JAVA_MODS + r"\s+)*static\s)(?:" + JAVA_MODS + r"\s+)*"
-    r"([\w.$\[\]]+)\s+(\w+)\(([^()]*)\)(?:\s+throws\s+[^;]+)?;", re.M)
-
-# Types marshalables par le protocole de ce premier jalon. Une méthode qui en sort n'est PAS
-# proxifiée : le harnais qui l'appelle échoue alors à la compilation — message clair pour le
-# prof, jamais un faux verdict pour l'étudiant.
+# Types SIMPLES Java, à codec typé (valeur nue, chaîne en hexadécimal). Les autres types
+# transportables — objets du code soumis, variables de type, Object, encadrés — voyagent
+# étiquetés (cf. java_transportable) ; hors de ceux-là (tableau, collection), la méthode n'est
+# pas proxifiée et le harnais qui l'appelle ne compile pas : message au prof, jamais un faux verdict.
 JSON_TYPES = {"int": "Integer", "long": "Long", "double": "Double", "boolean": "Boolean",
               "java.lang.String": "String"}
 
@@ -2797,105 +2787,509 @@ def java_nameable_class(binary_name):
     return all(part.isidentifier() for part in (binary_name or "").split("$"))
 
 
-JAVAP_CLASS = re.compile(r"^(?:public\s+)?(?:final\s+|abstract\s+)?class\s+([\w.$]+)", re.M)
-# La visibilite n est PAS exigee, ici non plus : `class Rectangle { Rectangle(int,int){} }`
-# est l ecriture la plus courante d un exercice a un seul fichier, et le serveur sait deja
-# l invoquer (getDeclaredConstructors/getDeclaredMethods + setAccessible). Une methode
-# STATIQUE ne peut pas etre prise pour une methode d instance : son `static` ajoute un
-# jeton, donc le nom ne colle plus a la parenthese.
-JAVAP_CTOR = re.compile(
-    r"^[ \t]+(?:public\s+|protected\s+|private\s+)?([\w.$]+)\(([^()]*)\)(?:\s+throws\s+[^;]+)?;", re.M)
-# `static` ABSENT : chemin OBJET. Sans cette anticipation, une statique serait proxifiee
-# comme une methode d instance et le bouchon appellerait une poignee inexistante.
-JAVAP_METHOD = re.compile(
-    r"^[ \t]+(?!(?:" + JAVA_MODS + r"\s+)*static\s)(?:" + JAVA_MODS + r"\s+)*"
-    r"([\w.$\[\]]+)\s+(\w+)\(([^()]*)\)(?:\s+throws\s+[^;]+)?;", re.M)
+# ───────────── Java : lecture fine de javap (génériques, objets, void, hiérarchie) ─────────────
+# Décision #116 : le bouchon reproduit la POO du code soumis — hiérarchie (`Forme f = new
+# Carre(2)`), génériques (`Boite<Integer>`), méthodes `void`, objets passés et rendus — au lieu de
+# n'en relayer que les signatures à types simples. Une valeur qui n'est pas un type simple voyage
+# ÉTIQUETÉE (cf. java_grader_source) : objet du code soumis par sa poignée, entier, chaîne…
+
+# Types « dynamiques » : leur valeur voyage avec son étiquette (la classe réelle choisit le codec).
+JAVA_DYNAMIC_TYPES = frozenset(("java.lang.Object", "java.lang.Integer", "java.lang.Long",
+                                "java.lang.Double", "java.lang.Boolean"))
+JAVA_MEMBER_MODIFIERS = frozenset(("public", "protected", "private", "static", "final",
+                                   "synchronized", "native", "strictfp", "abstract", "default",
+                                   "transient", "volatile"))
+# Méthodes jamais relayées : `finalize` serait appelée par le ramasse-miettes du NOTEUR, depuis un
+# autre fil, au milieu d'un échange (deux requêtes entremêlées sur le même tube).
+JAVA_UNRELAYED = frozenset(("finalize",))
 
 
-def java_class_api(javap_output):
-    """API OBJET d'une classe compilée → (nom source, [constructeurs], [méthodes d'instance]).
+def java_split_top(text, sep=","):
+    """Découpe `text` sur `sep` HORS des chevrons (`Map<K, V>, int`). PURE (testée)."""
+    parts, depth, current = [], 0, []
+    for ch in text or "":
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+    if "".join(current).strip():
+        parts.append("".join(current).strip())
+    return parts
 
-    FONCTION PURE (testée). Permet de proxifier `new Rectangle(3, 4).aire()` : le harnais du prof
-    garde l'écriture naturelle, mais l'objet VIT dans le processus de l'étudiant — le noteur n'en
-    manipule qu'une POIGNÉE. Les types non marshalables écartent la signature concernée, jamais la
-    classe entière.
 
-    `nom source` : les classes imbriquées sont compilées en `Outer$Inner` ; le harnais les écrit
-    `Outer.Inner`, et c'est cette forme qu'on rend."""
-    klass = JAVAP_CLASS.search(javap_output or "")
-    if not klass:
-        return None, [], []
-    binary_name = klass.group(1)
-    if not java_nameable_class(binary_name):
-        return None, [], []
-    simple = binary_name.split("$")[-1]
-    ctors = []
-    for ident, args in JAVAP_CTOR.findall(javap_output):
-        if ident.split("$")[-1] != simple and ident != binary_name:
+def java_leading_generic(text):
+    """`<T extends X<T>> reste` → (`<T extends X<T>>`, `reste`) ; sans chevron → ("", texte)."""
+    text = (text or "").lstrip()
+    if not text.startswith("<"):
+        return "", text
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return text[:i + 1], text[i + 1:].lstrip()
+    return "", text
+
+
+def java_type_vars(tparams):
+    """`<T extends java.lang.Comparable<T>, U>` → {"T": "java.lang.Comparable<T>", "U": None}.
+    FONCTION PURE (testée). La borne est la PREMIÈRE (`T extends A & B` : A), celle de l'effacement."""
+    found = {}
+    inner = (tparams or "").strip()
+    if not inner.startswith("<"):
+        return found
+    for part in java_split_top(inner[1:-1]):
+        m = re.match(r"([\w$]+)(?:\s+extends\s+(.+))?$", part.strip())
+        if m:
+            bound = java_split_top(m.group(2), "&")[0] if m.group(2) else None
+            found[m.group(1)] = bound
+    return found
+
+
+def java_type_base(t):
+    """Type sans ses arguments génériques : `Boite<T>` → `Boite`. PURE."""
+    return (t or "").split("<", 1)[0].strip()
+
+
+def java_source_type(t):
+    """Forme SOURCE d'un type javap (`Solution$Noeud<T>` → `Solution.Noeud<T>`). PURE."""
+    return (t or "").replace("$", ".")
+
+
+def java_erasure(t, tvars):
+    """Effacement d'un type javap, nom BINAIRE (celui que la réflexion du serveur compare). PURE.
+    Variable de type → effacement de sa borne, ou java.lang.Object."""
+    base, seen = java_type_base(t), set()
+    while base in tvars and base not in seen:
+        seen.add(base)
+        bound = tvars[base]
+        if not bound:
+            return "java.lang.Object"
+        base = java_type_base(bound)
+    return "java.lang.Object" if base in seen else base
+
+
+def java_member(line):
+    """Ligne membre de `javap -p` → dict(mods, tparams, ret, name, params), ou None (champ,
+    initialiseur, en-tête). `ret` vaut None pour un constructeur. FONCTION PURE (testée)."""
+    m = re.match(r"^[ \t]+(.*?)\s*;\s*$", line or "")
+    if not m:
+        return None
+    text = re.sub(r"\)\s+throws\s+[^()]*$", ")", m.group(1).strip())
+    mods = []
+    while True:
+        word = re.match(r"([a-z]+)\s+", text)
+        if not word or word.group(1) not in JAVA_MEMBER_MODIFIERS:
+            break
+        mods.append(word.group(1))
+        text = text[word.end():]
+    tparams, text = java_leading_generic(text)
+    paren = text.find("(")
+    if paren <= 0 or not text.endswith(")"):
+        return None
+    head, params = text[:paren].strip(), text[paren + 1:-1]
+    named = re.match(r"^(.*?)\s*([\w$]+)$", head)
+    if not named:
+        return None
+    ret = named.group(1).strip() or None
+    return {"mods": set(mods), "tparams": tparams, "ret": ret, "name": named.group(2),
+            "params": java_split_top(params)}
+
+
+def java_header(javap_output):
+    """En-tête d'un bloc javap → dict(kind, binary, abstract, tparams, extends, implements), ou
+    None. `extends` : la classe mère (texte javap, génériques compris) ; `implements` : les
+    interfaces (d'une INTERFACE : celles qu'elle étend). FONCTION PURE (testée)."""
+    for line in (javap_output or "").splitlines():
+        if not line.strip() or line.startswith("Compiled from"):
             continue
-        types = [a.strip() for a in args.split(",") if a.strip()]
-        if all(t in JSON_TYPES for t in types):
-            ctors.append(types)
-    method_list = []
-    for ret, ident, args in JAVAP_METHOD.findall(javap_output):
-        if ident == "main" or ret not in JSON_TYPES:
+        m = re.match(r"^((?:[a-z]+\s+)*)(class|interface)\s+([\w.$]+)(.*?)\{\s*$", line)
+        if not m:
+            return None
+        mods, kind, binary = m.group(1).split(), m.group(2), m.group(3)
+        tparams, rest = java_leading_generic(m.group(4))
+        clauses = java_header_clauses(rest)
+        if kind == "class":
+            extends = clauses.get("extends") or None
+            implements = java_split_top(clauses.get("implements", ""))
+        else:
+            extends = None
+            implements = java_split_top(clauses.get("extends", ""))
+        return {"kind": kind, "binary": binary, "abstract": "abstract" in mods,
+                "tparams": tparams, "extends": extends, "implements": implements}
+    return None
+
+
+def java_header_clauses(rest):
+    """` extends Base<A, B> implements X, Y` → {"extends": "Base<A, B>", "implements": "X, Y"}.
+    Les mots-clés ne comptent que HORS des chevrons (`<T extends X>` n'en est pas un). PURE."""
+    masked, depth = [], 0
+    for ch in rest or "":
+        if ch == "<":
+            depth += 1
+        masked.append(ch if depth == 0 else "#")
+        if ch == ">":
+            depth -= 1
+    masked = "".join(masked)
+    found = [(m.start(), m.end(), m.group(1))
+             for m in re.finditer(r"(?<![\w$])(extends|implements)(?![\w$])", masked)]
+    clauses = {}
+    for i, (start, end, word) in enumerate(found):
+        stop = found[i + 1][0] if i + 1 < len(found) else len(rest)
+        clauses[word] = rest[end:stop].strip()
+    return clauses
+
+
+def java_type_names(t):
+    """Noms de types cités par un type javap (`Boite<Solution$Noeud<T>>` → Boite, Solution$Noeud,
+    T). PURE."""
+    return re.findall(r"[A-Za-z_$][\w$.]*", t or "")
+
+
+def java_transportable(t, tvars, known, students=frozenset(), returning=False):
+    """Genre de fil d'un type javap : "prim" (int, long, double, boolean), "chaine", "void" (retour
+    seulement), "objet" (étiqueté : variable de type, Object, type encadré, type du code soumis
+    BOUCHONNÉ, `known`), ou None (non transportable : tableau, collection…). FONCTION PURE (testée).
+
+    Un type du code soumis non bouchonné (`students` moins `known`), même en argument générique,
+    écarte la signature : son nom désignerait dans le noteur une autre classe, ou aucune."""
+    if t in JSON_TYPES:
+        return "chaine" if t == "java.lang.String" else "prim"
+    if t == "void":
+        return "void" if returning else None
+    if not t or "[" in t or "..." in t:
+        return None
+    names = java_type_names(t)
+    if any(n in students and n not in known for n in names):
+        return None
+    base = java_type_base(t)
+    if base in tvars or base in JAVA_DYNAMIC_TYPES:
+        return "objet" if base == t or base in known else None
+    if base in known:
+        return "objet"
+    return None
+
+
+def java_drop_bridges(methods, general=frozenset(("java.lang.Object",))):
+    """Méthodes d'une classe sans les PONTS que javac ajoute (`compareTo(java.lang.Object)` à côté
+    de `compareTo(Base)`, `Forme copie()` à côté de `Carre copie()`). FONCTION PURE (testée).
+
+    javap ne les distingue pas (il faudrait `-v`, dix-sept fois plus volumineux). Or un pont
+    recopié dans le bouchon heurte la méthode qu'il ponte (« name clash: same erasure »), et le
+    noteur ne compilait plus. javac les ajoute APRÈS les méthodes réelles : est écartée une
+    méthode qui suit une autre de même nom et de même arité dont elle ne diffère que par des
+    paramètres EFFACÉS (`general` : java.lang.Object et l'effacement des bornes des variables de
+    type du code soumis), ou par le seul type de retour (objet, covariant). Une vraie surcharge
+    `f(Forme)` puis `f(Carre)` reste : `Carre` n'est l'effacement d'aucune borne."""
+    kept = []
+    for method in methods:
+        ret, name, types = method[0], method[1], method[2]
+        bridge = False
+        for other in kept:
+            if other[1] != name or len(other[2]) != len(types):
+                continue
+            same_params = list(other[2]) == list(types)
+            if same_params and other[0] == ret:
+                continue
+            if all(a == b or (a in general and b not in JAVA_PRIMITIVE_TYPES)
+                   for a, b in zip(types, other[2])) and (
+                    not same_params or (ret not in JAVA_PRIMITIVE_TYPES
+                                        and other[0] not in JAVA_PRIMITIVE_TYPES)):
+                bridge = True
+                break
+        if not bridge:
+            kept.append(method)
+    return kept
+
+
+JAVA_PRIMITIVE_TYPES = frozenset(("int", "long", "double", "boolean", "void", "char", "short",
+                                  "byte", "float"))
+# Méthodes d'Object qu'aucune statique ne peut masquer dans un bouchon (qui hérite de MooditObjet) :
+# une statique `int hashCode()` d'une classe d'aide, aplatie dans la principale, ne compilait pas.
+JAVA_OBJECT_KEYS = frozenset((("hashCode", ()), ("toString", ()), ("equals", ("java.lang.Object",)),
+                              ("getClass", ()), ("notify", ()), ("notifyAll", ()), ("wait", ()),
+                              ("wait", ("long",)), ("wait", ("long", "int")), ("clone", ()),
+                              ("finalize", ())))
+# Interfaces du JDK qu'un bouchon peut garder : leurs méthodes abstraites, une fois relayées,
+# suffisent (`Collections.sort` sur une liste de bouchons `Comparable`, `try (Ressource r = …)`).
+# Valeur : (retour, nom, nombre de paramètres de type « argument générique »).
+JAVA_KEPT_INTERFACES = {
+    "java.lang.Comparable": [("int", "compareTo", 1)],
+    "java.util.Comparator": [("int", "compare", 2)],
+    "java.lang.Runnable": [("void", "run", 0)],
+    "java.lang.AutoCloseable": [("void", "close", 0)],
+    "java.io.Closeable": [("void", "close", 0)],
+    "java.lang.Cloneable": [],
+    "java.io.Serializable": [],
+}
+
+
+def java_substitute(text, mapping):
+    """Remplace les variables de type (mots entiers) d'un type javap. PURE (testée)."""
+    if not mapping or not text:
+        return text
+    return re.sub(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?![\w$])",
+                  lambda m: mapping.get(m.group(1), m.group(1)), text)
+
+
+def java_split_ret(ret):
+    """`<U> U` → ("<U>", "U") ; `int` → ("", "int"). PURE."""
+    return java_leading_generic(ret)
+
+
+def java_parent_mapping(parent_header, clause):
+    """Variables de type d'une mère → arguments de la clause `extends Mere<A, B>` (ou leur
+    effacement pour une clause brute). PURE (testée)."""
+    names = list(java_type_vars(parent_header["tparams"]))
+    if not names:
+        return {}
+    args = clause.split("<", 1)
+    if len(args) == 2 and args[1].endswith(">"):
+        values = java_split_top(args[1][:-1])
+        if len(values) == len(names):
+            return dict(zip(names, values))
+    tvars = java_type_vars(parent_header["tparams"])
+    return {n: java_erasure(n, tvars) for n in names}
+
+
+def java_api_model(javap, klass, harness):
+    """API ORIENTÉE OBJET du code soumis compilé, lue sur javap → (statiques aplaties de la
+    principale, formes des bouchons, noms binaires bouchonnés, statiques de la principale).
+    FONCTION PURE (testée). Lève SubmissionRefused (bornes de la hiérarchie).
+
+    Chaque classe et interface nommable reçoit un bouchon qui REPRODUIT sa place dans la
+    hiérarchie (`extends`/`implements`), ses paramètres de type, ses constructeurs, ses méthodes
+    (`void` compris) et ses statiques ; une valeur d'un type du code soumis voyage par poignée.
+    Une classe au nom d'un type de java.lang que le harnais n'emploie PAS n'a pas de bouchon : il
+    masquerait, dans le paquet du noteur, le vrai type pour le runtime généré (`Long.toHexString`)
+    — « Le harnais ne compile pas » sur une réponse juste qui déclare une `class Long` d'aide. Ses
+    signatures, et celles qui la citent, ne sont pas relayées ; nommée par le harnais, elle est
+    refusée en amont (java_shadowed_names)."""
+    bare_harness = blank_code(harness or "")
+    entries = collections.OrderedDict()
+    for block in re.split(r"(?=^Compiled from )", javap or "", flags=re.M):
+        header = java_header(block)
+        if not header or not java_listed_class(header["binary"]):
             continue
-        types = [a.strip() for a in args.split(",") if a.strip()]
-        if all(t in JSON_TYPES for t in types):
-            method_list.append((ret, ident, types))
-    # Les méthodes STATIQUES sont déjà proxifiées par java_signatures : on ne garde ici que
-    # l'instance, pour ne pas générer deux fois le même bouchon.
-    statics = {(r, n, tuple(t)) for r, n, t in java_signatures(javap_output)}
-    method_list = [m for m in method_list if (m[0], m[1], tuple(m[2])) not in statics]
-    return binary_name.replace("$", "."), ctors, method_list
+        entries[java_source_type(header["binary"])] = (header, block)
+    students = {h["binary"] for h, _ in entries.values()}
+    dropped = {src for src in entries
+               if src != klass and src.rsplit(".", 1)[-1] in JAVA_LANG_TYPES
+               and not re.search(r"\b%s\b" % re.escape(src.rsplit(".", 1)[-1]), bare_harness)}
+    known = {h["binary"] for src, (h, _) in entries.items() if src not in dropped}
+    by_binary = {h["binary"]: src for src, (h, _) in entries.items()}
 
+    # Effacements possibles d'un paramètre de PONT (cf. java_drop_bridges).
+    general = {"java.lang.Object"}
+    for header, block in entries.values():
+        for found in [header["tparams"]] + [java_leading_generic(
+                re.sub(r"^[ \t]+(?:[a-z]+\s+)*", "", line))[0] for line in block.splitlines()]:
+            tvars = java_type_vars(found)
+            general |= {java_erasure(n, tvars) for n in tvars}
+    apis, own_statics, privates, headers, defaults_of = {}, {}, {}, {}, {}
+    for src, (header, block) in entries.items():
+        headers[src] = header
+        tvars = java_type_vars(header["tparams"])
+        simple = header["binary"].split("$")[-1]
+        enum = (header["extends"] or "").startswith("java.lang.Enum")
+        ctors, instance, statics, hidden = [], [], [], set()
+        defaults_of[src] = set()
+        for line in block.splitlines()[1:]:
+            member = java_member(line)
+            if member is None:
+                continue
+            key = (member["name"], tuple(member["params"]))
+            if "private" in member["mods"]:
+                hidden.add(key)
+            if member["ret"] is None:
+                if (member["name"].split("$")[-1] != simple and member["name"] != header["binary"]) \
+                        or header["kind"] == "interface" or header["abstract"] or enum:
+                    continue
+                if all(java_transportable(t, tvars, known, students) in ("prim", "chaine", "objet")
+                       for t in member["params"]):
+                    ctors.append(list(member["params"]))
+                continue
+            static = "static" in member["mods"]
+            if member["name"] in ("main",) + tuple(JAVA_UNRELAYED):
+                continue
+            scope = {} if static else dict(tvars)
+            scope.update(java_type_vars(member["tparams"]))
+            if java_transportable(member["ret"], scope, known, students, returning=True) is None:
+                continue
+            if any(java_transportable(t, scope, known, students) in (None, "void")
+                   for t in member["params"]):
+                continue
+            ret = (member["tparams"] + " " + member["ret"]) if member["tparams"] else member["ret"]
+            (statics if static else instance).append((ret, member["name"], list(member["params"])))
+            if "default" in member["mods"]:
+                defaults_of[src].add(key)
+        apis[src] = (ctors, java_drop_bridges(instance, general))
+        own_statics[src] = dedupe_signatures(statics)
+        privates[src] = hidden
 
-# Paramètres de type tolérés entre le nom et `extends` (`class Compteur<T> extends
-# java.util.ArrayList<T>`, forme de javap) : sans eux, une classe générique perdait sa mère —
-# membres hérités absents du bouchon, et égalité de valeur héritée du JDK jamais contre-vérifiée.
-# Paresseux, sur la ligne : `class B<T extends Base2> {` (borne, pas d'héritage) ne correspond pas.
-JAVAP_EXTENDS = re.compile(
-    r"^[\w ]*?\bclass\s+([\w.$]+)(?:<[^\n{]*?>)?\s+extends\s+([\w.$]+)", re.M)
+    # Bornes de la hiérarchie (mêmes refus qu'avant), sur les parents du code soumis.
+    parents_src = {}
+    for src, header in headers.items():
+        found = []
+        if header["extends"] and java_type_base(header["extends"]) in by_binary:
+            found.append(by_binary[java_type_base(header["extends"])])
+        found += [by_binary[java_type_base(i)] for i in header["implements"]
+                  if java_type_base(i) in by_binary]
+        parents_src[src] = found
+    inherit_instance_methods(apis, parents_src)
 
+    def clause_ok(text):
+        return all(n not in students or n in known for n in java_type_names(text))
 
-JAVAP_INTERFACE = re.compile(r"^[\w ]*?\binterface\s+([\w.$]+)", re.M)
-JAVAP_DEFAULT = re.compile(
-    r"^[ \t]+(?:public\s+)?default\s+([\w.$\[\]]+)\s+(\w+)\(([^()]*)\)(?:\s+throws\s+[^;]+)?;", re.M)
+    emitted = [src for src in entries if src not in dropped]
+    emitted_set = set(emitted)
 
+    def parent_links(src):
+        """(source de la mère ou de l'interface, clause javap) des parents du code soumis."""
+        header = headers[src]
+        links = []
+        if header["extends"] and java_type_base(header["extends"]) in by_binary:
+            links.append((by_binary[java_type_base(header["extends"])], header["extends"]))
+        for clause in header["implements"]:
+            if java_type_base(clause) in by_binary:
+                links.append((by_binary[java_type_base(clause)], clause))
+        return links
 
-def java_interfaces(javap_output):
-    """Interfaces qu'une classe implémente — ou qu'une INTERFACE étend (`interface Polygone
-    extends Forme`) — en forme source, génériques retirés. PURE (testée)."""
-    text = javap_output or ""
-    found = re.search(r"\bimplements\s+([^{]+)\{", text)
-    if not found and JAVAP_INTERFACE.search(text) and not JAVAP_CLASS.search(text):
-        found = re.search(r"\binterface\s+[\w.$]+(?:<[^{]*?>)?\s+extends\s+([^{]+)\{", text)
-    if not found:
-        return []
-    names = re.sub(r"<[^<>]*>", "", re.sub(r"<[^<>]*>", "", found.group(1)))
-    return [n.strip().replace("$", ".") for n in names.split(",") if n.strip()]
+    merged_cache = {}
 
+    def merged(src, depth=0):
+        """Méthodes d'instance VISIBLES (propres puis héritées, variables de type des mères
+        remplacées par les arguments de la clause), clé (nom, types)."""
+        if src in merged_cache:
+            return merged_cache[src]
+        merged_cache[src] = list(apis[src][1])          # garde contre un cycle
+        result = list(apis[src][1])
+        seen = {(m[1], tuple(m[2])) for m in result}
+        for parent, clause in parent_links(src):
+            if depth > MAX_ANCESTORS:
+                break
+            mapping = java_parent_mapping(headers[parent], clause)
+            for ret, name, types in merged(parent, depth + 1):
+                if (name, tuple(types)) in privates.get(parent, set()):
+                    continue
+                types = [java_substitute(t, mapping) for t in types]
+                key = (name, tuple(types))
+                if key not in seen:
+                    seen.add(key)
+                    result.append((java_substitute(ret, mapping), name, types))
+        merged_cache[src] = result
+        return result
 
-def java_interface_defaults(javap_output):
-    """(interface, [méthodes `default` transportables]) d'un bloc javap d'interface, ou
-    (None, []). FONCTION PURE (testée). Une méthode `default` non redéfinie s'appelle sur tout
-    objet qui implémente l'interface : sans elle, le bouchon ne la portait pas, et l'étudiant
-    qui s'en sert recevait 0 quand la solution du prof, qui la redéfinissait, passait."""
-    header = JAVAP_INTERFACE.search(javap_output or "")
-    if not header or JAVAP_CLASS.search(javap_output or ""):
-        return None, []
-    methods = []
-    for ret, ident, args in JAVAP_DEFAULT.findall(javap_output):
-        types = [a.strip() for a in args.split(",") if a.strip()]
-        if ret in JSON_TYPES and all(t in JSON_TYPES for t in types):
-            methods.append((ret, ident, types))
-    return header.group(1).replace("$", "."), methods
+    # Membres PRIVÉS d'une mère qu'une fille bouchonnée redéclare (sous une autre forme ou un
+    # autre retour) : non hérités en Java, mais un bouchon public serait hérité par celui de la
+    # fille — « cannot override », « static method cannot hide ». Retirés du bouchon de la mère.
+    descendants = collections.defaultdict(set)
+    for src in entries:
+        stack, seen_up = [p for p, _ in parent_links(src)], set()
+        while stack:
+            up = stack.pop()
+            if up in seen_up:
+                continue
+            seen_up.add(up)
+            descendants[up].add(src)
+            stack.extend(p for p, _ in parent_links(up))
+    declared_keys = {src: {(m[1], tuple(m[2])) for m in apis[src][1] + own_statics[src]}
+                     | privates[src] for src in entries}
+    blocked = {src: {k for k in privates[src]
+                     if any(k in declared_keys[d] for d in descendants[src])}
+               for src in entries}
 
-
-def java_superclass(javap_output):
-    """Classe mère déclarée dans un bloc javap (forme source `Outer.Inner`), ou None. PURE."""
-    found = JAVAP_EXTENDS.search(javap_output or "")
-    return found.group(2).replace("$", ".") if found else None
+    shapes = []
+    subclassed = {by_binary[java_type_base(headers[s]["extends"])] for s in emitted
+                  if headers[s]["extends"] and java_type_base(headers[s]["extends"]) in by_binary}
+    for src in emitted:
+        header = headers[src]
+        tvars = java_type_vars(header["tparams"])
+        tparams = java_source_type(header["tparams"]) if clause_ok(header["tparams"]) \
+            else ("<%s>" % ", ".join(tvars) if tvars else "")
+        visible = [m for m in merged(src) if (m[1], tuple(m[2])) not in blocked[src]]
+        visible_keys = {(m[1], tuple(m[2])) for m in visible}
+        extends, provided = None, set()
+        implements = []
+        for parent, clause in parent_links(src):
+            if parent not in emitted_set:
+                continue
+            text = java_source_type(clause) if clause_ok(clause) else java_source_type(
+                java_type_base(clause))
+            mapping = java_parent_mapping(headers[parent], clause)
+            provided |= {(m[1], tuple(java_substitute(t, mapping) for t in m[2]))
+                         for m in merged(parent)
+                         if (m[1], tuple(m[2])) not in blocked[parent]}
+            if header["kind"] == "class" and headers[parent]["kind"] == "class":
+                extends = text
+            else:
+                implements.append(text)
+        extra = []
+        for clause in header["implements"]:
+            base = java_type_base(clause)
+            if base not in JAVA_KEPT_INTERFACES or not clause_ok(clause):
+                continue
+            args = java_split_top(clause.split("<", 1)[1][:-1]) if "<" in clause else []
+            needed = []
+            for ret, name, count in JAVA_KEPT_INTERFACES[base]:
+                arg = args[0] if args else "java.lang.Object"
+                needed.append((ret, name, [arg] * count))
+            if any(java_transportable(t, tvars, known, students) is None
+                   for _r, _n, ts in needed for t in ts):
+                continue
+            if header["kind"] == "interface":
+                extra += [m for m in needed if (m[1], tuple(m[2])) not in visible_keys]
+            elif not all((m[1], tuple(m[2])) in visible_keys for m in needed):
+                continue
+            implements.append(java_source_type(clause))
+        own = [m for m in apis[src][1] if (m[1], tuple(m[2])) not in blocked[src]]
+        own_keys = {(m[1], tuple(m[2])) for m in own}
+        if header["kind"] == "interface":
+            methods = own + extra
+        else:
+            methods = own + [m for m in visible if (m[1], tuple(m[2])) not in own_keys
+                             and (m[1], tuple(m[2])) not in provided]
+        statics = [m for m in own_statics[src] if (m[1], tuple(m[2])) not in blocked[src]]
+        if header["kind"] == "class" and extends is None:
+            # Mère du code soumis sans bouchon : ses statiques sont recopiées (`D.util(2)`).
+            chain = java_inherited_statics(
+                {s: own_statics[s] for s in entries},
+                {s: (by_binary.get(java_type_base(headers[s]["extends"] or ""))) for s in entries})
+            statics = [m for m in chain.get(src, statics) if (m[1], tuple(m[2])) not in blocked[src]]
+        abstract = header["kind"] == "interface" or header["abstract"]
+        shapes.append({
+            "name": src, "kind": header["kind"], "abstract": header["abstract"],
+            "final": src not in subclassed, "tparams": tparams, "tvars": tvars,
+            "extends": extends, "implements": implements, "ctors": apis[src][0],
+            "methods": methods, "statics": statics, "defaults": defaults_of[src],
+            "impl": (visible + extra) if abstract else None})
+    main_statics = []
+    for shape in shapes:
+        if shape["name"] == klass:
+            main_statics = list(shape["statics"])
+            if shape["extends"]:
+                parent = by_binary.get(java_type_base(headers[klass]["extends"]))
+                chain = java_inherited_statics(
+                    {s: own_statics[s] for s in entries},
+                    {s: by_binary.get(java_type_base(headers[s]["extends"] or "")) for s in entries})
+                main_statics = [m for m in chain.get(klass, main_statics)
+                                if (m[1], tuple(m[2])) not in blocked[klass]]
+    # Statiques de TOUTES les classes, aplaties dans la principale (principale d'abord, héritées
+    # comprises : leur signature est celle que Java résout pour `Solution.util(3)`), sans celles
+    # qui heurteraient une méthode d'instance visible de la principale ou une méthode d'Object.
+    flat = dedupe_signatures(list(main_statics) + [m for src in emitted for m in own_statics[src]])
+    main_visible = {(m[1], tuple(m[2])) for m in merged(klass)} if klass in entries else set()
+    method_list = [m for m in flat if (m[1], tuple(m[2])) not in main_visible
+                   and (m[1], tuple(m[2])) not in JAVA_OBJECT_KEYS]
+    stubbed = [headers[src]["binary"] for src in emitted]
+    return method_list, shapes, stubbed, main_statics
 
 
 # Bornes de l'héritage (cf. inherit_instance_methods). Un code réel n'a que quelques niveaux et
@@ -3018,153 +3412,6 @@ def java_inherited_statics(own_statics, superclasses):
             current = superclasses.get(current)
         result[name] = methods
     return result
-
-
-# Classes mères HORS du code soumis dont l'`equals` est celui d'Object (identité, comme le
-# bouchon) ou final et d'identité (Enum). `Record` : son `equals` est déclaré par le record
-# lui-même, que javap liste. Toute autre (ArrayList, HashMap…) a une égalité de valeur.
-JAVA_IDENTITY_PARENTS = frozenset(("java.lang.Object", "java.lang.Enum", "java.lang.Record"))
-
-
-def java_equality_classes(blocks, superclasses, interface_blocks=()):
-    """Classes soumises dont `equals(Object)` n'est pas celui d'Object : déclaré (non privé) par
-    elles ou par une classe mère soumise — un `record` compris, dont javap liste l'`equals`
-    généré. FONCTION PURE (testée). Une SURCHARGE `equals(Point)` compte aussi : entre deux
-    `Point`, Java la choisit en direct, alors que le bouchon prend l'`equals` d'Object.
-
-    Comptent aussi : une classe dont la chaîne de mères SORT du code soumis vers une classe du
-    JDK à égalité de valeur (`extends ArrayList<Integer>`, hors JAVA_IDENTITY_PARENTS), et,
-    si une interface soumise déclare un `equals` (`default boolean equals(Point o)`), toutes
-    les classes — large exprès : un faux positif ne coûte qu'une exécution directe (et la
-    relecture si celle-ci ne rend pas de verdict).
-
-    Leur bouchon (une poignée) hérite de l'`equals` d'Object, qui compare deux POIGNÉES : un
-    harnais `!a.equals(b)` réussissait pour toute soumission (faux « réussi », jamais
-    contre-vérifié). Une telle classe fait contre-vérifier les réussites (ExitState.verify_pass)."""
-    declares = {name for name, block in blocks.items()
-                if any(re.search(r"\bboolean\s+equals\([^,()]+\)", line)
-                       and not re.search(r"\b(private|static)\b", line)
-                       for line in (block or "").splitlines())}
-    if any(re.search(r"\bboolean\s+equals\([^,()]+\)", block or "") for block in interface_blocks):
-        return set(blocks)
-    result = set()
-    for name in blocks:
-        current, seen = name, set()
-        while current in blocks and current not in seen:
-            seen.add(current)
-            if current in declares:
-                result.add(name)
-                break
-            current = superclasses.get(current)
-        else:
-            if current is not None and current not in blocks and current not in JAVA_IDENTITY_PARENTS:
-                result.add(name)
-    return result
-
-
-def java_object_stub(source_name, ctors, method_list, statics=(), handle=True):
-    """Bouchon d'une classe OBJET : constructeur → poignée, méthodes → appel sur la poignée.
-
-    FONCTION PURE (testée). Une classe imbriquée (`Outer.Inner`) est rendue dans sa coquille, pour
-    que le harnais puisse l'écrire exactement comme l'étudiant l'a déclarée. `statics` : les
-    méthodes statiques de CETTE classe, que le harnais appelle par son nom (`Aide.carre(3)`) —
-    aplaties dans la seule classe principale, elles y étaient introuvables (« cannot find
-    symbol » sur une réponse juste)."""
-    simple = source_name.split(".")[-1]
-    if not handle:
-        # Classe ou interface SANS objet transportable (constructeur a tableau, interface) : ses
-        # statiques restent appelables par son nom (`Graphe.compte(2)`), sans constructeur public.
-        body = ["    public static final class " + simple + " {",
-                "        private %s() {}" % simple]
-        ctors, method_list = (), ()
-    else:
-        body = ["    public static final class " + simple + " {",
-                 "        private final int __h;"]
-    for types in (ctors or [[]]) if handle else ():
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        args = ", ".join("a%d" % i for i in range(len(types)))
-        body += ["        public %s(%s) {" % (simple, params),
-                  "            this.__h = MooditRpc.nouvelle(\"%s\", new java.lang.Object[]{%s});"
-                  % (rpc_name(source_name, types), args),
-                  "        }"]
-    for ret, ident, types in method_list:
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        args = ", ".join("a%d" % i for i in range(len(types)))
-        body += ["        public %s %s(%s) {" % (ret, ident, params),
-                  "            return MooditRpc.%s(__h, \"%s\", new java.lang.Object[]{%s});"
-                  % ("m" + JSON_TYPES[ret].lower(), rpc_name(ident, types), args),
-                  "        }"]
-    for ret, ident, types in statics:
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        args = ", ".join("a%d" % i for i in range(len(types)))
-        # La CLASSE voyage avec le nom (`Aide#calcul(int)`) : sans elle, le serveur cherchait
-        # d'abord dans la classe principale, et une statique homonyme `Solution.calcul` y était
-        # exécutée à la place d'`Aide.calcul` — faux verdict, sans diagnostic.
-        body += ["        public static %s %s(%s) {" % (ret, ident, params),
-                  "            return MooditRpc.%s(\"%s#%s\", new java.lang.Object[]{%s});"
-                  % (JAVA_RPC_FN[JSON_TYPES[ret]], source_name, rpc_name(ident, types), args),
-                  "        }"]
-    body.append("    }")
-    return "\n".join(body)
-
-
-def java_private_members(javap_output):
-    """(nom, (types…)) des méthodes `private` d'un bloc javap, statiques ou non. FONCTION PURE
-    (testée). Un membre privé ne s'hérite pas en Java : recopié dans le bouchon d'une classe
-    fille qui déclare la même signature sous l'autre forme (statique contre instance), il y
-    faisait deux membres identiques — « already defined », 0 sur une réponse juste."""
-    found = set()
-    for line in (javap_output or "").splitlines():
-        if not re.search(r"\bprivate\b", line):
-            continue
-        m = re.search(r"(\w+)\(([^()]*)\)", line)
-        if m:
-            found.add((m.group(1), tuple(a.strip() for a in m.group(2).split(",") if a.strip())))
-    return found
-
-
-def java_hidden_privates(name, declared, privates, superclasses):
-    """Clés (nom, types) que `name` N'HÉRITE PAS parce que la déclaration la plus proche dans
-    sa chaîne de classes mères est `private`. FONCTION PURE (testée). `declared` : classe →
-    toutes ses clés ; `privates` : classe → ses clés privées ; `superclasses` : classe → mère."""
-    hidden, decided = set(), set()
-    current, seen = superclasses.get(name), {name}
-    while current in declared and current not in seen:
-        seen.add(current)
-        hidden |= (declared[current] - decided) & privates.get(current, set())
-        decided |= declared[current]
-        current = superclasses.get(current)
-    return hidden
-
-
-def java_drop_hidden_inherited(own_statics, own_instance, statics, instance, hidden):
-    """(statiques, méthodes d'instance) d'une classe sans les membres HÉRITÉS qu'elle ne reçoit
-    pas (`hidden`, cf. java_hidden_privates). FONCTION PURE (testée).
-
-    Le propre et l'hérité sont distingués par FORME : la clé d'une statique propre ne protège
-    pas une méthode d'instance héritée de même clé (et inversement). Les confondre gardait la
-    statique privée `Base.f(int)` à côté de la méthode d'instance `D.f(int)` — deux membres
-    identiques dans le bouchon, « already defined », 0 sur une réponse juste."""
-    key = lambda m: (m[1], tuple(m[2]))
-    own_s, own_i = {key(m) for m in own_statics}, {key(m) for m in own_instance}
-    return ([m for m in statics if key(m) in own_s or key(m) not in hidden],
-            [m for m in instance if key(m) in own_i or key(m) not in hidden])
-
-
-def java_signatures(javap_output):
-    """Méthodes STATIQUES du code étudiant → [(retour, nom, [types])], visibilité indifférente.
-
-    FONCTION PURE (testée). `main` est écartée (point d'entrée, pas une API notée), ainsi que
-    toute signature dont un type n'est pas marshalable."""
-    hits = []
-    for ret, ident, args in JAVAP_SIGNATURE.findall(javap_output or ""):
-        if ident == "main":
-            continue
-        types = [a.strip() for a in args.split(",") if a.strip()]
-        if ret not in JSON_TYPES or any(t not in JSON_TYPES for t in types):
-            continue
-        hits.append((ret, ident, types))
-    return dedupe_signatures(hits)
 
 
 def trailing_defaults(params):
@@ -3311,105 +3558,227 @@ def dedupe_signatures(signatures):
     return result
 
 
-def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instance=(),
-                     class_statics=None, self_statics=frozenset()):
-    """Classe-BOUCHON compilée avec le harnais : mêmes signatures, corps = appel RPC.
+def java_relay(ret, ident, types, tvars, handle="__h", target=None, static=False,
+               default=False, declaration=False, pad="        "):
+    """Lignes d'une méthode RELAYÉE d'un bouchon Java. FONCTION PURE (testée).
 
-    FONCTION PURE (testée). Le harnais du prof compile contre elle sans rien savoir ; aucune
-    ligne de code étudiant n'entre dans ce programme. `objects` apporte les classes IMBRIQUÉES
-    proxifiées par poignée, pour que `new Solution.Rectangle(3, 4).aire()` s'écrive naturellement
-    alors que l'objet vit, lui, dans le processus de l'étudiant. `class_statics` ({classe:
-    [statiques]}) donne à chaque classe secondaire ses propres méthodes statiques."""
-    class_statics = class_statics or {}
-    src_lines = ["public final class " + class_name + " {"]
-    if self_ctors and self_instance:
-        # La classe de premier niveau EST l'objet : c'est le cas d'une question POO dont la
-        # classe publique est `Rectangle`, et le harnais écrit `new Rectangle(3, 4).aire()`.
-        src_lines.append("    private final int __h;")
-        for types in self_ctors or [[]]:
-            params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-            args = ", ".join("a%d" % i for i in range(len(types)))
-            src_lines += ["    public %s(%s) {" % (class_name, params),
-                       "        this.__h = MooditRpc.nouvelle(\"%s\", new java.lang.Object[]{%s});"
-                       % (rpc_name(class_name, types), args),
-                       "    }"]
-        for ret, ident, types in self_instance:
-            params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-            args = ", ".join("a%d" % i for i in range(len(types)))
-            src_lines += ["    public %s %s(%s) {" % (ret, ident, params),
-                       "        return MooditRpc.%s(__h, \"%s\", new java.lang.Object[]{%s});"
-                       % ("m" + JSON_TYPES[ret].lower(), rpc_name(ident, types), args),
-                       "    }"]
+    Types simples (int, long, double, boolean, String) : codec typé, comme avant. Tout autre type
+    (variable de type, Object, type encadré, objet du code soumis) voyage ÉTIQUETÉ
+    (`MooditRpc.dyn` à l'aller, `MooditRpc.objet` au retour, puis transtypage). `void` est relayé
+    sans valeur. Le nom sur le fil porte les types EFFACÉS : la réflexion du serveur compare
+    ceux-là (`ajouter(java.lang.Comparable)` pour `ajouter(T)`, `T extends Comparable<T>`)."""
+    mtp, rtype = java_split_ret(ret)
+    scope = {} if static else dict(tvars or {})
+    scope.update(java_type_vars(mtp))
+    params = ", ".join("%s a%d" % (java_source_type(t), i) for i, t in enumerate(types))
+    args = ", ".join(("a%d" % i) if t in JSON_TYPES else "MooditRpc.dyn(a%d)" % i
+                     for i, t in enumerate(types))
+    wire = rpc_name(ident, [java_erasure(t, scope) for t in types])
+    if target:
+        wire = "%s#%s" % (target, wire)
+    kind = "void" if rtype == "void" else ("prim" if rtype in JSON_TYPES else "objet")
+    head = "public %s%s%s %s(%s)" % ("static " if static else ("default " if default else ""),
+                                     (java_source_type(mtp) + " ") if mtp else "",
+                                     java_source_type(rtype), ident, params)
+    if declaration:
+        return [pad + head + ";"]
+    if static:
+        fn = {"void": "void_", "objet": "objet_"}.get(kind) or JAVA_RPC_FN[JSON_TYPES[rtype]]
+        call = 'MooditRpc.%s("%s", new java.lang.Object[]{%s})' % (fn, wire, args)
     else:
-        src_lines.append("    private " + class_name + "() {}")
-    # Classe IMBRIQUEE : dans la coquille de SA classe englobante, comme l'etudiant l'a ecrite
-    # (`Solution.Carre`, mais aussi `Tree.Node` ou `Solution.A.Node`). Toutes rangees dans la
-    # classe principale, `Solution.Node` et `Tree.Node` y donnaient deux `class Node` (« already
-    # defined »), et `new Tree.Node(3)` y etait introuvable : 0 sur une reponse juste (revue
-    # #246). Une englobante sans bouchon devient une coquille vide, sans constructeur public.
-    stubs, children, roots = {}, collections.OrderedDict(), []
-    shells = [(name, None, None) for name in class_statics
-              if name != class_name and name not in {o[0] for o in objects}]
-    for source_name, ctors, instance in list(objects) + shells:
-        stubs[source_name] = java_object_stub(source_name, ctors, instance,
-                                              class_statics.get(source_name, ()),
-                                              handle=ctors is not None)
-        name = source_name
-        while "." in name:
-            parent = name.rsplit(".", 1)[0]
-            siblings = children.setdefault(parent, [])
-            if name in siblings:
-                break
-            siblings.append(name)
-            name = parent
-        else:
-            if name != class_name and name not in roots:
-                roots.append(name)
+        fn = {"void": "mvoid", "objet": "mobjet"}.get(kind) or "m" + JSON_TYPES[rtype].lower()
+        call = 'MooditRpc.%s(%s, "%s", new java.lang.Object[]{%s})' % (fn, handle, wire, args)
+    if kind == "void":
+        body = call + ";"
+    elif kind == "objet":
+        body = "return (%s) %s;" % (java_source_type(rtype), call)
+    else:
+        body = "return %s;" % call
+    lines = [pad + '@java.lang.SuppressWarnings("unchecked")'] if kind == "objet" else []
+    return lines + [pad + head + " {", pad + "    " + body, pad + "}"]
 
-    def render(name, level):
-        pad = "    " * (level - 1)
-        if name in stubs:
-            lines = stubs[name].split("\n")
-        else:
-            simple = name.split(".")[-1]
-            lines = ["    public static final class %s {" % simple,
-                     "        private %s() {}" % simple, "    }"]
-        out = [pad + line for line in lines[:-1]]
-        for child in children.get(name, ()):
-            out += render(child, level + 1)
-        out.append(pad + lines[-1])
-        return out
 
-    for child in children.get(class_name, ()):
-        src_lines += render(child, 1)
-    top_level = ["\n".join(render(root, 1)) for root in roots]
-    # Une statique d'une AUTRE classe, aplatie ici, peut porter la signature d'une methode
-    # d'instance de la classe principale : deux membres identiques (« already defined ») sur
-    # une reponse juste. Elle reste appelable par sa propre classe (class_statics).
-    own = {(ident, tuple(types)) for _, ident, types in (self_instance if self_ctors else ())}
-    for ret, ident, types in methods:
+def java_type_param_names(tvars):
+    """`<T, U>` (noms seuls) d'un dict de variables de type, ou "". PURE."""
+    return "<%s>" % ", ".join(tvars) if tvars else ""
+
+
+def java_shape_lines(shape, top=False, main=False, flat=(), self_statics=frozenset()):
+    """(lignes d'ouverture et corps, ligne fermante) du bouchon d'une classe ou interface.
+    FONCTION PURE (testée). Indentation relative : en-tête à 4 espaces (0 au premier niveau),
+    membres à 8 — 4 pour la classe principale."""
+    name, kind = shape["name"], shape["kind"]
+    simple = name.split(".")[-1]
+    tvars, tparams = shape.get("tvars") or {}, shape.get("tparams") or ""
+    head_pad = "" if (top or main) else "    "
+    pad = "    " if main else "        "
+    if kind == "interface":
+        head = "%sinterface %s%s" % ("public " if (main or not top) else "", simple, tparams)
+        if shape.get("implements"):
+            head += " extends " + ", ".join(shape["implements"])
+    elif kind == "shell":
+        head = "%s%sfinal class %s" % ("public " if (main or not top) else "",
+                                       "static " if not (top or main) else "", simple)
+    else:
+        prefix = "public " if (main or not top) else ""
+        if not (top or main):
+            prefix += "static "
+        if shape.get("abstract"):
+            prefix += "abstract "
+        elif shape.get("final", True):
+            prefix += "final "
+        head = "%sclass %s%s extends %s" % (prefix, simple, tparams,
+                                            shape.get("extends") or "MooditObjet")
+        if shape.get("implements"):
+            head += " implements " + ", ".join(shape["implements"])
+    lines = [head_pad + head + " {"]
+    if kind == "shell":
+        lines.append(pad + "private %s() {}" % simple)
+    elif kind == "class":
+        if not shape.get("abstract"):
+            for types in shape.get("ctors") or ():
+                params = ", ".join("%s a%d" % (java_source_type(t), i) for i, t in enumerate(types))
+                args = ", ".join(("a%d" % i) if t in JSON_TYPES else "MooditRpc.dyn(a%d)" % i
+                                 for i, t in enumerate(types))
+                wire = rpc_name(name, [java_erasure(t, tvars) for t in types])
+                lines += [pad + "public %s(%s) {" % (simple, params),
+                          pad + "    super(new MooditRpc.Poignee(MooditRpc.nouvelle(\"%s\", "
+                                "new java.lang.Object[]{%s})));" % (wire, args),
+                          pad + "}"]
+        lines.append(pad + "protected %s(MooditRpc.Poignee p) { super(p); }" % simple)
+    defaults = shape.get("defaults") or set()
+    for ret, ident, types in shape.get("methods") or ():
+        if kind == "interface":
+            if (ident, tuple(types)) in defaults:
+                lines += java_relay(ret, ident, types, tvars, handle="MooditRpc.poignee(this)",
+                                    default=True, pad=pad)
+            else:
+                lines += java_relay(ret, ident, types, tvars, declaration=True, pad=pad)
+        else:
+            lines += java_relay(ret, ident, types, tvars, pad=pad)
+    for ret, ident, types in shape.get("statics") or ():
+        # La CLASSE voyage avec le nom (`Aide#calcul(int)`) : sans elle, le serveur cherchait
+        # d'abord dans la classe principale, et une statique homonyme `Solution.calcul` y était
+        # exécutée à la place d'`Aide.calcul` — faux verdict, sans diagnostic.
+        lines += java_relay(ret, ident, types, {}, target=name, static=True, pad=pad)
+    own = {(m[1], tuple(m[2])) for m in shape.get("methods") or ()}
+    for ret, ident, types in flat:
+        # Statique d'une AUTRE classe aplatie ici : jamais sur la signature d'une méthode
+        # d'instance du bouchon (« already defined »). Statique de la principale, PROPRE OU
+        # HÉRITÉE (`self_statics`) : la classe voyage avec le nom, comme pour une secondaire.
         if (ident, tuple(types)) in own:
             continue
-        params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-        args = ", ".join("a%d" % i for i in range(len(types)))
-        # Statique de la classe principale, PROPRE OU HÉRITÉE (`self_statics`) : la classe voyage
-        # avec le nom, comme pour une classe secondaire. Par le nom à plat, le serveur cherchait
-        # dans chaque classe soumise sans remonter les mères de la principale, et une `Aide.util`
-        # homonyme répondait à `Solution.util` (hérité de `Base`) — faux réussi possible.
-        target = rpc_name(ident, types)
-        if (ident, tuple(types)) in self_statics:
-            target = "%s#%s" % (class_name, target)
-        src_lines += ["    public static %s %s(%s) {" % (ret, ident, params),
-                   "        return MooditRpc.%s(\"%s\", new java.lang.Object[]{%s});"
-                   % (JAVA_RPC_FN[JSON_TYPES[ret]], target, args),
-                   "    }"]
-    src_lines.append("}")
-    # Classe de PREMIER NIVEAU (`class Rectangle` a cote de Solution) : hors de la coquille, en
-    # classe non publique du meme fichier. Rangee dans Solution, elle devenait Solution.Rectangle
-    # et le harnais `new Rectangle(3, 4)` ne compilait plus — 0 pour toute la question.
-    for stub_src in top_level:
-        src_lines.append(stub_src.replace("    public static final class ", "final class ", 1))
+        target = name if (ident, tuple(types)) in self_statics else None
+        lines += java_relay(ret, ident, types, {}, target=target, static=True, pad=pad)
+    if shape.get("impl") is not None and (kind == "interface" or shape.get("abstract")):
+        # Objet d'une classe ABSTRAITE ou d'une INTERFACE rendu par le code soumis (classe
+        # anonyme, lambda, sous-classe sans bouchon) : la fabrique le reçoit sous ce bouchon
+        # concret, qui relaie toutes les méthodes visibles.
+        names = java_type_param_names(tvars)
+        parent = ("extends MooditObjet implements %s%s" if kind == "interface"
+                  else "extends %s%s") % (simple, names)
+        lines.append(pad + "%sfinal class MooditImpl%s %s {"
+                     % ("" if kind == "interface" else "public static ", tparams, parent))
+        lines.append(pad + "    MooditImpl(MooditRpc.Poignee p) { super(p); }")
+        for ret, ident, types in shape["impl"]:
+            lines += java_relay(ret, ident, types, tvars, pad=pad + "    ")
+        lines.append(pad + "}")
+    return lines, head_pad + "}"
+
+
+def java_factory_source(shapes):
+    """Fabrique du noteur : nom BINAIRE envoyé par le serveur → bouchon de la poignée (classe
+    concrète, ou MooditImpl d'une classe abstraite ou d'une interface). PURE (testée)."""
+    lines = ["final class MooditFabrique {",
+             "    private MooditFabrique() {}",
+             "    @java.lang.SuppressWarnings({\"rawtypes\", \"unchecked\"})",
+             "    static MooditObjet cree(java.lang.String c, int h) {",
+             "        MooditRpc.Poignee p = new MooditRpc.Poignee(h);",
+             "        switch (c) {"]
+    for shape in shapes:
+        if shape["kind"] == "shell":
+            continue
+        concrete = shape["name"] + (".MooditImpl" if shape["kind"] == "interface"
+                                    or shape.get("abstract") else "")
+        lines.append('            case "%s": return new %s(p);'
+                     % (shape["name"].replace(".", "$"), concrete))
+    lines += ["            default: throw new java.lang.IllegalStateException(\"classe sans bouchon : \" + c);",
+              "        }", "    }", "}"]
+    return "\n".join(lines)
+
+
+def java_stub_file(class_name, method_list, shapes, self_statics=frozenset()):
+    """Fichier-BOUCHON compilé avec le harnais : mêmes classes, mêmes signatures, corps = appel
+    RPC. FONCTION PURE (testée). Aucune ligne de code étudiant n'entre dans ce programme.
+
+    `shapes` : une forme par classe ou interface bouchonnée (cf. java_api_model) ; la classe
+    principale (`class_name`) reçoit en plus les statiques APLATIES de toutes les classes
+    (`method_list`). Une classe IMBRIQUÉE est rendue dans la coquille de sa classe englobante,
+    comme l'étudiant l'a écrite (`Solution.Carre`, `Tree.Node`) ; une englobante sans bouchon
+    devient une coquille vide. Une classe de PREMIER NIVEAU (`class Rectangle` à côté de
+    Solution) reste hors de la principale : rangée dedans, `new Rectangle(3, 4)` ne compilait
+    plus."""
+    by_name = collections.OrderedDict((s["name"], s) for s in shapes)
+    main = by_name.get(class_name) or {"name": class_name, "kind": "shell"}
+    children, roots = collections.OrderedDict(), []
+    for name in by_name:
+        if name == class_name:
+            continue
+        current = name
+        while "." in current:
+            parent = current.rsplit(".", 1)[0]
+            siblings = children.setdefault(parent, [])
+            if current in siblings:
+                break
+            siblings.append(current)
+            current = parent
+        else:
+            if current != class_name and current not in roots:
+                roots.append(current)
+
+    def render(name, level):
+        shape = by_name.get(name) or {"name": name, "kind": "shell"}
+        body, close = java_shape_lines(shape, top=(level == 0))
+        pad = "    " * max(level - 1, 0)
+        out = [pad + line for line in body]
+        for child in children.get(name, ()):
+            out += render(child, level + 1)
+        out.append(pad + close)
+        return out
+
+    # Les statiques de la principale sont dans la liste aplatie (adressées à elle, self_statics).
+    body, close = java_shape_lines(dict(main, statics=()), main=True, flat=method_list,
+                                   self_statics=self_statics)
+    src_lines = list(body)
+    for child in children.get(class_name, ()):
+        src_lines += render(child, 1)
+    src_lines.append(close)
+    for root in roots:
+        src_lines += render(root, 0)
+    src_lines.append(java_factory_source(list(by_name.values())))
     return "\n".join(src_lines) + "\n"
+
+
+def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instance=(),
+                     class_statics=None, self_statics=frozenset()):
+    """Bouchon SANS hiérarchie, à partir de listes de signatures (forme d'avant les formes de
+    java_api_model, gardée pour les appels simples et les tests). FONCTION PURE (testée).
+
+    `objects` : (classe, constructeurs, méthodes) ; un constructeur vide `[]` donne celui par
+    défaut ; `class_statics` ({classe: [statiques]}) donne à chaque classe ses statiques."""
+    class_statics = class_statics or {}
+    shapes = []
+    if self_ctors and self_instance:
+        shapes.append({"name": class_name, "kind": "class", "ctors": list(self_ctors) or [[]],
+                       "methods": list(self_instance), "statics": ()})
+    names = {o[0] for o in objects}
+    for source_name, ctors, instance in objects:
+        shapes.append({"name": source_name, "kind": "class", "ctors": list(ctors) or [[]],
+                       "methods": list(instance), "statics": class_statics.get(source_name, ())})
+    for name, statics in class_statics.items():
+        if name != class_name and name not in names:
+            shapes.append({"name": name, "kind": "shell", "statics": statics})
+    return java_stub_file(class_name, methods, shapes, self_statics)
 
 
 # Types PUBLICS de premier niveau de java.lang, relevés dans le JDK 25.0.5 de l'image
@@ -3458,25 +3827,6 @@ def java_shadowed_names(class_names, harness_code):
             if n in JAVA_LANG_TYPES and re.search(r"\b%s\b" % re.escape(n), bare)]
 
 
-def java_grader_objects(obj_list, harness_code):
-    """Classes soumises qui reçoivent un bouchon dans le noteur. PURE (testée).
-
-    Une classe au nom d'un type de java.lang que le harnais n'emploie PAS n'en reçoit pas : son
-    bouchon, compilé dans le paquet du noteur, y masquait le vrai type pour le runtime généré
-    (`Long.toHexString`, `String`, `Object`…) — « Le harnais ne compile pas » et 0 sur une
-    réponse juste qui déclare une `class Long` d'aide. Même critère que java_shadowed_names :
-    le nom est soit refusé (le harnais l'emploie), soit sans bouchon (il ne l'emploie pas).
-    Pour une classe imbriquée (Solution.Long), c'est le dernier segment qui compte."""
-    bare = blank_code(harness_code or "")
-    kept = []
-    for entry in obj_list:
-        simple = entry[0].rsplit(".", 1)[-1]
-        if simple in JAVA_LANG_TYPES and not re.search(r"\b%s\b" % re.escape(simple), bare):
-            continue
-        kept.append(entry)
-    return kept
-
-
 def java_grader_source(harness_code, nonce):
     """Programme NOTEUR : runtime RPC + harnais booléen du prof + nonce.
 
@@ -3512,7 +3862,7 @@ final class MooditRpc {
      * à la question posée, et il ne peut pas la devancer.
      */
     /** Envoie la requête et attend LA réponse portant cet identifiant. */
-    private static String attend(String id, String requete) {
+    private static synchronized String attend(String id, String requete) {
         // Saut de ligne AVANT la requête, comme les autres noteurs : un System.out.print du
         // harnais sans fin de ligne qui contenait `"id":"` était lu à la place de la requête.
         SORTIE.print("\\n" + requete + "\\n");
@@ -3545,6 +3895,7 @@ final class MooditRpc {
     }
 
     private static String litteral(Object o) {
+        if (o instanceof Brut) { return ((Brut) o).texte; }
         if (o instanceof String) {
             // Hexadécimal : un ], un " ou une barre oblique inverse dans la valeur cassait
             // l'analyse côté serveur, et une réponse JUSTE était notée fausse.
@@ -3615,6 +3966,79 @@ final class MooditRpc {
         return dechaine(v);
     }
 
+    /** Poignée d'un objet du code soumis, pour le constructeur protégé des bouchons. */
+    static final class Poignee {
+        final int h;
+        Poignee(int h) { this.h = h; }
+    }
+
+    /** Argument déjà écrit pour le fil (valeur étiquetée, cf. dyn). */
+    static final class Brut {
+        final String texte;
+        Brut(String texte) { this.texte = texte; }
+    }
+
+    /**
+     * Bouchons déjà créés, par poignée : le serveur rend la MÊME poignée pour le même objet, et le
+     * noteur le même bouchon — `==` sur deux objets rendus par le code soumis garde son sens.
+     */
+    private static final java.util.HashMap<Integer, MooditObjet> CONNUS = new java.util.HashMap<>();
+
+    static void enregistre(int h, MooditObjet o) { CONNUS.put(h, o); }
+
+    /** Poignée de l'objet sur lequel une méthode `default` d'interface est appelée. */
+    static int poignee(Object o) {
+        if (o instanceof MooditObjet) { return ((MooditObjet) o).__h; }
+        throw new IllegalArgumentException("objet du harnais, pas du code soumis : " + o);
+    }
+
+    /**
+     * Valeur d'un paramètre NON SIMPLE (variable de type, Object, type encadré, objet du code
+     * soumis), étiquetée : le serveur choisit le codec d'après l'étiquette, pas d'après le type
+     * effacé du paramètre. Ce qui ne peut pas voyager (tableau, collection, lambda du harnais)
+     * lève : le harnais échoue, et le chemin direct départage.
+     */
+    static Brut dyn(Object o) {
+        if (o == null) { return new Brut("null"); }
+        if (o instanceof MooditObjet) { return new Brut("\\"O" + ((MooditObjet) o).__h + "\\""); }
+        if (o instanceof String) { return new Brut("\\"" + hexe((String) o) + "\\""); }
+        if (o instanceof Integer) { return new Brut("\\"I" + o + "\\""); }
+        if (o instanceof Long) { return new Brut("\\"J" + o + "\\""); }
+        if (o instanceof Double) { return new Brut("\\"D" + o + "\\""); }
+        if (o instanceof Boolean) { return new Brut(((Boolean) o) ? "\\"Z1\\"" : "\\"Z0\\""); }
+        throw new IllegalArgumentException("valeur non transportable vers le code soumis : "
+                + o.getClass().getName());
+    }
+
+    /** Valeur étiquetée rendue par le serveur : objet (par sa poignée), entier, chaîne… */
+    static Object objet(String v) {
+        v = v.trim();
+        if (v.equals("null")) { return null; }
+        if (v.length() >= 2 && v.startsWith("\\"")) { v = v.substring(1, v.length() - 1); }
+        if (v.isEmpty()) { throw new RuntimeException("valeur illisible"); }
+        String r = v.substring(1);
+        switch (v.charAt(0)) {
+            case 'H': return dehexe(v);
+            case 'I': return Integer.valueOf(r);
+            case 'J': return Long.valueOf(r);
+            case 'D': return Double.valueOf(r);
+            case 'Z': return Boolean.valueOf(r.equals("1"));
+            case 'O': {
+                int sep = r.indexOf(':');
+                int h = Integer.parseInt(sep < 0 ? r : r.substring(0, sep));
+                MooditObjet connu = CONNUS.get(h);
+                if (connu != null) { return connu; }
+                return MooditFabrique.cree(sep < 0 ? "" : r.substring(sep + 1), h);
+            }
+            default: throw new RuntimeException("valeur illisible");
+        }
+    }
+
+    static Object mobjet(int h, String n, Object[] a) { return objet(valeur(appelMethode(h, n, a))); }
+    static void mvoid(int h, String n, Object[] a) { valeur(appelMethode(h, n, a)); }
+    static Object objet_(String nom, Object[] args) { return objet(valeur(echange(nom, args))); }
+    static void void_(String nom, Object[] args) { valeur(echange(nom, args)); }
+
     static int integer(String nom, Object[] args) { return Integer.parseInt(valeur(echange(nom, args))); }
     static long long_(String nom, Object[] args) { return Long.parseLong(valeur(echange(nom, args))); }
     static double double_(String nom, Object[] args) { return Double.parseDouble(valeur(echange(nom, args))); }
@@ -3655,6 +4079,30 @@ final class MooditRpc {
         return new String(out);
     }
 
+}
+
+/**
+ * Racine des bouchons : la poignée, et l'égalité, le hachage et le texte RELAYÉS — l'objet du code
+ * soumis décide (equals redéfini, record, mère du JDK à égalité de valeur), comme en direct. Avant,
+ * le bouchon héritait de l'égalité d'identité d'Object, et `!a.equals(b)` réussissait pour toute
+ * soumission (faux « réussi »). Les poignées étant uniques par objet (cf. MooditRpc.CONNUS),
+ * l'identité `==` reste celle des objets du code soumis.
+ */
+abstract class MooditObjet {
+    final int __h;
+
+    protected MooditObjet(MooditRpc.Poignee p) {
+        this.__h = p.h;
+        MooditRpc.enregistre(p.h, this);
+    }
+
+    public boolean equals(Object o) {
+        return MooditRpc.mboolean(__h, "equals(java.lang.Object)", new Object[]{MooditRpc.dyn(o)});
+    }
+
+    public int hashCode() { return MooditRpc.minteger(__h, "hashCode()", new Object[]{}); }
+
+    public String toString() { return MooditRpc.mstring(__h, "toString()", new Object[]{}); }
 }
 
 public final class MooditGrader {
@@ -3749,6 +4197,41 @@ public final class MooditServer {
 
     /** Objets construits CHEZ L'ÉTUDIANT : le noteur n'en connaît que la poignée. */
     private static final java.util.List<Object> OBJETS = new java.util.ArrayList<>();
+    /** Poignée de chaque objet déjà transmis : le même objet garde la même poignée (`==`). */
+    private static final java.util.IdentityHashMap<Object, Integer> POIGNEES =
+            new java.util.IdentityHashMap<>();
+    /** Classes et interfaces qui ont un bouchon dans le noteur (noms binaires). */
+    private static final java.util.Set<String> BOUCHONS =
+            new java.util.HashSet<>(java.util.Arrays.asList(new String[] {__STUBS__}));
+
+    private static int enregistre(Object objet) {
+        Integer connu = POIGNEES.get(objet);
+        if (connu != null) { return connu; }
+        OBJETS.add(objet);
+        POIGNEES.put(objet, OBJETS.size() - 1);
+        return OBJETS.size() - 1;
+    }
+
+    /**
+     * Bouchon le plus proche de la classe RÉELLE d'un objet rendu : sa classe, ses mères, puis
+     * leurs interfaces. Une classe anonyme ou une lambda arrive sous le bouchon de ce qu'elle
+     * étend ou implémente (MooditImpl côté noteur).
+     */
+    private static String bouchon(Class<?> classe) {
+        java.util.ArrayDeque<Class<?>> file = new java.util.ArrayDeque<>();
+        for (Class<?> k = classe; k != null; k = k.getSuperclass()) {
+            if (BOUCHONS.contains(k.getName())) { return k.getName(); }
+            file.addAll(java.util.Arrays.asList(k.getInterfaces()));
+        }
+        java.util.Set<Class<?>> vus = new java.util.HashSet<>();
+        while (!file.isEmpty()) {
+            Class<?> i = file.poll();
+            if (!vus.add(i)) { continue; }
+            if (BOUCHONS.contains(i.getName())) { return i.getName(); }
+            file.addAll(java.util.Arrays.asList(i.getInterfaces()));
+        }
+        return null;
+    }
 
     private static String traite(String ligne) throws Exception {
         String op = entre(ligne, "\\"op\\":\\"", "\\"");
@@ -3795,7 +4278,8 @@ public final class MooditServer {
         Class<?>[] types = cible.getParameterTypes();
         for (int i = 0; i < args.length; i++) { convertis[i] = convertit(types[i], (String) args[i]); }
         Object valeur = cible.invoke(null, convertis);
-        return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":" + encode(valeur) + "}";
+        return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
+                + encode(valeur, cible.getReturnType()) + "}";
     }
 
     private static String construit(String ligne) throws Exception {
@@ -3812,8 +4296,8 @@ public final class MooditServer {
             for (int i = 0; i < args.length; i++) {
                 convertis[i] = convertit(types[i], (String) args[i]);
             }
-            OBJETS.add(c.newInstance(convertis));
-            return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":" + (OBJETS.size() - 1) + "}";
+            int h = enregistre(c.newInstance(convertis));
+            return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":" + h + "}";
         }
         throw new NoSuchMethodException("constructeur " + classe);
     }
@@ -3824,6 +4308,7 @@ public final class MooditServer {
         String nom = base(appel);
         int handle = Integer.parseInt(entre(ligne + ",", "\\"handle\\":", ",").trim());
         Object[] args = decoupe(entre(ligne, "\\"args\\":[", "]"));
+        if (handle < 0 || handle >= OBJETS.size()) { throw new IllegalArgumentException("poignee"); }
         Object instance = OBJETS.get(handle);
         // Classe de l'objet D'ABORD, puis ses classes meres : une methode heritee (`aire()` de
         // `Forme` sur un `Carre`) est declaree par le bouchon, elle doit etre trouvee ici.
@@ -3833,14 +4318,16 @@ public final class MooditServer {
                         || !signe(m.getParameterTypes(), appel, args.length)) {
                     continue;
                 }
-                m.setAccessible(true);
+                // Méthode d'une classe du JDK (equals d'Object, d'ArrayList…) : publique, invoquée
+                // telle quelle ; java.base refuse setAccessible sur ses membres non exportés.
+                try { m.setAccessible(true); } catch (RuntimeException e) { }
                 Class<?>[] types = m.getParameterTypes();
                 Object[] convertis = new Object[args.length];
                 for (int i = 0; i < args.length; i++) {
                     convertis[i] = convertit(types[i], (String) args[i]);
                 }
                 return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
-                        + encode(m.invoke(instance, convertis)) + "}";
+                        + encode(m.invoke(instance, convertis), m.getReturnType()) + "}";
             }
         }
         // Methode `default` d'une interface, non redefinie : ni la classe ni ses meres ne la
@@ -3856,7 +4343,7 @@ public final class MooditServer {
                 convertis[i] = convertit(types[i], (String) args[i]);
             }
             return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
-                    + encode(m.invoke(instance, convertis)) + "}";
+                    + encode(m.invoke(instance, convertis), m.getReturnType()) + "}";
         }
         throw new NoSuchMethodException(nom);
     }
@@ -3890,6 +4377,24 @@ public final class MooditServer {
         // guillemets, en hexadécimal : sans ce cas, le null du harnais arrivait comme le TEXTE
         // « null » chez l'étudiant — `s == null` faux sur une réponse juste.
         if (v.equals("null") && !type.isPrimitive()) { return null; }
+        if (v.length() >= 2 && v.startsWith("\\"")) {
+            // Valeur ÉTIQUETÉE (cf. MooditRpc.dyn du noteur) : chaîne, encadré ou objet.
+            String c = v.substring(1, v.length() - 1);
+            String r = c.isEmpty() ? "" : c.substring(1);
+            switch (c.isEmpty() ? ' ' : c.charAt(0)) {
+                case 'H': return dehexe(c);
+                case 'I': return Integer.valueOf(r);
+                case 'J': return Long.valueOf(r);
+                case 'D': return Double.valueOf(r);
+                case 'Z': return Boolean.valueOf(r.equals("1"));
+                case 'O': {
+                    int h = Integer.parseInt(r);
+                    if (h < 0 || h >= OBJETS.size()) { throw new IllegalArgumentException("poignee"); }
+                    return OBJETS.get(h);
+                }
+                default: throw new IllegalArgumentException("valeur illisible");
+            }
+        }
         if (type == int.class || type == Integer.class) { return Integer.valueOf(v); }
         if (type == long.class || type == Long.class) { return Long.valueOf(v); }
         if (type == double.class || type == Double.class) { return Double.valueOf(v); }
@@ -3920,11 +4425,25 @@ public final class MooditServer {
         return new String(out);
     }
 
-    private static String encode(Object valeur) {
-        if (valeur instanceof String) {
-            return "\\"" + hexe((String) valeur) + "\\"";
+    /**
+     * Valeur rendue, selon le type DÉCLARÉ : primitive nue, `void` nul, sinon étiquetée — chaîne,
+     * encadré, ou objet du code soumis par sa poignée et le bouchon de sa classe.
+     */
+    private static String encode(Object valeur, Class<?> type) {
+        if (type == void.class) { return "null"; }
+        if (type.isPrimitive()) { return String.valueOf(valeur); }
+        if (valeur == null) { return "null"; }
+        if (valeur instanceof String) { return "\\"" + hexe((String) valeur) + "\\""; }
+        if (valeur instanceof Integer) { return "\\"I" + valeur + "\\""; }
+        if (valeur instanceof Long) { return "\\"J" + valeur + "\\""; }
+        if (valeur instanceof Double) { return "\\"D" + valeur + "\\""; }
+        if (valeur instanceof Boolean) { return ((Boolean) valeur) ? "\\"Z1\\"" : "\\"Z0\\""; }
+        String classe = bouchon(valeur.getClass());
+        if (classe == null) {
+            throw new IllegalArgumentException("valeur non transportable vers le harnais : "
+                    + valeur.getClass().getName());
         }
-        return String.valueOf(valeur);
+        return "\\"O" + enregistre(valeur) + ":" + classe + "\\"";
     }
 
     private static String entre(String s, String debut, String fin) {
@@ -3966,14 +4485,15 @@ JAVA_LANG_WORD = re.compile(r"(?<![\w.$@])(%s)(?![\w$])"
                             % "|".join(sorted(JAVA_LANG_TYPES, key=len, reverse=True)))
 
 
-def java_server_source(class_names):
+def java_server_source(class_names, stubbed=()):
     """Programme ÉTUDIANT : son code, plus une boucle qui répond aux appels par RÉFLEXION.
 
     FONCTION PURE (testée). Aucun nonce, aucun harnais, aucun attendu : ce processus ne peut
     rien apprendre du verdict, et rien de ce qu'il écrit ne peut le produire. Les noms des
     classes soumises sont insérés APRÈS la qualification : ce sont des chaînes, à garder."""
     return java_qualify_lang(JAVA_SERVER_TEMPLATE).replace(
-        "__CLASSES__", ", ".join(chr(34) + n + chr(34) for n in class_names))
+        "__CLASSES__", ", ".join(chr(34) + n + chr(34) for n in class_names)).replace(
+        "__STUBS__", ", ".join(chr(34) + n + chr(34) for n in stubbed))
 
 
 # ─────────────────────────── Go : bouchon et aiguillage TYPÉS ───────────────────────────
@@ -9682,97 +10202,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # retirait celles du milieu dès 64 Kio — méthodes absentes du bouchon, harnais qui ne
     # compile plus. La taille reste bornée par les classes que javac vient d'accepter.
     javap = read_capped(os.path.join(case_dir, "javap.out"), JAVAP_CAP)
-    method_list = java_signatures(javap)
-    # Une déclaration de classe par bloc : on les sépare pour lire l'API objet de chacune.
-    obj_list = []
-    class_statics = {}
-    own_ctors, own_instance = (), ()
-    blocks = {}
-    apis, parents = {}, {}
-    superclasses = {}      # classe -> sa classe mère (None sans `extends`)
-    statics_only = {}      # classe ou interface sans objet transportable -> ses statiques
-    interface_blocks = []  # blocs javap des interfaces soumises (java_equality_classes)
-    for block in re.split(r"(?=^Compiled from )", javap, flags=re.M):
-        interface, defaults = java_interface_defaults(block)
-        if interface:
-            interface_blocks.append(block)
-            # Interface du code soumis : ses méthodes `default` comptent comme héritées, et
-            # celles des interfaces qu'elle étend aussi (`interface Polygone extends Forme`).
-            apis[interface] = ((), defaults)
-            parents[interface] = java_interfaces(block)
-            statics_only[interface] = java_signatures(block)
-            continue
-        source_name, ctors, instance = java_class_api(block)
-        if not source_name:
-            continue
-        blocks[source_name] = block
-        apis[source_name] = (ctors, instance)
-        superclass = java_superclass(block)
-        superclasses[source_name] = superclass
-        parents[source_name] = ([superclass] if superclass else []) + java_interfaces(block)
-    # Statiques de la classe PRINCIPALE d'abord : la mise à plat garde la première signature vue,
-    # et une `Aide.f(int)` triée avant (javap suit l'ordre des noms) donnait son type de retour au
-    # bouchon de `Solution.f(int)` — « bad operand types », 0 sur une réponse juste (revue #246).
-    # C'est aussi l'ordre de recherche du serveur.
-    if klass in blocks:
-        method_list = dedupe_signatures(java_signatures(blocks[klass]) + method_list)
-    # Méthodes héritées d'une autre classe du code soumis : le serveur les trouve en remontant
-    # les classes mères (methode()), le bouchon doit donc les déclarer aussi.
-    inherited = inherit_instance_methods(apis, parents)
-    # Statiques HÉRITÉES des classes mères du code soumis : `D.util(2)` avec un `util` déclaré
-    # dans `Base` compile en Java, mais la coquille de `D` ne portait que ses propres statiques
-    # (« cannot find symbol », 0 sur une réponse juste, revue #246). Le serveur les trouve en
-    # remontant les classes mères de `D` (JAVA_SERVER_TEMPLATE).
-    own_statics = {name: java_signatures(block) for name, block in blocks.items()}
-    all_statics = java_inherited_statics(own_statics, superclasses)
-    # Membres PRIVÉS des classes mères : non hérités en Java, retirés de ce que chaque classe
-    # reçoit de ses mères (ses propres membres restent, privés compris).
-    # Décidé par la déclaration la PLUS PROCHE dans la chaîne : une classe intermédiaire peut
-    # redéclarer en public une signature privée d'un ancêtre plus haut, et c'est elle qui
-    # s'hérite (masquer toute clé privée quelque part retirait cette méthode publique).
-    privates = {name: java_private_members(block) for name, block in blocks.items()}
-    declared = {name: ({(m[1], tuple(m[2])) for m in own_statics[name]}
-                       | {(m[1], tuple(m[2])) for m in apis[name][1]} | privates[name])
-                for name in blocks}
-    for name in blocks:
-        hidden = java_hidden_privates(name, declared, privates, superclasses)
-        if not hidden:
-            continue
-        all_statics[name], inherited[name] = java_drop_hidden_inherited(
-            own_statics[name], apis[name][1], all_statics[name], inherited[name], hidden)
-    # Statiques de la PRINCIPALE, héritées comprises, en tête : leur signature (type de retour)
-    # est celle que Java résout pour `Solution.util(3)`, pas celle d'une `Aide.util` homonyme.
-    main_statics = all_statics.get(klass, ())
-    method_list = dedupe_signatures(list(main_statics) + method_list)
-    for source_name, block in blocks.items():
-        ctors, instance = apis[source_name][0], inherited[source_name]
-        if not (ctors or instance):
-            if source_name != klass:
-                statics_only[source_name] = all_statics[source_name]
-            continue
-        if source_name == klass:
-            # La classe publique peut ÊTRE l'objet à instancier (question POO dont la classe
-            # s'appelle Rectangle) : son bouchon porte alors le constructeur et les méthodes.
-            own_ctors, own_instance = ctors, instance
-        else:
-            obj_list.append((source_name, ctors, instance))
-            class_statics[source_name] = all_statics[source_name]
-    # Statiques d'une classe SANS objet transportable (constructeur a tableau, interface) :
-    # aplaties dans la principale, elles etaient introuvables par leur propre nom
-    # (`Graphe.compte(2)` : « cannot find symbol », 0 sur une reponse juste, revue #246).
-    for source_name, statics in statics_only.items():
-        if statics:
-            class_statics[source_name] = statics
-    # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
-    check_relayed_params(method_list, obj_list + [(klass, own_ctors, own_instance)],
-                         extra=sum(len(m[2]) for statics in class_statics.values()
-                                   for m in statics),
-                         extra_entries=sum(len(statics) for statics in class_statics.values()))
-    if code != 0 or not (method_list or obj_list or (own_ctors and own_instance)):
-        return None, ("Aucune méthode statique ni objet exploitable dans la classe "
-                      + klass + " (types acceptés : int, long, double, boolean, String).")
-
-    # 3. Le NOTEUR : bouchon + harnais du prof + nonce. Aucune ligne de code étudiant.
+    # 3. Le harnais du prof (lu ici : le nom d'une classe soumise homonyme d'un type de java.lang
+    #    n'a de bouchon que si le harnais l'emploie, cf. java_api_model).
     harness = ""
     for ident in sorted(os.listdir(src)):
         if ident.endswith(".java"):
@@ -9780,24 +10211,33 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                 body_text = f.read()
             if "__MOODIT_HARNAIS__" in body_text:
                 harness = body_text.split("__MOODIT_HARNAIS__", 1)[1].lstrip("\n")
-    shells = [(name, None, None) for name in class_statics
-              if name not in {o[0] for o in obj_list}]
-    stubbed = {o[0] for o in obj_list} | ({klass} if own_ctors and own_instance else set())
-    if (stubbed & java_equality_classes(blocks, superclasses, interface_blocks)
-            or harness_catches(harness, "java")):
+    # API ORIENTÉE OBJET : un bouchon par classe et interface, à sa place dans la hiérarchie,
+    # génériques, méthodes `void` et objets transmis par poignée compris.
+    method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness)
+    # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
+    check_relayed_params(method_list, [(s["name"], s.get("ctors") or [], s.get("methods") or [])
+                                       for s in shapes],
+                         extra=sum(len(m[2]) for s in shapes for m in s.get("statics") or ()),
+                         extra_entries=sum(len(s.get("statics") or ()) for s in shapes))
+    if code != 0 or not (method_list or any(s.get("ctors") or s.get("methods") or s.get("statics")
+                                            for s in shapes)):
+        return None, ("Aucune méthode statique ni objet exploitable dans la classe "
+                      + klass + " (types acceptés : int, long, double, boolean, String, "
+                      "objets des classes soumises).")
+
+    # 4. Le NOTEUR : bouchon + harnais du prof + nonce. Aucune ligne de code étudiant.
+    # Un harnais qui ATTRAPE une erreur fait contre-vérifier ses réussites (harness_catches).
+    # L'égalité n'en a plus besoin : equals, hashCode et toString sont relayés (MooditObjet).
+    if harness_catches(harness, "java"):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
-        [klass] + [name for name, _, _ in obj_list + shells if "." not in name], harness)
+        [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
     if shadowed:
         return None, java_shadowed_message(shadowed)
     write_private(os.path.join(grader_src, klass + ".java"),
-                 java_stub_source(klass, method_list, java_grader_objects(obj_list, harness),
-                                  own_ctors, own_instance,
-                                  {name: statics for name, statics in class_statics.items()
-                                   if name in {o[0] for o in obj_list}
-                                   or name in {o[0] for o in java_grader_objects(shells, harness)}},
-                                  self_statics={(ident, tuple(types))
-                                                for _, ident, types in main_statics}))
+                 java_stub_file(klass, method_list, shapes,
+                                self_statics={(ident, tuple(types))
+                                              for _, ident, types in main_statics}))
     write_private(os.path.join(grader_src, "MooditGrader.java"),
                  java_grader_source(harness, TOKENS.get(case_index) or ""))
     code, expired = run_proc(["javac", "-encoding", "UTF-8", "-d", grader_classes,
@@ -9810,9 +10250,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         return None, grader_build_failure(expired, code, "contre la signature du code soumis",
                                           read_capped(os.path.join(private, "nc.err")))
 
-    # 4. Le serveur de l'étudiant, compilé AVEC ses classes.
+    # 5. Le serveur de l'étudiant, compilé AVEC ses classes.
     with open(os.path.join(student_src, "MooditServer.java"), "w", encoding="utf-8") as f:
-        f.write(java_server_source([klass] + [b for b in binary_names if b != klass]))
+        f.write(java_server_source([klass] + [b for b in binary_names if b != klass], stubbed))
     code, expired = run_proc(["javac", "-encoding", "UTF-8", "-cp", student_classes, "-d", student_classes,
                              os.path.join(student_src, "MooditServer.java")],
                             case_dir, env, COMPILE_TIMEOUT_S,
@@ -9827,7 +10267,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     if code != 0:
         return None, "Erreur interne du noteur (serveur RPC)"
 
-    # 5. CLOISONNEMENT : chacun chez soi, 700. L'étudiant ne peut pas lire le noteur (ni son
+    # 6. CLOISONNEMENT : chacun chez soi, 700. L'étudiant ne peut pas lire le noteur (ni son
     #    binaire, ni sa source, ni — UID distinct — sa mémoire) ; le harnais du prof est hors
     #    d'atteinte par construction.
     lock_sources(src)
@@ -9838,7 +10278,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         set_owner_mode_tree(fpath, STUDENT_UID, STUDENT_GID, 0o700, 0o700)
     prep_run(case_dir, src)
 
-    # 6. Un HOME et un tmp PAR PROCESSUS, du bon propriétaire : une JVM sans tmpdir inscriptible
+    # 7. Un HOME et un tmp PAR PROCESSUS, du bon propriétaire : une JVM sans tmpdir inscriptible
     #    ne démarre pas, et faire pointer le noteur dans le work/ de l'étudiant lui donnerait un
     #    point d'écriture commun — exactement ce qu'on cloisonne.
     work = os.path.join(case_dir, "work")
@@ -9852,7 +10292,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     g_env = dict(env, HOME=grader_home, TMPDIR=grader_tmp)
     s_env = dict(env, HOME=student_home, TMPDIR=student_tmp)
 
-    # 7. Les deux processus, tubes croisés.
+    # 8. Les deux processus, tubes croisés.
     code, expired, g_err, s_err = run_pair(
         ["java", "-XX:MaxRAMPercentage=35", "--illegal-native-access=deny",
          "--sun-misc-unsafe-memory-access=deny", "-Djava.io.tmpdir=" + grader_tmp,

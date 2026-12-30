@@ -4361,4 +4361,52 @@ class RpcGradingIntegrationTest {
                     .isEqualTo(d.expected());
         }
     }
+
+    // ───────────── 5. POO complète dans les bouchons (#116) : hiérarchie, génériques, copies ─────────────
+    // Le bouchon du noteur reproduit la POO du code soumis : un harnais polymorphe, générique ou
+    // qui compare deux objets note comme le ferait l'appel direct, sans relecture.
+
+    private static final String JAVA_POO = """
+            import java.util.*;
+            interface Forme { double aire(); default String nom() { return "forme"; } }
+            abstract class Base implements Forme, Comparable<Base> {
+                protected int c; Base(int c) { this.c = c; }
+                public int compareTo(Base o) { return Double.compare(aire(), o.aire()); }
+            }
+            class Carre extends Base {
+                Carre(int c) { super(c); }
+                public double aire() { return c * c; }
+                public boolean equals(Object o) { return o instanceof Carre k && k.c == c; }
+                public int hashCode() { return c; }
+            }
+            class Cercle extends Base { Cercle(int r) { super(r); } public double aire() { return 3 * c * c; } }
+            class Pile<T> {
+                private final ArrayList<T> e = new ArrayList<>();
+                void empiler(T x) { e.add(x); }
+                T depiler() { return e.remove(e.size() - 1); }
+                boolean vide() { return e.isEmpty(); }
+            }
+            public class Solution {
+                static Forme fabrique(int c) { return c > 0 ? new Carre(c) : new Cercle(-c); }
+                static Base plusGrand(Base a, Base b) { return a.compareTo(b) >= 0 ? a : b; }
+            }
+            """;
+
+    @Test
+    void java_polymorphism_generics_and_equality_are_graded() {
+        for (String h : List.of(
+                "Forme f = new Carre(2); Base b = new Cercle(1); return f.aire() + b.aire() == 7 && f.nom().equals(\"forme\");",
+                "Forme f = Solution.fabrique(-1); return f instanceof Cercle && f.aire() == 3;",
+                "Carre a = new Carre(2); return Solution.plusGrand(a, new Cercle(0)) == a;",
+                "Carre a = new Carre(2), b = new Carre(2); return a.equals(b) && a != b && new java.util.HashSet<>(java.util.List.of(a, b)).size() == 1;",
+                "Pile<Integer> p = new Pile<>(); p.empiler(4); p.empiler(5); return p.depiler() == 5 && !p.vide();",
+                "Pile<Forme> p = new Pile<>(); Carre c = new Carre(3); p.empiler(c); return p.depiler() == c;")) {
+            TestResult r = grade("Java", h, JAVA_POO);
+            assertThat(r.passed()).as(h + " → " + r.detail()).isTrue();
+        }
+        // Mauvaise réponse : le harnais a tourné et rendu faux (pas une relecture).
+        TestResult wrong = grade("Java", "return new Carre(2).aire() == 5;", JAVA_POO);
+        assertThat(wrong.passed()).isFalse();
+        assertThat(wrong.detail()).doesNotStartWith(REVIEW);
+    }
 }
