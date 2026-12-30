@@ -1842,6 +1842,15 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertIn("&moodit_hexe(&self.nom)", stub_src)
         self.assertIn("&self.age.to_string()", stub_src)
 
+    def test_rust_module_struct_with_private_fields_is_not_captured(self):
+        # Forme encapsulée du Rust Book : champs privés d'un `mod`, invisibles du serveur.
+        source = ("mod geo {\n    pub struct Point { x: i32, y: i32 }\n"
+                  "    impl Point {\n        pub fn new(x: i32, y: i32) -> Self { Point { x, y } }\n"
+                  "        pub fn somme(&self) -> i32 { self.x + self.y }\n    }\n}\nuse geo::Point;\n")
+        self.assertNotIn("Point", supervisor.rust_struct_fields(source))
+        public = source.replace("{ x: i32, y: i32 }", "{ pub x: i32, pub y: i32 }")
+        self.assertEqual([("x", "i32"), ("y", "i32")], supervisor.rust_struct_fields(public)["Point"])
+
     def test_rust_grader_reads_returns_strictly(self):
         # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
         # de l'énoncé) comme 0 : `valeur() == 0` réussissait sur un code faux.
@@ -7042,6 +7051,16 @@ class Review246eTest(unittest.TestCase):
         self.assertEqual([], [t for t, _, _ in supervisor.rust_object_api(twice)])
         self.assertEqual(supervisor.rust_root_names("use std::io::Write;\nmod m { use a::B; }\n"
                                                     "use x::{Y, Z as W};\n"), {"Write", "Y"})
+
+    def test_java_private_members_are_read_from_javap(self):
+        block = ("class Base {\n  private static int calc(int);\n  private int f();\n"
+                 "  int g(int, long);\n}\n")
+        self.assertEqual({("calc", ("int",)), ("f", ())}, supervisor.java_private_members(block))
+
+    def test_go_embedded_type_on_one_line_with_a_semicolon(self):
+        source = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"
+                  "type Carre struct { Rectangle; nom string }\nfunc NewCarre(c int) *Carre { return &Carre{} }\n")
+        self.assertEqual({"Carre": ["Rectangle"]}, supervisor.go_embedded_types(source))
 
     def test_java_main_class_statics_travel_with_their_class(self):
         # Statique de la principale (propre ou héritée de `Base`) : nommée `Solution#util(int)`,

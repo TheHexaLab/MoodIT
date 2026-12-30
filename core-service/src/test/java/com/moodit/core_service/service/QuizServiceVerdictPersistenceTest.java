@@ -245,6 +245,18 @@ class QuizServiceVerdictPersistenceTest {
   }
 
   @Test
+  @DisplayName("Examen : un code refusé avant le harnais (nom réservé) part en relecture, pas un 0")
+  void exam_refused_case_goes_to_review() {
+    when(executionClient.grade(eq("Python"), any(), any(), any(), any()))
+        .thenReturn(java.util.List.of(CodeVerdict.pass(), CodeVerdict.fail(CodeVerdict.REFUSED)));
+
+    quizService.gradeAttempt(attemptId);
+    Attempt review = attemptRepository.findById(attemptId).orElseThrow();
+    assertThat(review.getStatus()).isEqualTo(QuizService.REVIEW);
+    assertThat(review.getReviewReason()).contains("Question 1 — 1 cas non évalué(s)", "nom réservé");
+  }
+
+  @Test
   @DisplayName("Quiz formatif : un temps limite dépassé est dit à l'étudiant, relu depuis la base")
   void formative_quiz_time_limit_reason_reaches_the_student() {
     inTx(() -> attemptRepository.findById(attemptId).orElseThrow().getQuiz().setManualReview(false));

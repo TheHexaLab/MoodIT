@@ -1198,11 +1198,13 @@ public class QuizService {
                 byTestCase.put(task.testCaseIds().get(i), verdict == null ? CodeVerdict.of(false) : verdict);
             }
             if (manualReview && unrun > 0) {
-                // Cas jamais lancés (budget de correction épuisé, cas absent de la sortie) : aucun
-                // verdict, donc pas de 0 en examen — la question va à l'enseignant (#116), comme un
-                // temps limite. En formatif, ils restent à 0 avec leur raison.
+                // Cas jamais lancés (budget de correction épuisé, cas absent de la sortie, code
+                // refusé avant le harnais : nom réservé) : aucun verdict, donc pas de 0 en examen —
+                // la question va à l'enseignant (#116), comme un temps limite, et comme le nom
+                // réservé des compilés. En formatif, ils restent à 0 avec leur raison.
                 reviewReasons.add(task.label() + " — " + unrun + " cas non évalué(s) : budget de "
-                        + "correction épuisé ou cas sans verdict (code soumis trop lent ?)");
+                        + "correction épuisé, cas sans verdict (code soumis trop lent ?) ou code "
+                        + "refusé avant le harnais (nom réservé)");
                 continue;
             }
             verdictsByQuestion.put(task.questionId(), byTestCase);
@@ -1215,10 +1217,15 @@ public class QuizService {
         return verdictsByQuestion;
     }
 
-    /** Cas rendu sans verdict par execution-service (jamais lancé) : budget épuisé, cas absent. */
+    /**
+     * Cas rendu sans verdict par execution-service (harnais jamais lancé) : budget épuisé, cas
+     * absent, ou code refusé avant le harnais (nom réservé des interprétés et de Java, octet nul —
+     * le même refus part déjà en relecture en C, C++ et Go).
+     */
     private static boolean isUnrun(CodeVerdict verdict) {
         return !verdict.passed() && (CodeVerdict.BUDGET.equals(verdict.reason())
-                || CodeVerdict.NOT_GRADED.equals(verdict.reason()));
+                || CodeVerdict.NOT_GRADED.equals(verdict.reason())
+                || CodeVerdict.REFUSED.equals(verdict.reason()));
     }
 
     /** Plafond de Attempt.review_reason (colonne VARCHAR(2000), V8). */

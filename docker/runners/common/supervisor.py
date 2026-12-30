@@ -3059,6 +3059,21 @@ def java_object_stub(source_name, ctors, method_list, statics=(), handle=True):
     return "\n".join(body)
 
 
+def java_private_members(javap_output):
+    """(nom, (types…)) des méthodes `private` d'un bloc javap, statiques ou non. FONCTION PURE
+    (testée). Un membre privé ne s'hérite pas en Java : recopié dans le bouchon d'une classe
+    fille qui déclare la même signature sous l'autre forme (statique contre instance), il y
+    faisait deux membres identiques — « already defined », 0 sur une réponse juste."""
+    found = set()
+    for line in (javap_output or "").splitlines():
+        if not re.search(r"\bprivate\b", line):
+            continue
+        m = re.search(r"(\w+)\(([^()]*)\)", line)
+        if m:
+            found.add((m.group(1), tuple(a.strip() for a in m.group(2).split(",") if a.strip())))
+    return found
+
+
 def java_signatures(javap_output):
     """Méthodes STATIQUES du code étudiant → [(retour, nom, [types])], visibilité indifférente.
 
@@ -4302,7 +4317,8 @@ def go_embedded_types(source):
     FONCTION PURE (testée)."""
     found = {}
     for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
-        for src_line in body.splitlines():
+        # go_field_lines : découpe aussi sur `;` (`struct { Rectangle; nom string }`).
+        for src_line in go_field_lines(body):
             bare_line = src_line.split("//")[0].strip()
             field = re.fullmatch(r"\*?([A-Za-z_]\w*)(?:\s+`[^`]*`)?", bare_line)
             if field:
@@ -7651,7 +7667,14 @@ def rust_struct_fields(source):
     (`Rectangle { largeur: 3, hauteur: 4 }`) : c'est la forme qu'écrivent les profs, donc celle
     qu'il faut savoir proxifier."""
     field_list = {}
-    for typ, body in (m.groups() for m in rust_top_level(RUST_STRUCT_BODY, source)):
+    depths = code_depths(source or "")
+    for match in rust_top_level(RUST_STRUCT_BODY, source):
+        typ, body = match.groups()
+        # Structure d'un MODULE (remontée par `use geo::Point;`) : le serveur, dans
+        # `mod moodit_srv`, ne voit que ses champs `pub` / `pub(crate)` — un champ privé (forme
+        # encapsulée du Rust Book) faisait refuser le serveur (E0451). Sinon : pas de capture,
+        # le type passe par la poignée de son constructeur.
+        nested = depths[match.start(1)] != 0
         entries = []
         for param_group in body.split(","):
             bare_line = param_group.split("//")[0].strip()
@@ -7661,6 +7684,9 @@ def rust_struct_fields(source):
                 entries = None
                 break
             ident, type_ = (m.strip() for m in bare_line.split(":", 1))
+            if nested and not re.match(r"pub(\(crate\))?\s", ident):
+                entries = None
+                break
             # `pub largeur: i32` (et `pub(crate) ...`) : la visibilite ne fait pas partie du nom —
             # sans ce retrait, « pub largeur » etait refuse et la structure entiere perdue.
             ident = re.sub(r"^pub(\([^)]*\))?\s+", "", ident)
@@ -9488,6 +9514,22 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # remontant les classes mères de `D` (JAVA_SERVER_TEMPLATE).
     own_statics = {name: java_signatures(block) for name, block in blocks.items()}
     all_statics = java_inherited_statics(own_statics, superclasses)
+    # Membres PRIVÉS des classes mères : non hérités en Java, retirés de ce que chaque classe
+    # reçoit de ses mères (ses propres membres restent, privés compris).
+    privates = {name: java_private_members(block) for name, block in blocks.items()}
+    for name in blocks:
+        hidden, current, seen = set(), superclasses.get(name), {name}
+        while current in blocks and current not in seen:
+            seen.add(current)
+            hidden |= privates[current]
+            current = superclasses.get(current)
+        if not hidden:
+            continue
+        own_keys = ({(m[1], tuple(m[2])) for m in own_statics[name]}
+                    | {(m[1], tuple(m[2])) for m in apis[name][1]})
+        keep = lambda m: (m[1], tuple(m[2])) in own_keys or (m[1], tuple(m[2])) not in hidden
+        all_statics[name] = [m for m in all_statics[name] if keep(m)]
+        inherited[name] = [m for m in inherited[name] if keep(m)]
     # Statiques de la PRINCIPALE, héritées comprises, en tête : leur signature (type de retour)
     # est celle que Java résout pour `Solution.util(3)`, pas celle d'une `Aide.util` homonyme.
     main_statics = all_statics.get(klass, ())
