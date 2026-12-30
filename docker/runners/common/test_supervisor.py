@@ -2940,6 +2940,14 @@ class CoverageRound59Test(unittest.TestCase):
         self.assertIsNone(outcome)
         self.assertTrue(supervisor.needs_review(message))
         self.assertIn("structure", message)
+        # SECONDE tentative (API du code soumis, via run_with_api_sources) : la garde compare à
+        # l'énoncé et refuse aussi, avant toute compilation.
+        with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
+            outcome, message = supervisor.csharp_rpc_attempt(
+                "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
+                supervisor.blank_code(student), supervisor.blank_code(api))
+        self.assertIsNone(outcome)
+        self.assertTrue(supervisor.needs_review(message))
 
     def test_csharp_struct_stub_documents_reference_semantics(self):
         stub = supervisor.cs_grader_source([], "return true;", "N", "Point", [[]], [])
@@ -4627,6 +4635,13 @@ class ReservedNamesTest(unittest.TestCase):
                 self.assertEqual(supervisor.c_reserved_names(["offsetof"], compiler, std, d,
                                                              dict(os.environ)),
                                  ["offsetof"] if compiler == "g++" else [])
+                # `timeval` (structure des en-têtes) : libre pour une fonction, refusé pour une
+                # classe C++ (son bouchon redéfinirait la structure).
+                self.assertEqual(supervisor.c_reserved_names(["timeval"], compiler, std, d,
+                                                             dict(os.environ)), [])
+                if compiler == "g++":
+                    self.assertEqual(supervisor.c_reserved_names(
+                        ["timeval"], compiler, std, d, dict(os.environ), {"timeval"}), ["timeval"])
 
     def test_c_implementation_reserved_names(self):
         # `HUGE_VAL` se developpe en `__builtin_huge_val ()` : une fonction soumise de ce nom,
@@ -6810,7 +6825,11 @@ class Review246eTest(unittest.TestCase):
         # Méthodes `const` (objet `const` du harnais), construction par défaut sans `()`.
         self.assertIn("    int additionner(int a0, int a1) const {", stub)
         # Sonde : une structure des en-têtes (`struct timeval`) est vue aussi.
-        self.assertIn("struct timeval { int moodit_x; };", supervisor.c_probe_source(["timeval"], cpp=True))
+        self.assertIn("struct timeval { int moodit_x; };",
+                      supervisor.c_probe_source(["timeval"], cpp=True, classes={"timeval"}))
+        # Une FONCTION de ce nom (renommée par #define) n'est pas sondée comme structure.
+        self.assertNotIn("struct timeval", supervisor.c_probe_source(["timeval"], cpp=True))
+        self.assertNotIn("struct timeval", supervisor.c_probe_source(["timeval"], classes={"timeval"}))
         stacks, branches = supervisor.cpp_object_dispatch(obj_list)
         self.assertIn("::Calculatrice *moodit_o = moodit_cree< ::Calculatrice >();", branches)
         self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
@@ -8980,7 +8999,7 @@ class PlatformInterruptionTest(unittest.TestCase):
                     supervisor.c_harness_headers(cpp))
         self.assertIn("<exception>", supervisor.c_grader_header(True))
         self.assertNotIn("<exception>", supervisor.c_grader_header(False))
-        self.assertIn('c_probe_source(subset, cpp=compiler != "gcc")',
+        self.assertIn('c_probe_source(subset, cpp=compiler != "gcc", classes=classes)',
                       inspect.getsource(supervisor.c_reserved_names))
         self.assertIn("exception", supervisor.c_harness_headers(True))
         self.assertNotIn("exception", supervisor.c_harness_headers(False))
@@ -9394,6 +9413,34 @@ class DirectCrossCheckTest(unittest.TestCase):
         api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(source)}
         self.assertIn("Roues", api["Voiture"])
         self.assertNotIn("Puissance", api["Voiture"])
+        variants = {
+            # Méthode NON transportable d'une structure embarquée : compte quand même.
+            "non transportable": ("type Turbo struct {\n\tT int\n}\nfunc (t Turbo) Puissance() []int { return nil }\n",
+                                  "Turbo"),
+            # Interface qui embarque une interface.
+            "interface embarquée": ("type Puissant interface {\n\tPuissance() int\n}\n"
+                                    "type Former2 interface {\n\tPuissant\n}\n", "Former2"),
+            # Interface déclarée dans un groupe `type ( … )`.
+            "groupe": ("type (\n\tFormer3 interface {\n\t\tPuissance() int\n\t}\n)\n", "Former3"),
+        }
+        for label, (extra, embedded) in variants.items():
+            with self.subTest(label):
+                variant = ("package main\n" + extra
+                           + "type Moteur struct {\n\tP int\n}\nfunc (m Moteur) Puissance() int { return m.P }\n"
+                           "type Voiture struct {\n\tMoteur\n\t" + embedded + "\n\tR int\n}\n"
+                           "func NewVoiture() *Voiture { return &Voiture{} }\n"
+                           "func (v *Voiture) Roues() int { return 4 }\n")
+                api = {t: [m[1] for m in methods]
+                       for t, _, methods in supervisor.go_object_api(variant)}
+                self.assertIn("Roues", api["Voiture"])
+                self.assertNotIn("Puissance", api["Voiture"])
+        # Une méthode NON transportable du type masque la méthode promue (règle de Go) : le
+        # serveur appellerait la sienne, tronquée vers l'int du bouchon.
+        carre = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"
+                 "type Carre struct {\n\tRectangle\n}\nfunc NewCarre() *Carre { return &Carre{} }\n"
+                 "func (c Carre) Aire() float32 { return 1.5 }\nfunc (c Carre) Cote() int { return 1 }\n")
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(carre)}
+        self.assertNotIn("Aire", api["Carre"])
 
     def test_merged_go_fields_keep_api_layout_for_an_alias(self):
         api = "package main\ntype Point struct {\n\tX int\n\tY int\n}\n"
@@ -9425,6 +9472,12 @@ class DirectCrossCheckTest(unittest.TestCase):
         with self.assertRaises(supervisor.SubmissionRefused):
             supervisor.check_go_uncapturable_types(supervisor.blank_code(nested),
                                                    "c := Compteur{}; return c.Ajouter(1) == 1")
+        # Récepteurs VALEUR seulement : la capture de l'énoncé reste exacte (champ omis à zéro).
+        rect_api = "package main\ntype Rect struct {\n\tL int\n\tH int\n}\nfunc (r Rect) Aire() int { return r.L * r.H }\n"
+        rect = ("package main\ntype Rect struct {\n\tL int\n\tH int\n\tmeta struct{ nom string }\n}\n"
+                "func (r Rect) Aire() int { return r.L * r.H }\n")
+        self.assertEqual({"Rect": [("L", "int"), ("H", "int")]},
+                         supervisor.go_merged_capture_fields(rect_api, rect))
 
 
 class ApiFromStartCodeTest(unittest.TestCase):

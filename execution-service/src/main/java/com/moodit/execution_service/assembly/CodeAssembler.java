@@ -257,7 +257,7 @@ public class CodeAssembler {
                 + "__moodit_shadow = [__n for __n in " + SHADOW_SLOT
                 + " if hasattr(__moodit_builtins, __n)]\n"
                 + "if __moodit_shadow:\n"
-                + "    __moodit_sys.stderr.write(" + pythonStringLiteral(SHADOW_PREFIX)
+                + "    __moodit_sys.stderr.write(" + pythonStringLiteral(refusalMark(nonce) + SHADOW_PREFIX)
                 + " + __moodit_shadow[0] + " + pythonStringLiteral(
                         " » est réservé : il masque une fonction intégrée de Python, que le "
                                 + "harnais peut appeler. Renommer cette fonction ou cette classe, "
@@ -337,6 +337,17 @@ public class CodeAssembler {
 
     /** Début du diagnostic d'un nom soumis qui masque une fonction intégrée (suivi du nom). */
     public static final String SHADOW_PREFIX = "Nom réservé : « ";
+
+    /**
+     * Marque SECRÈTE du refus « Nom réservé », écrite par le noteur devant {@link #SHADOW_PREFIX}
+     * et retirée par execution-service. Le stderr du noteur est aussi celui du code soumis : sans
+     * elle, une fonction soumise imitait le refus en y recopiant ses arguments, et les entrées
+     * des tests cachés étaient montrées à l'étudiant dans le motif. Dérivée du nonce du cas, que
+     * le code soumis ne connaît pas, sans le contenir (il prouve la réussite).
+     */
+    public static String refusalMark(String nonce) {
+        return "R" + new StringBuilder(nonce == null ? "" : nonce).reverse() + "|";
+    }
 
     /**
      * Le harnais emploie-t-il ce nom ? Seuls les symboles soumis que le harnais NOMME reçoivent
@@ -582,7 +593,7 @@ public class CodeAssembler {
                 + "const __moodit_shadow=" + SHADOW_SLOT + ".filter(function(n){"
                 + " return (n in [].constructor.constructor('return this')()) || [\"require\",\"module\",\"exports\",\"__filename\","
                 + "\"__dirname\",\"globalThis\"].indexOf(n)>=0; });\n"
-                + "if(__moodit_shadow.length){ const __moodit_msg=" + pythonStringLiteral(SHADOW_PREFIX)
+                + "if(__moodit_shadow.length){ const __moodit_msg=" + pythonStringLiteral(refusalMark(nonce) + SHADOW_PREFIX)
                 + "+__moodit_shadow[0]+" + pythonStringLiteral(
                         " » est réservé : il masque une fonction ou un objet global de JavaScript, "
                                 + "que le harnais peut appeler. Renommer cette fonction ou cette "
@@ -907,7 +918,7 @@ public class CodeAssembler {
                         + bashProxy(SAMPLE_PROXY_NAME), BASH_FUNC);
         String shadowCheck = checked.isEmpty() ? "" : "for __moodit_n in " + String.join(" ", checked)
                 + "; do if [ -n \"$(type -t \"$__moodit_n\")\" ]; then printf '%s%s%s\\n' "
-                + shellSingleQuote(SHADOW_PREFIX) + " \"$__moodit_n\" "
+                + shellSingleQuote(refusalMark(nonce) + SHADOW_PREFIX) + " \"$__moodit_n\" "
                 + shellSingleQuote(" » est réservé : il masque une commande de bash ou du "
                         + "système, que le harnais peut appeler. Renommer cette fonction, puis "
                         + "resoumettre.")

@@ -3978,7 +3978,7 @@ GO_TYPE_GROUP_OPEN = re.compile(r"^type\s*\(\s*\n", re.M)
 # Spécification de type DANS un groupe `type (` : indentée (gofmt), sans le mot-clé `type`.
 # Ancré sur `^` (re.M) : sans ancre, `[ \t]*` repartait de chaque blanc d'une ligne
 # (quadratique pour qui le parcourt avec finditer, cf. test_source_analysis_is_linear).
-GO_GROUPED_TYPE_SPEC = re.compile(r"^[ \t]*([A-Za-z_]\w*[ \t]+struct\b.*)", re.M)
+GO_GROUPED_TYPE_SPEC = re.compile(r"^[ \t]*([A-Za-z_]\w*[ \t]+(?:struct|interface)\b.*)", re.M)
 
 
 def go_type_view(source):
@@ -4163,21 +4163,41 @@ def go_object_api(source):
     # nom (règle de Go), quels que soient ses paramètres.
     parents = {t: [e for e in embedded if e in structs]
                for t, embedded in go_embedded_types(source).items()}
+    # TOUTES les méthodes déclarées masquent, transportables ou non : une `Aire() float32` de
+    # `Carre` masque l'`Aire() int` promue de `Rectangle`, que le serveur n'appellerait jamais.
     hiding = {t: {m[1] for m in by_type[t][1]} for t in by_type}
+    for _, receiver, ident, _, _ in go_methods(source):
+        if receiver in structs:
+            hiding[receiver].add(ident)
     merged = inherit_instance_methods(by_type, parents, hiding)
     # Ambiguïté comptée sur TOUS les types embarqués, interfaces et types nommés non structures
     # compris (jamais relayés, mais leurs méthodes promues rendent le sélecteur ambigu : le
     # serveur ne compilait plus, même quand le harnais n'emploie pas ce nom).
-    embedded_all = go_embedded_types(source)
-    names = dict(hiding)
+    embedded_all = {t: list(e) for t, e in go_embedded_types(source).items() if t in structs}
+    names = {t: set(n) for t, n in hiding.items()}
     view = go_type_view(source)
-    for typ, body in GO_INTERFACE_BODY.findall(view):
-        names.setdefault(typ, set()).update(re.findall(r"^\s*(\w+)\s*\(", body, re.M))
+    # Interface qui EMBARQUE une interface (`type Former interface { Puissant }`) : en Go, ses
+    # méthodes font partie de celles de l'interface, à la MÊME profondeur (pas un niveau de
+    # plus) — ensemble aplati, en au plus MAX_ANCESTORS passes (coût borné ; au-delà, un
+    # sélecteur ambigu non vu ne coûte qu'une relecture).
+    interfaces = {typ: (set(re.findall(r"^\s*(\w+)\s*\(", body, re.M)),
+                        re.findall(r"^\s*([A-Za-z_]\w*)\s*$", body, re.M))
+                  for typ, body in GO_INTERFACE_BODY.findall(view)}
+    for _ in range(min(len(interfaces), MAX_ANCESTORS)):
+        grew = False
+        for typ, (own, inner) in interfaces.items():
+            before = len(own)
+            for other in inner:
+                own |= interfaces.get(other, (set(), ()))[0]
+            grew = grew or len(own) != before
+        if not grew:
+            break
+    for typ, (own, _) in interfaces.items():
+        names.setdefault(typ, set()).update(own)
     for _, receiver, ident, _, _ in go_methods(source):
         if receiver not in structs:
             names.setdefault(receiver, set()).add(ident)
-    ambiguous = go_ambiguous_promotions(
-        names, {t: list(e) for t, e in embedded_all.items() if t in structs})
+    ambiguous = go_ambiguous_promotions(names, embedded_all)
     for t in by_type:
         by_type[t][1][:] = [m for m in merged[t] if m[1] not in ambiguous.get(t, ())]
     result = [(t, c, m) for t, (c, m) in sorted(by_type.items()) if m and (c or t in field_list)]
@@ -4412,7 +4432,16 @@ def go_merged_capture_fields(api_source, student_source):
     # pointeur) gardait sinon la capture de l'énoncé, et l'objet perdait ses champs à chaque appel.
     # GO_STRUCT (l'en-tête seul) et non GO_STRUCT_BODY : un corps qui contient `{`
     # (`vus map[int]struct{}`) échappait au second, et la capture de l'énoncé revenait.
-    student_structs = set(GO_STRUCT.findall(go_type_view(student_source)))
+    # Corps ILLISIBLE seulement si la capture serait fausse (récepteur pointeur ou constructeur
+    # relayé, mêmes critères que go_capture_fields) : à récepteurs valeur, la capture de
+    # l'énoncé reste exacte, le champ omis à zéro comme dans le littéral du harnais.
+    view = go_type_view(student_source)
+    readable = {typ for typ, _ in GO_STRUCT_BODY.findall(view)}
+    pointer_types = {receiver for receiver, _ in go_pointer_methods(student_source)}
+    ctor_types = {(ret or "").lstrip("*") for ident, params, ret in go_funcs(student_source)
+                  if ident != "main" and _go_param_types(params) is not None}
+    student_structs = {typ for typ in GO_STRUCT.findall(view)
+                       if typ in readable or typ in pointer_types or typ in ctor_types}
     merged = {typ: fields for typ, fields in go_capture_fields(api_source).items()
               if typ not in student_structs}
     merged.update(go_capture_fields(student_source))
@@ -4704,13 +4733,11 @@ func mooditEntier(v interface{}) int64 {
         if err == nil {
             return i
         }
-        f, _ := n.Float64()
-        return int64(f)
     }
-    if f, ok := v.(float64); ok {
-        return int64(f)
-    }
-    return 0
+    // Non entier (`3.5` d'une fonction soumise qui rend float64 au lieu de l'int de l'énoncé) :
+    // le tronquer donnait 3, et `Moyenne(3, 4) == 3` réussissait sur un code faux. Arrêt :
+    // le cas échoue et la contre-vérification directe tranche.
+    panic("moodit: valeur non entière")
 }
 
 func mooditNouvelle(nom string, args []interface{}) interface{} {
@@ -4875,13 +4902,11 @@ func mooditEntier(v interface{}) int64 {
         if err == nil {
             return i
         }
-        f, _ := n.Float64()
-        return int64(f)
     }
-    if f, ok := v.(float64); ok {
-        return int64(f)
-    }
-    return 0
+    // Non entier (`3.5` d'une fonction soumise qui rend float64 au lieu de l'int de l'énoncé) :
+    // le tronquer donnait 3, et `Moyenne(3, 4) == 3` réussissait sur un code faux. Arrêt :
+    // le cas échoue et la contre-vérification directe tranche.
+    panic("moodit: valeur non entière")
 }
 
 var mooditObjets []interface{}
@@ -6621,7 +6646,7 @@ def c_harness_headers(cpp=False):
                    if l.startswith("#include <")})
 
 
-def c_probe_source(names, cpp=False):
+def c_probe_source(names, cpp=False, classes=()):
     """Sonde des noms RESERVES du noteur C/C++. FONCTION PURE (testée).
 
     Reprend exactement les en-tetes que voit le harnais (c_grader_header, puis ceux de
@@ -6629,12 +6654,15 @@ def c_probe_source(names, cpp=False):
     aucun de ces en-tetes ne declare deja ce nom (fonction, surcharge C++ ou mot-cle), et le
     #ifdef attrape les macros (`isnan`, `true` en C), qu'une variable ne heurterait pas."""
     includes = "".join(l + "\n" for l in C_RUNTIME.splitlines() if l.startswith("#include"))
-    # `struct N { … };` en plus de `int N;` : en C++, une variable peut masquer une classe de
+    # `struct N { … };` en plus de `int N;`, pour une CLASSE C++ seulement (`classes`) : une
+    # fonction est renommée par #define après les en-têtes et ne heurte pas une structure
+    # homonyme (`int timespec(int)` est libre). En C++, une variable peut masquer une classe de
     # même portée, donc `int timeval;` passait alors que l'en-tête définit `struct timeval` — le
     # bouchon `class timeval` du noteur ne compilait plus (« Le harnais ne compile pas » au lieu
     # du refus qui nomme la classe). La redéfinition d'une structure existante, elle, échoue.
-    checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n"
-                     "struct %s { int moodit_x; };\n" % (n, n, n) for n in names)
+    checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n" % (n, n)
+                     + ("struct %s { int moodit_x; };\n" % n if cpp and n in classes else "")
+                     for n in names)
     return c_grader_header(cpp) + includes + checks
 
 
@@ -6690,7 +6718,7 @@ def implementation_reserved_message(names, cpp=False, classes=()):
             % (listed, "C++" if cpp else "C", rule))
 
 
-def c_reserved_names(names, compiler, std, case_dir, env):
+def c_reserved_names(names, compiler, std, case_dir, env, classes=()):
     """Noms de `names` reserves a l'implementation, ou deja declares par les en-tetes du noteur
     (sonde -fsyntax-only, root).
 
@@ -6722,7 +6750,7 @@ def c_reserved_names(names, compiler, std, case_dir, env):
         remaining = deadline - time.monotonic()
         code, expired = None, True
         if remaining > 0:
-            write_private(probe, c_probe_source(subset, cpp=compiler != "gcc"))
+            write_private(probe, c_probe_source(subset, cpp=compiler != "gcc", classes=classes))
             code, expired = run_proc([compiler, std, "-fno-builtin", "-fsyntax-only", probe],
                                      private, tool_env, remaining, probe_out, probe_err,
                                      preexec_compile)
@@ -9587,15 +9615,18 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
     # Le SERVEUR cible toujours les classes du code soumis (typeof, réflexion) ; les BOUCHONS
     # suivent l'API de l'énoncé, ou celle du code soumis à défaut (run_with_api_sources).
     student_extraction = cs_canonical_types(cs_strip_comments(student_source))
+    start_extraction = (cs_canonical_types(cs_strip_comments(START_CODE))
+                        if START_CODE.strip() else None)
     return run_with_api_sources(lambda from_start: csharp_rpc_attempt(
         case_dir, env, timeout_s, case_index, student_source, student_extraction,
-        cs_canonical_types(cs_strip_comments(START_CODE)) if from_start else student_extraction),
+        start_extraction if from_start else student_extraction, start_extraction),
         case_dir)
 
 
 def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
-                       extraction):
-    """run_csharp_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, dépouillé)."""
+                       extraction, start_extraction=None):
+    """run_csharp_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, dépouillé).
+    `start_extraction` : l'énoncé dépouillé (None sans énoncé), comparé à CHAQUE tentative."""
     method_list = cs_signatures(extraction)
     # Sur TOUTES les classes, avant de choisir celle que vise le harnais (cf. cs_relayed_params).
     relayed, entries = cs_relayed_params(extraction)
@@ -9605,8 +9636,12 @@ def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, stu
     # Classe de l'énoncé soumise en `struct` (ou l'inverse) : le bouchon est toujours une classe
     # et le serveur modifie la structure emballée en place, donc `var b = a;` partageait l'objet
     # — une réponse fausse (valeur au lieu de référence) réussissait. API différente : à revoir.
-    if (klass and extraction != student_extraction
-            and (klass in _cs_struct_names(extraction))
+    # Comparé à l'ÉNONCÉ à chaque tentative : la seconde (API du code soumis) contournait sinon
+    # la garde, et le bouchon classe revenait devant la structure (revue #246).
+    reference = start_extraction if start_extraction is not None else extraction
+    if (klass and reference != student_extraction
+            and klass in CS_CLASS.findall(reference)
+            and (klass in _cs_struct_names(reference))
             != (klass in _cs_struct_names(student_extraction))):
         return None, api_mismatch_message(
             "« %s » est une classe dans l'énoncé et une structure dans le code soumis (ou "
@@ -10054,7 +10089,7 @@ def c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext, stud
     refusal = c_implementation_refusal(harness_names, ext == "cpp", classes)
     if refusal:
         return None, refusal
-    reserved = c_reserved_names(harness_names, compiler, std, case_dir, env)
+    reserved = c_reserved_names(harness_names, compiler, std, case_dir, env, classes)
     if reserved:
         return None, reserved_name_message(
             reserved, "la bibliothèque standard (%s)" % ", ".join(c_harness_headers(ext == "cpp")),

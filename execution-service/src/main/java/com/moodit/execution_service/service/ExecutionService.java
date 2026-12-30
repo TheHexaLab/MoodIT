@@ -191,15 +191,18 @@ public class ExecutionService {
 
     /**
      * Refus « Nom réservé » écrit par le noteur assemblé AVANT de lancer le serveur de l'étudiant
-     * (sortie 1, sans signal) : sa première ligne, qui ne cite que le nom soumis. Un code soumis
-     * qui l'imiterait ne trompe que son propre affichage : son cas est déjà en échec.
+     * (sortie 1, sans signal) : sa première ligne, qui ne cite que le nom soumis. Exigée derrière
+     * la marque secrète du cas ({@link CodeAssembler#refusalMark}) : le code soumis écrit sur le
+     * même stderr, et une imitation y recopiait les entrées des tests cachés, montrées ensuite à
+     * l'étudiant (revue #246). Sans la marque : échec ordinaire, sans motif.
      */
-    private static void noteShadowRefusal(RunnerExec.Stage run) {
+    private static void noteShadowRefusal(RunnerExec.Stage run, String nonce) {
+        String mark = CodeAssembler.refusalMark(nonce);
         if (run == null || run.signal() != null || !Integer.valueOf(1).equals(run.code())
-                || run.stderr() == null || !run.stderr().startsWith(CodeAssembler.SHADOW_PREFIX)) {
+                || run.stderr() == null || !run.stderr().startsWith(mark + CodeAssembler.SHADOW_PREFIX)) {
             return;
         }
-        String line = run.stderr().lines().findFirst().orElse("");
+        String line = run.stderr().substring(mark.length()).lines().findFirst().orElse("");
         TRACE.get().refusal = line.length() > 500 ? line.substring(0, 500) : line;
     }
 
@@ -430,7 +433,7 @@ public class ExecutionService {
 
         RunnerExec.Stage run = result.run();
         noteTimeLimit(run);
-        noteShadowRefusal(run);
+        noteShadowRefusal(run, nonce);
 
         // SQL : le verdict se lit sur la SORTIE (dernière ligne == 1), pas via l'exit code — SQLite
         // renvoie 0 même pour un booléen faux. Un exit non-zéro = vraie erreur SQL (syntaxe, table
