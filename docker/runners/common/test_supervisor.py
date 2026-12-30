@@ -1787,6 +1787,9 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         # appelée sur le résultat d'une assertion de type, qui n'est pas adressable.
         new_branch, method_branch = supervisor.go_object_dispatch(obj_list, {})
         self.assertIn("mooditObjets = append(mooditObjets, moodit_cree)", new_branch)
+        # Poignée 0 réservée : un bouchon à valeur zéro (`&C{}`) n'adresse aucun objet soumis.
+        server = supervisor.go_server_source([], [("Compte", [("NouveauCompte", [], True)], [])], {})
+        self.assertIn("var mooditObjets = []interface{}{nil}", server)
         self.assertIn(".(*Compteur).Plus(", method_branch)
         self.assertIn("func NewCompteur(a0 int) *Compteur {",
                       supervisor.go_object_stub(obj_list, {}))

@@ -5078,7 +5078,12 @@ func mooditEntier(v interface{}) int64 {
     panic("moodit: valeur non entière")
 }
 
-var mooditObjets []interface{}
+// Poignée 0 RÉSERVÉE (case nil) : un bouchon créé sans son constructeur dans le harnais
+// (`&C{}`, `new(C)`, `var c C`, valeur zéro de Go) porte `__h == 0`. Il désignait le PREMIER
+// objet construit chez l'étudiant — deux variables pour un seul objet, et un faux « réussi »
+// possible. L'appel sur la poignée 0 échoue maintenant (conversion d'un nil) : un échec, que
+// la contre-vérification directe tranche.
+var mooditObjets = []interface{}{nil}
 
 func mooditServe() {
     mooditLecteur := bufio.NewReader(os.Stdin)
