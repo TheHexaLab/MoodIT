@@ -3029,7 +3029,8 @@ def java_equality_classes(blocks, superclasses, interface_blocks=()):
     Comptent aussi : une classe dont la chaîne de mères SORT du code soumis vers une classe du
     JDK à égalité de valeur (`extends ArrayList<Integer>`, hors JAVA_IDENTITY_PARENTS), et,
     si une interface soumise déclare un `equals` (`default boolean equals(Point o)`), toutes
-    les classes — large exprès : un faux positif ne coûte qu'une exécution directe.
+    les classes — large exprès : un faux positif ne coûte qu'une exécution directe (et la
+    relecture si celle-ci ne rend pas de verdict).
 
     Leur bouchon (une poignée) hérite de l'`equals` d'Object, qui compare deux POIGNÉES : un
     harnais `!a.equals(b)` réussissait pour toute soumission (faux « réussi », jamais
@@ -4756,7 +4757,8 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
 
 def go_compares_handles(grader_objects, field_list, harness):
     """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) que le harnais
-    compare (`==`, `!=`, reflect.DeepEqual), ou qui se construit en VALEUR (copie partagée) :
+    compare (`==`, `!=`, reflect.DeepEqual) ou déréférence (`*e`), ou qui se construit en
+    VALEUR (copie partagée) :
     ses réussites sont contre-vérifiées. PURE (testée).
     Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
     handles = [(typ, ctors) for typ, ctors, _ in grader_objects if typ not in (field_list or {})]
@@ -4764,8 +4766,10 @@ def go_compares_handles(grader_objects, field_list, harness):
     # et les deux variables partagent l'objet de l'étudiant, là où Go en ferait deux valeurs.
     if any(not pointer for _, ctors in handles for _, _, pointer in ctors):
         return True
+    # `*` : déréférencement (`f := *e` recopie la poignée d'un constructeur à pointeur, même
+    # partage) — large exprès, une multiplication ne coûte qu'une exécution directe.
     return (bool(handles)
-            and bool(re.search(r"==|!=|\bDeepEqual\b", blank_code(harness or "", backticks=True))))
+            and bool(re.search(r"==|!=|\*|\bDeepEqual\b", blank_code(harness or "", backticks=True))))
 
 
 def go_object_dispatch(obj_list, field_list=None):
@@ -10877,17 +10881,23 @@ def direct_nested_source(language, student_source, harness):
 
 def direct_go_source(harness):
     """Fichier DIRECT Go, à côté du code soumis au `main` renommé (go_student_without_main).
-    Paquets du harnais importés sous leur nom (GO_HARNESS_PACKAGES), sortie sous alias. PURE
-    (testée)."""
-    return ('package main\n\nimport (\n    "fmt"\n    "math"\n    "strings"\n'
-            '    moodit_os "os"\n)\n\nvar _ = fmt.Sprint\nvar _ = math.Abs\nvar _ = strings.Contains\n\n'
+    Paquets du harnais importés sous leur nom (GO_HARNESS_PACKAGES) SEULEMENT s'il les emploie :
+    le fichier partage le paquet du code soumis, et une `var strings` ou une `func math` de
+    premier niveau y entrait en conflit avec l'import (programme direct qui ne compile pas, et
+    une réussite contre-vérifiée d'une réponse juste partait en relecture). La sortie passe
+    sous alias. PURE (testée)."""
+    used = [p for p in ("fmt", "math", "strings") if harness_mentions(harness, p)]
+    keep = {"fmt": "var _ = fmt.Sprint\n", "math": "var _ = math.Abs\n",
+            "strings": "var _ = strings.Contains\n"}
+    return ('package main\n\nimport (\n' + "".join('    "%s"\n' % p for p in used)
+            + '    moodit_fmt "fmt"\n    moodit_os "os"\n)\n\n' + "".join(keep[p] for p in used) + '\n'
             "func mooditHarnaisDirect() (r bool) {\n"
             "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
             + indent_body(harness) + "\n}\n\n"
             "func main() {\n    r := mooditHarnaisDirect()\n    tok := \"\"\n"
             "    if len(moodit_os.Args) > 1 {\n        tok = moodit_os.Args[1]\n    }\n"
             "    v := 0\n    if r {\n        v = 1\n    }\n"
-            '    fmt.Fprintf(moodit_os.Stdout, "\\n' + DIRECT_MARK + '%s:%d\\n", tok, v)\n}\n')
+            '    moodit_fmt.Fprintf(moodit_os.Stdout, "\\n' + DIRECT_MARK + '%s:%d\\n", tok, v)\n}\n')
 
 
 def direct_rust_source(student_source, harness):
@@ -11288,7 +11298,7 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if (outcome is not None and outcome.passed and verify_pass and outcome.ran
             and not (outcome.skipped or outcome.timed_out or outcome.killed or outcome.cause)):
         # Objet relayé par poignée dont la sémantique de VALEUR compte (ExitState.verify_pass :
-        # structure C#, égalité de valeur Java ou C#, type Go comparé) : la réussite du noteur
+        # structure C#, égalité de valeur Java ou C#, type Go comparé ou copié) : la réussite du noteur
         # ne vaut que si le chemin direct, sémantique réelle, l'accorde. Son jeton
         # n'est pas secret : un faussaire qui l'imite garde la réussite, mais une réponse
         # honnêtement fausse (copie attendue, partage obtenu) ne passe plus.

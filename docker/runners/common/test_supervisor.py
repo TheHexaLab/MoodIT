@@ -7144,6 +7144,8 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "return a != b"))
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "return reflect.DeepEqual(a, b)"))
         self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
+        # Copie par DÉRÉFÉRENCEMENT d'un constructeur à pointeur : partage, contre-vérifié.
+        self.assertTrue(supervisor.go_compares_handles(objects, {}, "f := *e; f.Ajouter(3); return e.Taille() > 0"))
         # Constructeur qui rend une VALEUR : `q := p` partage l'objet, contre-vérifié.
         valued = [("Pile", [("NouvellePile", [], False)], [("int", "Taille", [])])]
         self.assertTrue(supervisor.go_compares_handles(valued, {}, "q := p; return q.Taille() > 0"))
@@ -9652,6 +9654,15 @@ class DirectCrossCheckTest(unittest.TestCase):
         go = supervisor.direct_go_source("return true")
         self.assertIn('moodit_os "os"', go)
         self.assertIn("recover()", go)
+        # Paquets du harnais importés SEULEMENT s'il les emploie : une `var strings` soumise ne
+        # doit pas entrer en conflit avec un import inutile ; la sortie passe sous alias.
+        self.assertNotIn('"strings"', go)
+        self.assertNotIn('\n    "fmt"', go)
+        self.assertIn('moodit_fmt "fmt"', go)
+        go = supervisor.direct_go_source('return strings.Contains("ab", "a") && math.Abs(-1) == 1')
+        self.assertIn('\n    "strings"\n', go)
+        self.assertIn('\n    "math"\n', go)
+        self.assertNotIn('\n    "fmt"\n', go)
         rs = supervisor.direct_rust_source("fn main() {}\nfn f() -> i32 { 1 }", "f() == 1")
         self.assertIn("fn __moodit_student_main()", rs)
         self.assertIn("catch_unwind(moodit_harnais_direct)", rs)

@@ -289,7 +289,9 @@ public class DockerEvaluator {
     }
 
     /**
-     * Contre-vérification DIRECTE d'un cas en échec, ou réussi sur une structure C# (#116, {@code cross_check} du superviseur) :
+     * Contre-vérification DIRECTE d'un cas en échec, ou réussi sur un objet relayé par poignée
+     * dont la sémantique de valeur compte — structure C#, égalité Java ou C#, comparaison ou
+     * copie d'un type Go (#116, {@code cross_check} du superviseur) :
      * le harnais recompilé avec le code soumis, puis une exécution — une compilation et un temps
      * limite de plus, dans les six langages compilés. Le code soumis la déclenche à volonté (il
      * n'a qu'à échouer) : le mur la compte pour chaque cas. Si le programme direct ne compile
