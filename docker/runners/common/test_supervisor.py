@@ -7155,6 +7155,13 @@ class Review246eTest(unittest.TestCase):
         go = "defer func() { recover() }()\nreturn Fact(5) == 120"
         self.assertTrue(supervisor.harness_catches(go, "go"))
         self.assertFalse(supervisor.harness_catches("q := `recover`\nreturn Fact(5) == 120", "go"))
+        # Branchés dans les runners (le drapeau n'a d'effet que posé là).
+        go_src = inspect.getsource(supervisor.go_rpc_attempt)
+        self.assertIn('harness_catches(harness, "go")', go_src)
+        self.assertIn("go_compares_handles(grader_objects, field_list, harness)", go_src)
+        java_src = inspect.getsource(supervisor.run_java_rpc)
+        self.assertIn('harness_catches(harness, "java")', java_src)
+        self.assertIn("java_equality_classes(blocks, superclasses, interface_blocks)", java_src)
 
     def test_go_handle_comparison_flags_cross_checking(self):
         objects = [("Pile", [("NouvellePile", [], True)], [("int", "Taille", [])])]

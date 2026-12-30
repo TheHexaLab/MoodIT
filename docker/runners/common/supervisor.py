@@ -166,9 +166,10 @@ class ExitState:
         # expirée arrivait avec timed_out=False et passait pour une cause concluante : un code
         # lent à compiler se faisait accuser de sabotage.
         self.expired = False
-        # Objet relayé par POIGNÉE dont la sémantique de valeur compte : structure C# (bouchon
-        # CLASSE, `var b = a;` partage l'objet), égalité de valeur Java ou C# (`equals` comparait
-        # les poignées), type Go comparé par le harnais. Un cas RÉUSSI y est aussi
+        # Le pont ne reproduit pas exactement la sémantique du code soumis : objet relayé par
+        # POIGNÉE dont la valeur compte (structure C#, égalité de valeur Java ou C#, type Go
+        # comparé, copié ou affiché), ou harnais Java/Go qui ATTRAPE une erreur (un plantage du
+        # code soumis lui arrive en exception attrapable). Un cas RÉUSSI y est aussi
         # contre-vérifié (cross_check) — sinon une réponse fausse passait.
         self.verify_pass = False
 
@@ -10723,7 +10724,7 @@ def substitute_placeholders(case_dir, mapping):
 # Ce chemin est FALSIFIABLE (le harnais y est dans le processus étudiant) et ne sert donc
 # qu'à DOUTER : son « vrai » ne fait jamais réussir un cas, il l'envoie en relecture. Seule
 # exception, la réussite CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont
-# la sémantique de valeur compte) : le noteur a déjà réussi, et le « vrai » direct la garde —
+# la sémantique de valeur compte, ou harnais qui attrape une erreur) : le noteur a déjà réussi, et le « vrai » direct la garde —
 # un code qui forge ce « vrai » retrouve la réussite qu'il avait sans contre-vérification. Un code
 # soumis qui le forge n'obtient que ce qu'il obtient déjà en ne fournissant pas l'API de l'énoncé.
 # Il voit en revanche le harnais de CE cas, après son verdict RPC : aucune sortie de ce chemin ne
@@ -10739,14 +10740,14 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
 # Réussite du noteur CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont la
 # sémantique de valeur compte) que le chemin direct n'accorde pas. Le code soumis compile et le
 # harnais a tourné : ni une API absente, ni un échec — à trancher par l'enseignant.
-DIRECT_PASS_DISAGREES = ("Contre-vérification en désaccord : le noteur, qui manipule les objets "
-                         "par poignée (copie partagée, égalité comparée sur les poignées), a "
-                         "réussi ce cas, mais appelé directement le harnais rend faux — à "
-                         "vérifier par l'enseignant")
-DIRECT_PASS_UNCONFIRMED = ("Contre-vérification inachevée : le noteur, qui manipule les objets par "
-                           "poignée, a réussi ce cas, mais le harnais appelé directement n'a pas "
-                           "rendu de verdict (compilation, arrêt, plantage ou délai) — à "
-                           "vérifier par l'enseignant")
+DIRECT_PASS_DISAGREES = ("Contre-vérification en désaccord : le noteur, dont le pont ne reproduit "
+                         "pas exactement le code soumis (objets par poignée, ou erreur du code "
+                         "soumis attrapée par le harnais), a réussi ce cas, mais appelé "
+                         "directement le harnais rend faux — à vérifier par l'enseignant")
+DIRECT_PASS_UNCONFIRMED = ("Contre-vérification inachevée : le noteur, dont le pont ne reproduit "
+                           "pas exactement le code soumis, a réussi ce cas, mais le harnais appelé "
+                           "directement n'a pas rendu de verdict (compilation, arrêt, plantage ou "
+                           "délai) — à vérifier par l'enseignant")
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
 DIRECT_UNFINISHED = "inacheve"
