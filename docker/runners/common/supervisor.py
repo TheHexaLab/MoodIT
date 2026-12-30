@@ -4757,7 +4757,7 @@ def go_object_stub(obj_list, field_list=None, pointer_methods=None):
 
 def go_compares_handles(grader_objects, field_list, harness):
     """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) que le harnais
-    compare (`==`, `!=`, reflect.DeepEqual) ou déréférence (`*e`), ou qui se construit en
+    compare (`==`, `!=`, reflect.DeepEqual), déréférence (`*e`) ou affiche (`fmt.`), ou qui se construit en
     VALEUR (copie partagée) :
     ses réussites sont contre-vérifiées. PURE (testée).
     Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
@@ -4767,9 +4767,12 @@ def go_compares_handles(grader_objects, field_list, harness):
     if any(not pointer for _, ctors in handles for _, _, pointer in ctors):
         return True
     # `*` : déréférencement (`f := *e` recopie la poignée d'un constructeur à pointeur, même
-    # partage) — large exprès, une multiplication ne coûte qu'une exécution directe.
+    # partage) — large exprès, une multiplication ne coûte qu'une exécution directe. `fmt.` :
+    # l'affichage par défaut d'un bouchon (`fmt.Sprint(q)`) montre sa POIGNÉE (`&{1}`), pas les
+    # champs de l'objet.
     return (bool(handles)
-            and bool(re.search(r"==|!=|\*|\bDeepEqual\b", blank_code(harness or "", backticks=True))))
+            and bool(re.search(r"==|!=|\*|\bDeepEqual\b|\bfmt\s*\.",
+                               blank_code(harness or "", backticks=True))))
 
 
 def go_object_dispatch(obj_list, field_list=None):

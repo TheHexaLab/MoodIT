@@ -7146,6 +7146,9 @@ class Review246eTest(unittest.TestCase):
         self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
         # Copie par DÉRÉFÉRENCEMENT d'un constructeur à pointeur : partage, contre-vérifié.
         self.assertTrue(supervisor.go_compares_handles(objects, {}, "f := *e; f.Ajouter(3); return e.Taille() > 0"))
+        # Affichage par défaut (`fmt.Sprint(q)`) : il montre la poignée, contre-vérifié.
+        self.assertTrue(supervisor.go_compares_handles(
+            objects, {}, 'q.Empiler(1); return strings.Contains(fmt.Sprint(q), "1")'))
         # Constructeur qui rend une VALEUR : `q := p` partage l'objet, contre-vérifié.
         valued = [("Pile", [("NouvellePile", [], False)], [("int", "Taille", [])])]
         self.assertTrue(supervisor.go_compares_handles(valued, {}, "q := p; return q.Taille() > 0"))
@@ -7154,7 +7157,7 @@ class Review246eTest(unittest.TestCase):
         # Chaîne BRUTE qui contient un guillemet : la comparaison qui suit compte toujours.
         self.assertTrue(supervisor.go_compares_handles(objects, {}, 'q := `"`\nreturn a != b'))
         # Comparaison dans une chaîne ou un commentaire : ignorée.
-        self.assertFalse(supervisor.go_compares_handles(objects, {}, 'fmt.Println("a != b") // ==\nreturn true'))
+        self.assertFalse(supervisor.go_compares_handles(objects, {}, 'note := "a != b" // ==\nreturn note > ""'))
 
     def test_strings_travel_without_utf8_normalisation(self):
         # Java et C# : unités UTF-16 (une demi-paire isolée survit) ; Go : octets en hexadécimal
