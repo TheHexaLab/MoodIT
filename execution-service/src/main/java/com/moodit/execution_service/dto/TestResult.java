@@ -1,7 +1,8 @@
 package com.moodit.execution_service.dto;
 
 /**
- * Verdict d'un harnais. {@code passed} = le programme assemblé s'est terminé en succès (exit 0).
+ * Verdict d'un harnais. {@code passed} = le harnais a rendu vrai, prouvé par le nonce du cas (une
+ * simple sortie 0 ne suffit pas).
  * {@code detail} porte un message utile en cas d'échec (erreur de compilation, stderr, timeout) —
  * précieux pour le prof qui met au point son harnais ; à ne PAS exposer à l'étudiant en passation.
  * {@code reason} (#116) est, elle, montrée à l'étudiant : un code FIXE de {@link FailureReason}

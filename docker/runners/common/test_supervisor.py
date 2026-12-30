@@ -6807,9 +6807,14 @@ class Review246eTest(unittest.TestCase):
         # Pas de copie de la poignée : elle partageait l'objet de l'étudiant (faux « réussi »).
         self.assertIn("    Calculatrice(const Calculatrice&) = delete;", stub)
         self.assertIn("    Calculatrice& operator=(const Calculatrice&) = delete;", stub)
+        # Méthodes `const` (objet `const` du harnais), construction par défaut sans `()`.
+        self.assertIn("    int additionner(int a0, int a1) const {", stub)
+        # Sonde : une structure des en-têtes (`struct timeval`) est vue aussi.
+        self.assertIn("struct timeval { int moodit_x; };", supervisor.c_probe_source(["timeval"], cpp=True))
         stacks, branches = supervisor.cpp_object_dispatch(obj_list)
         self.assertIn("::Calculatrice *moodit_o = moodit_cree< ::Calculatrice >();", branches)
         self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
+        self.assertIn("if constexpr (sizeof...(moodit_A) == 0) { return new moodit_K; }", stacks)
         self.assertNotIn("new ::", branches)
 
     # ── Rust ─────────────────────────────────────────────────────────────────────────────
@@ -6975,6 +6980,16 @@ class Review246eTest(unittest.TestCase):
         self.assertEqual([], [t for t, _, _ in supervisor.rust_object_api(twice)])
         self.assertEqual(supervisor.rust_root_names("use std::io::Write;\nmod m { use a::B; }\n"
                                                     "use x::{Y, Z as W};\n"), {"Write", "Y"})
+
+    def test_java_main_class_statics_travel_with_their_class(self):
+        # Statique de la principale (propre ou héritée de `Base`) : nommée `Solution#util(int)`,
+        # le serveur la cherche dans Solution puis ses mères — par le nom à plat, une
+        # `Aide.util` homonyme y répondait (faux réussi). Celle d'une autre classe reste à plat.
+        source = supervisor.java_stub_source(
+            "Solution", [("int", "util", ["int"]), ("int", "autre", [])],
+            self_statics={("util", ("int",))})
+        self.assertIn('"Solution#util(int)"', source)
+        self.assertIn('"autre()"', source)
 
     def test_java_flattened_static_does_not_duplicate_an_instance_method(self):
         source = supervisor.java_stub_source(
@@ -9368,6 +9383,18 @@ class DirectCrossCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             supervisor.direct_plan("python", "/a", None, "", "")
 
+    def test_go_promotion_ambiguous_with_an_embedded_interface_is_not_relayed(self):
+        # `Moteur` (structure) et `Former` (interface) ont tous deux `Puissance()` : le sélecteur
+        # `(*Voiture).Puissance()` est ambigu en Go, le serveur ne compilait plus.
+        source = ("package main\ntype Former interface {\n\tPuissance() int\n}\n"
+                  "type Moteur struct {\n\tP int\n}\nfunc (m Moteur) Puissance() int { return m.P }\n"
+                  "type Voiture struct {\n\tMoteur\n\tFormer\n\tR int\n}\n"
+                  "func NewVoiture() *Voiture { return &Voiture{} }\n"
+                  "func (v *Voiture) Roues() int { return 4 }\n")
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(source)}
+        self.assertIn("Roues", api["Voiture"])
+        self.assertNotIn("Puissance", api["Voiture"])
+
     def test_merged_go_fields_keep_api_layout_for_an_alias(self):
         api = "package main\ntype Point struct {\n\tX int\n\tY int\n}\n"
         student = ("package main\ntype Base struct{ X, Y int }\ntype Point = Base\n"
@@ -9390,6 +9417,14 @@ class DirectCrossCheckTest(unittest.TestCase):
                    "func (c *Compteur) Ajouter(n int) int { c.hist = append(c.hist, n); return n }\n")
         self.assertNotIn("Compteur", supervisor.go_capture_fields(student))
         self.assertNotIn("Compteur", supervisor.go_merged_capture_fields(api, student))
+        # Corps qui contient `{` (idiome de l'ensemble) : même règle, et refus explicite si le
+        # harnais nomme le type sans constructeur relayé.
+        nested = ("package main\ntype Compteur struct {\n\tTotal int\n\tvus map[int]struct{}\n}\n"
+                  "func (c *Compteur) Ajouter(n int) int { return n }\n")
+        self.assertNotIn("Compteur", supervisor.go_merged_capture_fields(api, nested))
+        with self.assertRaises(supervisor.SubmissionRefused):
+            supervisor.check_go_uncapturable_types(supervisor.blank_code(nested),
+                                                   "c := Compteur{}; return c.Ajouter(1) == 1")
 
 
 class ApiFromStartCodeTest(unittest.TestCase):

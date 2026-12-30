@@ -430,13 +430,14 @@ public class DockerEvaluator {
      * <p>Le budget porte un plancher PROPORTIONNEL (60 % du mur), en plus de la formule
      * stricte. Dériver le budget du seul pire cas THÉORIQUE (compilations au plafond de 90 s)
      * le faisait tomber à 1 s sous le plafond public de 4 min — le pire cas d'un SEUL cas y
-     * dépasse le mur entier (295 s en Java) : le « Tester » du prof ne notait qu'un cas, voire
+     * dépasse le mur entier (485 s en Java, 590 s en Go, Rust et C#, au temps limite par défaut,
+     * depuis les deux tentatives d'API et la contre-vérification directe) : le « Tester » du prof
+     * ne notait qu'un cas, voire
      * aucun quand un canari passait en premier, sur les six langages compilés.
      *
      * <p>Ce plancher ne joue que sur le chemin PUBLIC (mur plafonné à 4 min), où il remplace la
-     * formule stricte : il relâche l'invariant budget + pireCas + marge ≤ mur, y compris là où
-     * la formule stricte restait satisfiable (Go, Rust, C# : 15 s de budget strict avec le
-     * temps limite par défaut ; C/C++ et Java, elle, cédait déjà). Assumé : la conséquence d'un
+     * formule stricte : il relâche l'invariant budget + pireCas + marge ≤ mur (sous le mur
+     * public, la formule stricte n'est satisfiable dans aucun langage compilé). Assumé : la conséquence d'un
      * mur atteint y est un 502 sur le « Tester » du prof, sans tentative supprimée — le chemin
      * interne, lui, garde la formule stricte.
      */

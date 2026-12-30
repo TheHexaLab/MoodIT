@@ -1,8 +1,11 @@
 package com.moodit.execution_service.dto;
 
 /**
- * Raisons d'un cas en échec MONTRÉES À L'ÉTUDIANT (#116), miroir des {@code REASON_*} du
- * superviseur ({@code docker/runners/common/supervisor.py}) et du front ({@code testReasons.ts}).
+ * Raisons d'un cas en échec MONTRÉES À L'ÉTUDIANT (#116). Reprend les {@code REASON_*} du
+ * superviseur ({@code docker/runners/common/supervisor.py}), sauf {@code platform} (job
+ * incomplet, ramené à {@code failed} sur le « Tester », jamais montré), et ajoute
+ * {@code refused} (refus motivé d'execution-service) ; côté front : {@code TestFailureReason}
+ * ({@code QuizView/quizAttempt.ts}) et les libellés de {@code questions/questionLabels.ts}.
  * Des codes fixes : le détail brut d'un échec peut citer le harnais, et les tests sont cachés.
  */
 public final class FailureReason {

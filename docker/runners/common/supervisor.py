@@ -3216,7 +3216,7 @@ def dedupe_signatures(signatures):
 
 
 def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instance=(),
-                     class_statics=None):
+                     class_statics=None, self_statics=frozenset()):
     """Classe-BOUCHON compilée avec le harnais : mêmes signatures, corps = appel RPC.
 
     FONCTION PURE (testée). Le harnais du prof compile contre elle sans rien savoir ; aucune
@@ -3296,9 +3296,16 @@ def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instan
             continue
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
         args = ", ".join("a%d" % i for i in range(len(types)))
+        # Statique de la classe principale, PROPRE OU HÉRITÉE (`self_statics`) : la classe voyage
+        # avec le nom, comme pour une classe secondaire. Par le nom à plat, le serveur cherchait
+        # dans chaque classe soumise sans remonter les mères de la principale, et une `Aide.util`
+        # homonyme répondait à `Solution.util` (hérité de `Base`) — faux réussi possible.
+        target = rpc_name(ident, types)
+        if (ident, tuple(types)) in self_statics:
+            target = "%s#%s" % (class_name, target)
         src_lines += ["    public static %s %s(%s) {" % (ret, ident, params),
                    "        return MooditRpc.%s(\"%s\", new java.lang.Object[]{%s});"
-                   % (JAVA_RPC_FN[JSON_TYPES[ret]], rpc_name(ident, types), args),
+                   % (JAVA_RPC_FN[JSON_TYPES[ret]], target, args),
                    "    }"]
     src_lines.append("}")
     # Classe de PREMIER NIVEAU (`class Rectangle` a cote de Solution) : hors de la coquille, en
@@ -4158,7 +4165,19 @@ def go_object_api(source):
                for t, embedded in go_embedded_types(source).items()}
     hiding = {t: {m[1] for m in by_type[t][1]} for t in by_type}
     merged = inherit_instance_methods(by_type, parents, hiding)
-    ambiguous = go_ambiguous_promotions(hiding, parents)
+    # Ambiguïté comptée sur TOUS les types embarqués, interfaces et types nommés non structures
+    # compris (jamais relayés, mais leurs méthodes promues rendent le sélecteur ambigu : le
+    # serveur ne compilait plus, même quand le harnais n'emploie pas ce nom).
+    embedded_all = go_embedded_types(source)
+    names = dict(hiding)
+    view = go_type_view(source)
+    for typ, body in GO_INTERFACE_BODY.findall(view):
+        names.setdefault(typ, set()).update(re.findall(r"^\s*(\w+)\s*\(", body, re.M))
+    for _, receiver, ident, _, _ in go_methods(source):
+        if receiver not in structs:
+            names.setdefault(receiver, set()).add(ident)
+    ambiguous = go_ambiguous_promotions(
+        names, {t: list(e) for t, e in embedded_all.items() if t in structs})
     for t in by_type:
         by_type[t][1][:] = [m for m in merged[t] if m[1] not in ambiguous.get(t, ())]
     result = [(t, c, m) for t, (c, m) in sorted(by_type.items()) if m and (c or t in field_list)]
@@ -4306,6 +4325,7 @@ GO_CONV = {"int": "int(mooditEntier(%s))", "int64": "mooditEntier(%s)",
 # `type X struct{` jusqu'au bout de la source (temps quadratique). Le resultat est le meme : un
 # corps qui contient `{` (champ `struct{...}` anonyme) etait deja ecarte par go_struct_fields.
 GO_STRUCT_BODY = re.compile(r"^type\s+(\w+)\s+struct\s*\{([^{}]*)\}", re.M | re.S)
+GO_INTERFACE_BODY = re.compile(r"^type\s+(\w+)\s+interface\s*\{([^{}]*)\}", re.M | re.S)
 
 
 # Ligne de champ NOMMÉ : `a int`, `a, b int`, `histo []int`, `ch chan int`. Le type est tout
@@ -4390,7 +4410,9 @@ def go_merged_capture_fields(api_source, student_source):
     # Repli sur l'API SEULEMENT pour un type que le code soumis ne déclare pas en structure : un
     # type qu'il déclare mais que go_capture_fields écarte (champ non transportable + récepteur
     # pointeur) gardait sinon la capture de l'énoncé, et l'objet perdait ses champs à chaque appel.
-    student_structs = {typ for typ, _ in GO_STRUCT_BODY.findall(go_type_view(student_source))}
+    # GO_STRUCT (l'en-tête seul) et non GO_STRUCT_BODY : un corps qui contient `{`
+    # (`vus map[int]struct{}`) échappait au second, et la capture de l'énoncé revenait.
+    student_structs = set(GO_STRUCT.findall(go_type_view(student_source)))
     merged = {typ: fields for typ, fields in go_capture_fields(api_source).items()
               if typ not in student_structs}
     merged.update(go_capture_fields(student_source))
@@ -4448,6 +4470,12 @@ def check_go_uncapturable_types(source, harness):
     `source` est la source BLANCHIE ; le harnais est blanchi ici (un nom en commentaire ou en
     chaîne ne compte pas)."""
     layout = go_struct_layout(source)
+    # Structure au corps ILLISIBLE (champ `vus map[int]struct{}`, `stats struct{ n int }`) :
+    # absente de layout, donc jamais capturée — traitée comme un champ non transportable.
+    view = go_type_view(source)
+    for typ in GO_STRUCT.findall(view):
+        if typ not in layout and typ not in dict(GO_STRUCT_BODY.findall(view)):
+            layout[typ] = ([], ["(corps de structure non lisible)"])
     if not any(omitted for _, omitted in layout.values()):
         return
     code = blank_code(harness or "", backticks=True)
@@ -6412,7 +6440,10 @@ def cpp_object_stub(obj_list):
             fmt = "".join("|" + C_TYPES[t] for t in types)
             args = "".join(", a%d" % i for i in range(len(types)))
             reader = C_READ[ret]
-            body += ["    %s %s(%s) {" % (ret, ident, params),
+            # `const` : le bouchon ne fait que lire sa poignée, et un harnais valide qui appelle
+            # la méthode sur un objet `const` (`const Rect r(2, 3);`, lambda sur `const Rect&`)
+            # ne compilait plus — question juste bloquée à la publication.
+            body += ["    %s %s(%s) const {" % (ret, ident, params),
                       "        char id[40], requete[4096];",
                       "        moodit_identifiant(id);",
                       '        ::snprintf(requete, sizeof requete, "%%s|method|%s.%s|%%d%s", id, __h%s);'
@@ -6466,7 +6497,11 @@ def cpp_object_dispatch(obj_list, scopes=None):
         stacks.append("template <class moodit_K, class... moodit_A>\n"
                       "static moodit_K *moodit_cree(moodit_A... moodit_x) {\n"
                       "    if constexpr (__is_constructible(moodit_K, moodit_A&...)) {\n"
-                      "        return new moodit_K(moodit_x...);\n"
+                      # Sans argument : `new K` (initialisation PAR DÉFAUT, comme `K k;` du
+                      # harnais), pas `new K()` qui mettait les membres à zéro — un membre
+                      # oublié à l'initialisation passait pour juste.
+                      "        if constexpr (sizeof...(moodit_A) == 0) { return new moodit_K; }\n"
+                      "        else { return new moodit_K(moodit_x...); }\n"
                       "    } else {\n"
                       "        return 0;\n"
                       "    }\n"
@@ -6594,7 +6629,12 @@ def c_probe_source(names, cpp=False):
     aucun de ces en-tetes ne declare deja ce nom (fonction, surcharge C++ ou mot-cle), et le
     #ifdef attrape les macros (`isnan`, `true` en C), qu'une variable ne heurterait pas."""
     includes = "".join(l + "\n" for l in C_RUNTIME.splitlines() if l.startswith("#include"))
-    checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n" % (n, n) for n in names)
+    # `struct N { … };` en plus de `int N;` : en C++, une variable peut masquer une classe de
+    # même portée, donc `int timeval;` passait alors que l'en-tête définit `struct timeval` — le
+    # bouchon `class timeval` du noteur ne compilait plus (« Le harnais ne compile pas » au lieu
+    # du refus qui nomme la classe). La redéfinition d'une structure existante, elle, échoue.
+    checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n"
+                     "struct %s { int moodit_x; };\n" % (n, n, n) for n in names)
     return c_grader_header(cpp) + includes + checks
 
 
@@ -9377,6 +9417,10 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # remontant les classes mères de `D` (JAVA_SERVER_TEMPLATE).
     own_statics = {name: java_signatures(block) for name, block in blocks.items()}
     all_statics = java_inherited_statics(own_statics, superclasses)
+    # Statiques de la PRINCIPALE, héritées comprises, en tête : leur signature (type de retour)
+    # est celle que Java résout pour `Solution.util(3)`, pas celle d'une `Aide.util` homonyme.
+    main_statics = all_statics.get(klass, ())
+    method_list = dedupe_signatures(list(main_statics) + method_list)
     for source_name, block in blocks.items():
         ctors, instance = apis[source_name][0], inherited[source_name]
         if not (ctors or instance):
@@ -9424,7 +9468,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                                   own_ctors, own_instance,
                                   {name: statics for name, statics in class_statics.items()
                                    if name in {o[0] for o in obj_list}
-                                   or name in {o[0] for o in java_grader_objects(shells, harness)}}))
+                                   or name in {o[0] for o in java_grader_objects(shells, harness)}},
+                                  self_statics={(ident, tuple(types))
+                                                for _, ident, types in main_statics}))
     write_private(os.path.join(grader_src, "MooditGrader.java"),
                  java_grader_source(harness, TOKENS.get(case_index) or ""))
     code, expired = run_proc(["javac", "-encoding", "UTF-8", "-d", grader_classes,
