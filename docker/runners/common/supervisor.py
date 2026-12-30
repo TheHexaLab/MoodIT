@@ -7489,6 +7489,12 @@ def rust_top_level(pattern, source):
     src_text = source or ""
     depths = code_depths(src_text)
     rooted = rust_root_names(src_text)
+    # Nom remonté mais déclaré en structure dans PLUSIEURS modules (`a::Point`, `b::Point`) : le
+    # `use` n'en remonte qu'un, et les retenir tous fusionnait leurs champs et méthodes en un
+    # bouchon que rustc refusait. Ambigu, donc non relayé (comme un nom non remonté).
+    nested = collections.Counter(m.group(1) for m in RUST_STRUCT.finditer(src_text)
+                                 if depths[m.start(1)] != 0)
+    rooted -= {name for name, count in nested.items() if count > 1}
     return [m for m in pattern.finditer(src_text)
             if depths[m.start(1)] == 0 or m.group(1) in rooted]
 
@@ -9550,6 +9556,15 @@ def csharp_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, stu
     check_relayed_params(method_list, extra=relayed, extra_entries=entries)
     harness = harness_rpc_body(case_dir) or ""
     klass = cs_student_class(extraction, harness)
+    # Classe de l'énoncé soumise en `struct` (ou l'inverse) : le bouchon est toujours une classe
+    # et le serveur modifie la structure emballée en place, donc `var b = a;` partageait l'objet
+    # — une réponse fausse (valeur au lieu de référence) réussissait. API différente : à revoir.
+    if (klass and extraction != student_extraction
+            and (klass in _cs_struct_names(extraction))
+            != (klass in _cs_struct_names(student_extraction))):
+        return None, api_mismatch_message(
+            "« %s » est une classe dans l'énoncé et une structure dans le code soumis (ou "
+            "l'inverse) : sémantique de référence différente" % klass)
     ctors, instance = cs_object_api(extraction, klass)
     # Statiques de la classe PRINCIPALE d'abord (cf. cs_class_signatures) : même ordre que la
     # recherche du serveur (MooditCibles.TOUTES). Même ensemble de signatures, donc rien ne

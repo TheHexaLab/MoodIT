@@ -2924,6 +2924,23 @@ class CoverageRound59Test(unittest.TestCase):
             self.assertNotIn("where", supervisor._cs_direct_members(src, static))
         self.assertIn("Outil", supervisor._cs_direct_members(src, True))
 
+    def test_csharp_class_submitted_as_struct_goes_to_review(self):
+        # Le bouchon est une classe et le serveur modifie la structure emballée en place : une
+        # `struct` soumise pour une classe de l'énoncé réussissait un test de partage de
+        # référence. Natures différentes → API différente, à revoir.
+        api = ("public class Compte { public Compte(int s) {} public int Depose(int m) { return 0; }"
+               " public int Solde() { return 0; } }")
+        student = ("public struct Compte { int s; public Compte(int s) { this.s = s; }"
+                   " public int Depose(int m) { s += m; return s; } public int Solde() { return s; } }")
+        harness = "var a = new Compte(0); var b = a; b.Depose(5); return a.Solde() == 5;"
+        with unittest.mock.patch.object(supervisor, "harness_rpc_body", lambda d: harness):
+            outcome, message = supervisor.csharp_rpc_attempt(
+                "/inexistant", {}, 5, 0, student, supervisor.blank_code(student),
+                supervisor.blank_code(api))
+        self.assertIsNone(outcome)
+        self.assertTrue(supervisor.needs_review(message))
+        self.assertIn("structure", message)
+
     def test_csharp_struct_stub_documents_reference_semantics(self):
         stub = supervisor.cs_grader_source([], "return true;", "N", "Point", [[]], [])
         self.assertIn("sémantique de\n    // RÉFÉRENCE", stub)
@@ -6948,6 +6965,14 @@ class Review246eTest(unittest.TestCase):
             self.assertEqual(sorted(t for t, _, _ in supervisor.rust_object_api(rooted)),
                              ["Carre", "Point"], use)
             self.assertEqual(sorted(supervisor.rust_struct_fields(rooted)), ["Carre", "Point"])
+        # Deux `Point` dans deux modules, un seul remonté : ambigu, non relayé (la fusion de
+        # leurs champs et méthodes faisait refuser le serveur par rustc).
+        twice = ("mod a {\n    pub struct Point { pub x: i32 }\n    impl Point {\n"
+                 "        pub fn new(x: i32) -> Self { Point { x } }\n"
+                 "        pub fn gx(&self) -> i32 { self.x }\n    }\n}\n"
+                 "mod b {\n    pub struct Point { pub y: f64 }\n    impl Point {\n"
+                 "        pub fn hy(&self) -> f64 { self.y }\n    }\n}\npub use a::Point;\n")
+        self.assertEqual([], [t for t, _, _ in supervisor.rust_object_api(twice)])
         self.assertEqual(supervisor.rust_root_names("use std::io::Write;\nmod m { use a::B; }\n"
                                                     "use x::{Y, Z as W};\n"), {"Write", "Y"})
 
@@ -8975,7 +9000,11 @@ class DirectCrossCheckTest(unittest.TestCase):
         def runner(case_dir, env, timeout_s, case_index):
             return supervisor.CaseOutcome(False, "Le harnais a renvoyé faux", ran=True), None
 
-        with unittest.mock.patch.object(supervisor, "cross_check", fake_cross_check), \
+        with tempfile.TemporaryDirectory() as box, \
+                unittest.mock.patch.object(supervisor, "BOX", box), \
+                unittest.mock.patch.object(supervisor, "base_env",
+                                           lambda case_dir: {"HOME": box, "TMPDIR": box}), \
+                unittest.mock.patch.object(supervisor, "cross_check", fake_cross_check), \
                 unittest.mock.patch.dict(supervisor.RUNNERS, {"essai": runner}):
             supervisor.execute_case("essai", {"index": 3, "canary": "fail"}, 5)
             supervisor.execute_case("essai", {"index": 4}, 5)
