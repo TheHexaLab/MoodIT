@@ -1856,6 +1856,12 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         api = {t: [m[1] for m in methods] for t, _, methods in supervisor.rust_object_api(helper)}
         self.assertIn("somme", api["Point"])
         self.assertNotIn("carre_x", api["Point"])
+        # `pub(super)` dans un module de PREMIER niveau : visible de la racine, donc relayé.
+        sup = source.replace("{ x: i32, y: i32 }", "{ pub(super) x: i32, pub(super) y: i32 }") \
+                    .replace("pub fn", "pub(super) fn")
+        self.assertEqual([("x", "i32"), ("y", "i32")], supervisor.rust_struct_fields(sup)["Point"])
+        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.rust_object_api(sup)}
+        self.assertIn("somme", api.get("Point", []))
 
     def test_rust_grader_reads_returns_strictly(self):
         # `unwrap_or_default` lisait `"faux"` (méthode soumise qui rend String au lieu de l'i32
@@ -7071,6 +7077,19 @@ class Review246eTest(unittest.TestCase):
         # Mid redéclare f et u en public : D les hérite ; g, privée dans Base, non.
         self.assertEqual({g}, supervisor.java_hidden_privates("D", declared, privates, supers))
         self.assertEqual({f, u, g}, supervisor.java_hidden_privates("Mid", declared, privates, supers))
+
+    def test_java_hidden_inherited_member_of_the_other_form_is_dropped(self):
+        f = ("f", ("int",))
+        # Base : statique privée f(int) ; D : méthode d'instance f(int).
+        statics, instance = supervisor.java_drop_hidden_inherited(
+            [], [("int", "f", ["int"])], [("int", "f", ["int"])], [("int", "f", ["int"])], {f})
+        self.assertEqual([], statics)
+        self.assertEqual([("int", "f", ["int"])], instance)
+        # Inverse : Base méthode d'instance privée, D statique.
+        statics, instance = supervisor.java_drop_hidden_inherited(
+            [("int", "f", ["int"])], [], [("int", "f", ["int"])], [("int", "f", ["int"])], {f})
+        self.assertEqual([("int", "f", ["int"])], statics)
+        self.assertEqual([], instance)
 
     def test_go_embedded_type_on_one_line_with_a_semicolon(self):
         source = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"

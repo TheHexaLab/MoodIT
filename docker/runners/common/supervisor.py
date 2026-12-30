@@ -3088,6 +3088,20 @@ def java_hidden_privates(name, declared, privates, superclasses):
     return hidden
 
 
+def java_drop_hidden_inherited(own_statics, own_instance, statics, instance, hidden):
+    """(statiques, méthodes d'instance) d'une classe sans les membres HÉRITÉS qu'elle ne reçoit
+    pas (`hidden`, cf. java_hidden_privates). FONCTION PURE (testée).
+
+    Le propre et l'hérité sont distingués par FORME : la clé d'une statique propre ne protège
+    pas une méthode d'instance héritée de même clé (et inversement). Les confondre gardait la
+    statique privée `Base.f(int)` à côté de la méthode d'instance `D.f(int)` — deux membres
+    identiques dans le bouchon, « already defined », 0 sur une réponse juste."""
+    key = lambda m: (m[1], tuple(m[2]))
+    own_s, own_i = {key(m) for m in own_statics}, {key(m) for m in own_instance}
+    return ([m for m in statics if key(m) in own_s or key(m) not in hidden],
+            [m for m in instance if key(m) in own_i or key(m) not in hidden])
+
+
 def java_signatures(javap_output):
     """Méthodes STATIQUES du code étudiant → [(retour, nom, [types])], visibilité indifférente.
 
@@ -7319,9 +7333,12 @@ def _rust_impl_entries(source):
         # fonctions `pub` / `pub(crate)` — une aide privée (`fn carre_x(&self)`) relayée faisait
         # refuser tout le serveur (E0624). Celles d'un `impl Trait` suivent la visibilité du
         # trait (cf. _rust_trait_resolutions).
+        # `pub(super)` / `pub(in crate)` ne valent que dans un module de PREMIER niveau
+        # (profondeur 1) : ils y remontent à la racine, que voit `moodit_srv`.
         if depths[impl.start("kw")] != 0 and not impl.group("trait"):
-            hits = [h for h in hits if re.search(r"\bpub(?:\(crate\))?\s+(?:(?:const|unsafe)\s+){0,2}fn\b",
-                                                 h.group(0))]
+            visible = RUST_ROOT_VISIBLE if depths[impl.start("kw")] == 1 else RUST_CRATE_VISIBLE
+            hits = [h for h in hits
+                    if re.search(visible + r"\s+(?:(?:const|unsafe)\s+){0,2}fn\b", h.group(0))]
         functions = [(h.group(1), h.group(2), h.group(3)) for h in hits]
         declared = {f[0] for f in functions}
         added = [f for f in defaults.get(_rust_trait_name(impl.group("trait")), [])
@@ -7338,6 +7355,12 @@ def _rust_impl_entries(source):
         blocks.append((impl.group("type"), trait, functions, relayable))
     return blocks
 
+
+# Visibilités qui laissent `mod moodit_srv` (enfant de la racine) voir un élément de module :
+# `pub` et `pub(crate)` partout ; `pub(super)` et `pub(in crate)` seulement depuis un module de
+# premier niveau, d'où ils remontent à la racine.
+RUST_CRATE_VISIBLE = r"\bpub(?:\(\s*crate\s*\))?"
+RUST_ROOT_VISIBLE = r"\bpub(?:\(\s*(?:crate|super|in\s+crate)\s*\))?"
 
 MAX_RUST_MODULE_DEPTH = 32
 
@@ -7706,7 +7729,9 @@ def rust_struct_fields(source):
                 entries = None
                 break
             ident, type_ = (m.strip() for m in bare_line.split(":", 1))
-            if nested and not re.match(r"pub(\(crate\))?\s", ident):
+            if nested and not re.match(
+                    (RUST_ROOT_VISIBLE if depths[match.start(1)] == 1 else RUST_CRATE_VISIBLE)
+                    + r"\s", ident):
                 entries = None
                 break
             # `pub largeur: i32` (et `pub(crate) ...`) : la visibilite ne fait pas partie du nom —
@@ -9549,11 +9574,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         hidden = java_hidden_privates(name, declared, privates, superclasses)
         if not hidden:
             continue
-        own_keys = ({(m[1], tuple(m[2])) for m in own_statics[name]}
-                    | {(m[1], tuple(m[2])) for m in apis[name][1]})
-        keep = lambda m: (m[1], tuple(m[2])) in own_keys or (m[1], tuple(m[2])) not in hidden
-        all_statics[name] = [m for m in all_statics[name] if keep(m)]
-        inherited[name] = [m for m in inherited[name] if keep(m)]
+        all_statics[name], inherited[name] = java_drop_hidden_inherited(
+            own_statics[name], apis[name][1], all_statics[name], inherited[name], hidden)
     # Statiques de la PRINCIPALE, héritées comprises, en tête : leur signature (type de retour)
     # est celle que Java résout pour `Solution.util(3)`, pas celle d'une `Aide.util` homonyme.
     main_statics = all_statics.get(klass, ())
