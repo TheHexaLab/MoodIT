@@ -3017,13 +3017,14 @@ def java_inherited_statics(own_statics, superclasses):
 def java_equality_classes(blocks, superclasses):
     """Classes soumises dont `equals(Object)` n'est pas celui d'Object : déclaré (non privé) par
     elles ou par une classe mère soumise — un `record` compris, dont javap liste l'`equals`
-    généré. FONCTION PURE (testée).
+    généré. FONCTION PURE (testée). Une SURCHARGE `equals(Point)` compte aussi : entre deux
+    `Point`, Java la choisit en direct, alors que le bouchon prend l'`equals` d'Object.
 
     Leur bouchon (une poignée) hérite de l'`equals` d'Object, qui compare deux POIGNÉES : un
     harnais `!a.equals(b)` réussissait pour toute soumission (faux « réussi », jamais
     contre-vérifié). Une telle classe fait contre-vérifier les réussites (ExitState.verify_pass)."""
     declares = {name for name, block in blocks.items()
-                if any(re.search(r"\bboolean\s+equals\(java\.lang\.Object\)", line)
+                if any(re.search(r"\bboolean\s+equals\([^,()]+\)", line)
                        and not re.search(r"\b(private|static)\b", line)
                        for line in (block or "").splitlines())}
     result = set()
@@ -4742,7 +4743,7 @@ def go_compares_handles(grader_objects, field_list, harness):
     compare (`==`, `!=`, reflect.DeepEqual) : ses réussites sont contre-vérifiées. PURE (testée).
     Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
     return (any(typ not in (field_list or {}) for typ, _, _ in grader_objects)
-            and bool(re.search(r"==|!=|\bDeepEqual\b", blank_code(harness or ""))))
+            and bool(re.search(r"==|!=|\bDeepEqual\b", blank_code(harness or "", backticks=True))))
 
 
 def go_object_dispatch(obj_list, field_list=None):
@@ -8402,9 +8403,10 @@ CS_READ = {"int": "int.Parse(v)", "long": "long.Parse(v)",
 # `operator ==` / `!=`. Le bouchon est une classe à poignée, et son égalité héritée d'object
 # comparait deux POIGNÉES — `!a.Equals(b)` réussissait pour toute soumission (faux « réussi »,
 # jamais contre-vérifié) : les réussites sont alors contre-vérifiées (ExitState.verify_pass).
-# Code passé par cs_canonical_types (`System.Object` → `object`).
-CS_VALUE_EQUALITY = re.compile(
-    r"\boverride\s+bool\s+Equals\s*\(\s*object\s*\??\s+\w+\s*\)|\boperator\s*(?:==|!=)")
+# TOUTE méthode `bool Equals(…)` compte, quels que soient ses modificateurs et son paramètre
+# (`Object`, `System.Object`, `IEquatable<Point>` → `Equals(Point o)`) : large exprès, le prix
+# d'un faux positif n'est qu'une exécution directe.
+CS_VALUE_EQUALITY = re.compile(r"\bbool\s+Equals\s*\(|\boperator\s*(?:==|!=)")
 
 
 def cs_object_stub(klass, ctors, method_list):
@@ -10664,6 +10666,17 @@ DIRECT_NO_BUILD = ("Contre-vérification impossible : le chemin du noteur a tour
                    "soumis ne compile pas avec le harnais appelé directement")
 DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis ne compile pas seul, "
                           "mais compile avec le harnais appelé directement")
+# Réussite du noteur CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont la
+# sémantique de valeur compte) que le chemin direct n'accorde pas. Le code soumis compile et le
+# harnais a tourné : ni une API absente, ni un échec — à trancher par l'enseignant.
+DIRECT_PASS_DISAGREES = ("Contre-vérification en désaccord : le noteur, qui manipule les objets "
+                         "par poignée (copie partagée, égalité comparée sur les poignées), a "
+                         "réussi ce cas, mais appelé directement le harnais rend faux — à "
+                         "vérifier par l'enseignant")
+DIRECT_PASS_UNCONFIRMED = ("Contre-vérification inachevée : le noteur, qui manipule les objets par "
+                           "poignée, a réussi ce cas, mais le harnais appelé directement n'a pas "
+                           "rendu de verdict (compilation, arrêt, plantage ou délai) — à "
+                           "vérifier par l'enseignant")
 DIRECT_MARK = "MOODIT_DIRECT:"
 DIRECT_PASS, DIRECT_FAIL, DIRECT_NOBUILD = "reussi", "echec", "non_compile"
 DIRECT_UNFINISHED = "inacheve"
@@ -11253,9 +11266,7 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         verdict, _ = direct()
         if verdict == DIRECT_PASS:
             return outcome, compile_error
-        return None, api_mismatch_message(
-            "le noteur, qui manipule les objets par poignée (copie partagée, égalité comparée "
-            "sur les poignées), a réussi là où l'appel direct ne réussit pas")
+        return None, (DIRECT_PASS_DISAGREES if verdict == DIRECT_FAIL else DIRECT_PASS_UNCONFIRMED)
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error

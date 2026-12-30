@@ -7110,9 +7110,11 @@ class Review246eTest(unittest.TestCase):
                      "  public final boolean equals(java.lang.Object);\n}",
             "Compte": "class Compte {\n  private boolean equals(java.lang.Object);\n"
                       "  public static boolean equals(java.lang.Object);\n}",
+            "Surcharge": "class Surcharge {\n  public boolean equals(Surcharge);\n}",
+            "Deux": "class Deux {\n  public boolean equals(Deux, int);\n}",
         }
         supers = {"Reduite": "Fraction"}
-        self.assertEqual({"Fraction", "Reduite", "Point"},
+        self.assertEqual({"Fraction", "Reduite", "Point", "Surcharge"},
                          supervisor.java_equality_classes(blocks, supers))
 
     def test_csharp_value_equality_is_detected(self):
@@ -7120,6 +7122,10 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(found("public override bool Equals(object o) { return true; }"))
         self.assertTrue(found("public override bool Equals(object? o) => true;"))
         self.assertTrue(found("public static bool operator ==(F a, F b) => true;"))
+        self.assertTrue(found("public override bool Equals(Object o) { return true; }"))
+        self.assertTrue(found("public override bool Equals(System.Object o) { return true; }"))
+        self.assertTrue(found("public sealed override bool Equals([AllowNull] object o) => true;"))
+        self.assertTrue(found("public bool Equals(Point o) { return true; }"))
         self.assertFalse(found("public bool Egal(int x) { return x == 1; }"))
 
     def test_go_handle_comparison_flags_cross_checking(self):
@@ -7129,6 +7135,8 @@ class Review246eTest(unittest.TestCase):
         self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
         # Type CAPTURÉ (champs recopiés) : comparé par valeur des deux côtés, pas de drapeau.
         self.assertFalse(supervisor.go_compares_handles(objects, {"Pile": [("n", "int")]}, "a != b"))
+        # Chaîne BRUTE qui contient un guillemet : la comparaison qui suit compte toujours.
+        self.assertTrue(supervisor.go_compares_handles(objects, {}, 'q := `"`\nreturn a != b'))
         # Comparaison dans une chaîne ou un commentaire : ignorée.
         self.assertFalse(supervisor.go_compares_handles(objects, {}, 'fmt.Println("a != b") // ==\nreturn true'))
 
@@ -9444,8 +9452,17 @@ class DirectCrossCheckTest(unittest.TestCase):
         (out, err), calls = self.run_cross(passed, None, (supervisor.DIRECT_FAIL, None),
                                            language="csharp", state=state)
         self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_PASS_DISAGREES, err)
         self.assertTrue(supervisor.needs_review(err))
         self.assertEqual([False], calls)
+        # Direct SANS verdict : message distinct, jamais celui d'une API absente.
+        state = supervisor.ExitState(0)
+        state.verify_pass = True
+        (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_UNFINISHED, None),
+                                       language="csharp", state=state)
+        self.assertIsNone(out)
+        self.assertEqual(supervisor.DIRECT_PASS_UNCONFIRMED, err)
+        self.assertTrue(supervisor.needs_review(err))
         state = supervisor.ExitState(0)
         state.verify_pass = True
         (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_PASS, None),
