@@ -3287,6 +3287,43 @@ def java_api_model(javap, klass, harness):
         merged_cache[src] = result
         return result
 
+    def ancestor_decls(src, depth=0):
+        """(signature effacée DÉCLARÉE, types substitués dans `src`) des méthodes d'instance non
+        privées des ancêtres du code soumis : javac compare l'effacement de la DÉCLARATION
+        (`k(T)` de `Base<T>` s'efface en `k(Object)`, même si `merged` le voit `k(Integer)`)."""
+        out = []
+        if depth > MAX_ANCESTORS:
+            return out
+        for parent, clause in parent_links(src):
+            mapping = java_parent_mapping(headers[parent], clause)
+            statics_p = {(m[1], tuple(m[2])) for m in own_statics[parent]}
+            for key, erased in erased_keys[parent].items():
+                if key not in privates[parent] and key not in statics_p:
+                    out.append((erased, [java_substitute(t, mapping) for t in key[1]]))
+            for erased, types in ancestor_decls(parent, depth + 1):
+                out.append((erased, [java_substitute(t, mapping) for t in types]))
+        return out
+
+    # Pont de VISIBILITÉ (`public class Solution extends Base<Integer>`, Base non publique) :
+    # javac émet `public int k(java.lang.Object)` dans Solution, que javap affiche — recopié au
+    # bouchon, il heurtait `k(T)` hérité (« name clash »), le noteur ne compilait pas. Retiré :
+    # une méthode propre aux paramètres DÉJÀ effacés, de l'effacement d'une méthode d'ancêtre
+    # dont les types substitués diffèrent (une vraie redéfinition `k(Object)` de `Base<Object>`
+    # a les mêmes types, et reste).
+    for src in entries:
+        anc = ancestor_decls(src)
+        if not anc:
+            continue
+        kept = []
+        for m in apis[src][1]:
+            key = (m[1], tuple(m[2]))
+            e = erased_keys[src].get(key)
+            if (e is not None and key not in privates[src] and list(key[1]) == list(e[1])
+                    and any(e == ae and list(key[1]) != at for ae, at in anc)):
+                continue
+            kept.append(m)
+        apis[src] = (apis[src][0], kept)
+
     # Membres PRIVÉS d'une mère qu'une fille bouchonnée redéclare (sous une autre forme ou un
     # autre retour) : non hérités en Java, mais un bouchon public serait hérité par celui de la
     # fille — « cannot override », « static method cannot hide ». Retirés du bouchon de la mère.
@@ -3312,6 +3349,7 @@ def java_api_model(javap, klass, harness):
     declared_erased = {src: set(erased_keys[src].values())
                        | {java_erased_signature(m, java_type_vars(headers[src]["tparams"]))
                           for m in merged(src)}
+                       | {ae for ae, _t in ancestor_decls(src)}
                        for src in entries}
     blocked = {src: {k for k in privates[src]
                      if any(erased_keys[src][k] in declared_erased[d] for d in descendants[src])}
@@ -3399,14 +3437,24 @@ def java_api_model(javap, klass, harness):
     # `B.<U>k(U)`, ou `k(Boite<String>)` et `k(Boite<Integer>)`, ont le même effacement — deux
     # bouchons dans la même classe, « name clash », le noteur ne compilait plus. Une statique
     # écartée reste appelable par le bouchon de sa propre classe.
+    # Une statique d'une AUTRE classe dont le NOM est déjà celui d'une méthode de la principale
+    # (statique propre ou héritée, méthode d'instance visible) n'est pas aplatie : surcharge plus
+    # précise (`A.k(String)` à côté de `Solution.k(Object)`), javac la choisissait pour
+    # `Solution.k("b")` et le serveur exécutait celle de A — un code faux RÉUSSISSAIT. Elle
+    # reste appelable par le bouchon de sa classe (`A.k`).
+    main_names = {m[1] for m in main_statics} | (
+        {m[1] for m in merged(klass)} if klass in entries else set())
     flat, seen_erased = [], set()
-    for m in dedupe_signatures(list(main_statics) + [m for src in emitted for m in own_statics[src]]):
+    for k, m in enumerate(dedupe_signatures(
+            list(main_statics) + [m for src in emitted for m in own_statics[src]])):
         e = java_erased_signature(m)
-        if e not in seen_erased:
-            seen_erased.add(e)
-            flat.append(m)
+        if e in seen_erased or (m not in main_statics and m[1] in main_names):
+            continue
+        seen_erased.add(e)
+        flat.append(m)
     main_visible = ({java_erased_signature(m, java_type_vars(headers[klass]["tparams"]))
-                     for m in merged(klass)} if klass in entries else set())
+                     for m in merged(klass)} | {ae for ae, _t in ancestor_decls(klass)}
+                    if klass in entries else set())
     method_list = [m for m in flat if java_erased_signature(m) not in main_visible
                    and (m[1], tuple(m[2])) not in JAVA_OBJECT_KEYS]
     stubbed = [headers[src]["binary"] for src in emitted]
@@ -9935,10 +9983,21 @@ class CppModel:
             if not isinstance(f, dict) or not self.entry_ok(f, 0, False) \
                     or not cpp_names_ok(f.setdefault("ns", [])):
                 continue
-            key = (tuple(f["ns"]), f["name"], repr([p[0] for p in f["params"]]), repr(f["tparams"]))
+            # Paramètres de template SANS leurs noms ni leurs défauts : `template <class T, class
+            # U = int> T id(T);` puis `template <class T, class U> T id(T a) {…}` (le défaut
+            # n'est écrit qu'une fois) ou des noms différents étaient deux entrées, jugées
+            # ambiguës — plus aucun bouchon, le noteur ne compilait pas. Défauts fusionnés.
+            key = (tuple(f["ns"]), f["name"], repr([p[0] for p in f["params"]]),
+                   repr([(p[0], p[2] if p[0] == "value" else None) for p in f["tparams"]]))
             if key in seen:
                 g = seen[key]
                 g["params"] = [[a[0], a[1] or b[1]] for a, b in zip(g["params"], f["params"])]
+                for a, b in zip(g["tparams"], f["tparams"]):
+                    while len(a) < len(b):
+                        a.append(None)
+                    for i in (3, 4):
+                        if i < len(b) and a[i] is None:
+                            a[i] = b[i]
                 continue
             seen[key] = f
             funcs.append(f)
@@ -10086,12 +10145,17 @@ class CppModel:
                           and (self.ref_ok(d, 0, k) if member else self.ref_ok(d, k, 0)))
                 if not ok:
                     p[3] = None
+            # Défaut écrit mais non représentable : OPAQUE au bouchon (cpp_relay_template_head),
+            # il compte comme présent.
             missing = False
             for p in reversed(tps):
-                if len(p) > 3 and p[3] is None:
+                opaque = len(p) > 4 and p[4] is True and p[3] is None
+                if len(p) > 3 and p[3] is None and not opaque:
                     missing = True
                 elif len(p) > 3 and missing:
                     p[3] = None
+                    if len(p) > 4:
+                        p[4] = False
         if e.get("conversion"):
             # Nom RECONSTRUIT d'après le type rendu (cpp_conversion_name), jamais recopié.
             if not member or nm or not self.ref_ok(e.get("ret"), ntparams, 0) or e.get("ret") == "void":
@@ -10520,6 +10584,9 @@ template <class T> struct Nom<T *> { static std::string de() { return "ptr(" + N
 // Chaîne C : nom propre (le serveur n'en sert pas d'instanciation : sans aiguillage, contre-vérifié)
 // — sinon `Nom<const char>` cherchait un moodit_nom et le noteur ne compilait pas.
 MOODIT_NOM(const char *, "cstr")
+// Défaut opaque d'un paramètre de template (cpp_relay_template_head) : nommé, jamais servi.
+struct DefautOpaque {};
+MOODIT_NOM(DefautOpaque, "?opaque")
 // Tableau (`const T &` lié à un littéral : T = char[2]) : idem, nommé sans aiguillage.
 template <class U, unsigned long N> struct Nom<U[N]> { static std::string de() { return "tab(" + Nom<std::remove_cv_t<U>>::de() + ")"; } };
 template <class U> struct Champ;
@@ -11116,8 +11183,35 @@ def cpp_relay_template_head(tparams, model=None):
         part = ("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
         if model is not None and len(p) > 3 and p[3] is not None:
             part += " = " + cpp_spell(model, p[3], [q[1] for q in tparams[:k]])
+        elif model is not None and len(p) > 4 and p[4] is True:
+            # Défaut NON représentable (`class C = std::less<T>`, `int N = sizeof(T)`) : opaque,
+            # le harnais compile ; son nom au fil n'a pas d'aiguillage au serveur (relecture,
+            # chemin direct). Valeur : la plus improbable du type (jamais `bool`, 2 valeurs).
+            if p[0] == "type":
+                part += " = ::moodit::DefautOpaque"
+            elif cpp_opaque_value(p) is not None:
+                v = cpp_opaque_value(p)
+                part += " = " + ("(%s) (%dLL - 1)" % (p[2], v + 1) if v < 0 else "(%s) %dULL" % (p[2], v))
         parts.append(part)
     return "template <" + ", ".join(parts) + "> "
+
+
+def cpp_opaque_value(p):
+    """Valeur du défaut OPAQUE d'un paramètre de template valeur (écrit mais non représentable,
+    cpp_relay_template_head) : la plus improbable du type, None pour `bool` ou sans défaut
+    opaque. La découverte la lit sur le noteur : une instanciation qui la porte n'est JAMAIS
+    servie (cpp_instantiations) — le serveur appellerait le code soumis avec un autre `N` que le
+    vrai défaut. PURE."""
+    if not (p[0] == "value" and len(p) > 4 and p[4] is True and p[3] is None and p[2] != "bool"):
+        return None
+    bits, signed = CPP_VALUE_BITS.get(p[2], (64, True))
+    return -(1 << (bits - 1)) if signed else (1 << bits) - 1
+
+
+def cpp_opaque_hit(tparams, refs):
+    """Une instanciation porte-t-elle un défaut opaque (cpp_opaque_value) ? PURE."""
+    return any(cpp_opaque_value(p) is not None and r == ["v", cpp_opaque_value(p)]
+               for p, r in zip(tparams, refs))
 
 
 def cpp_relay_requires(tparams):
@@ -12219,6 +12313,8 @@ def cpp_instantiations(model, found):
                         and len(mm["tparams"]) == len(refs0)
                         and cpp_args_fit(mm, refs0)):
                     refs = cpp_norm_args(mm["tparams"], refs0)
+                    if cpp_opaque_hit(mm["tparams"], refs):
+                        continue
                     if ((usr, mm["id"]), refs) not in finsts:
                         finsts.append(((usr, mm["id"]), refs))
                     for x in list(cpp_walk_t(cpp_subst(mm["ret"], refs))) + [
@@ -12227,7 +12323,8 @@ def cpp_instantiations(model, found):
                             insts.append(x)
         for f in model.functions:
             refs = cpp_norm_args(f["tparams"], refs0)
-            if f["tparams"] and "::".join(f["ns"] + [f["name"]]) == qual and len(f["tparams"]) == len(refs):
+            if f["tparams"] and "::".join(f["ns"] + [f["name"]]) == qual and len(f["tparams"]) == len(refs) \
+                    and not cpp_opaque_hit(f["tparams"], refs):
                 finsts.append((f["id"], refs))
                 for x in list(cpp_walk_t(cpp_subst(f["ret"], refs))) + [y for p in f["params"] for y in cpp_walk_t(cpp_subst(p[0], refs))]:
                     if model.types[x[1]]["tparams"]:

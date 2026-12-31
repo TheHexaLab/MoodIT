@@ -2105,6 +2105,15 @@ func Appel(cle string, args []any, res []any) {
 	for _, a := range args {
 		e.valeur(reflect.ValueOf(a).Elem())
 	}
+	// Tout nœud CONNU, même hors des arguments : le harnais a pu écrire dans un objet que le
+	// code soumis garde ailleurs (registre `var comptes []*Compte`, pointeur vers une globale,
+	// vue d'une tranche) — sans cela, `c.Solde = 50; Total()` voyait 0 au serveur et une
+	// réponse juste échouait. Seuls les nœuds changés depuis leur instantané partent.
+	for id, n := range noeuds {
+		if n != nil {
+			e.visite(id)
+		}
+	}
 	e.vide()
 	if e.err != "" {
 		panic("valeur non transmissible au code soumis : " + e.err)

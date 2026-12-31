@@ -7506,10 +7506,35 @@ class JavaOopProxyTest(unittest.TestCase):
         for k, (body, harness) in enumerate(cases):
             with self.subTest(case=k):
                 inst = "    int k(Object o) { return 0; }\n" if k == 2 else ""
-                student = ("public class Solution {\n    static int f(int x) { return x; }\n" + inst
-                           + "    public static void main(String[] a) {}\n}\n" + body)
-                verdict, err = self._pair(student, harness)
+                verdict, err = self._pair(
+                    "public class Solution {\n    static int f(int x) { return x; }\n" + inst
+                    + "    public static void main(String[] a) {}\n}\n" + body, harness)
                 self.assertEqual("PASS", verdict, err)
+        # La BONNE méthode est appelée : une statique plus précise d'une autre classe
+        # (`A.k(String)`) n'est pas aplatie dans la principale — sans quoi un `Solution.k`
+        # faux réussissait par `A.k` ; élargissement (`Aide.k(int)` contre `Solution.k(long)`).
+        # Effacement DÉCLARÉ de l'ancêtre (`Base<T>.k(T)` contre `A.k(Object)`) et pont de
+        # visibilité (`public class Solution extends Base<Integer>`, Base non publique).
+        exact = [
+            ("public class Solution { static int k(Object o) { return %s; }\n"
+             "    public static void main(String[] a) {} }\nclass A { static int k(String s) { return 3; } }\n",
+             "return Solution.k(\"b\") == 3 && A.k(\"b\") == 3;"),
+            ("public class Solution { int k(Object o) { return %s; }\n"
+             "    public static void main(String[] a) {} }\nclass A { static int k(String s) { return 3; } }\n",
+             "return new Solution().k(\"b\") == 3;"),
+            ("public class Solution { static long k(long x) { return %s; }\n"
+             "    public static void main(String[] a) {} }\nclass Aide { static int k(int x) { return 3; } }\n",
+             "return Solution.k(3) == 3;"),
+            ("public class Solution extends Base<Integer> { int f() { return %s; }\n"
+             "    public static void main(String[] a) {} }\nclass Base<T> { public int k(T t) { return 1; } }\n"
+             "class A { static int k(Object o) { return 2; } }\n",
+             "return new Solution().f() == 3 && new Solution().k(5) == 1 && A.k(\"x\") == 2;"),
+        ]
+        for k, (template, harness) in enumerate(exact):
+            for value, expected in (("3", "PASS"), ("0", "FAIL")):
+                with self.subTest(exact=k, value=value):
+                    verdict, err = self._pair(template % value, harness)
+                    self.assertEqual(expected, verdict, err)
 
     def test_private_parent_member_that_nothing_clashes_with_stays_callable(self):
         """`private int g(int)` de Base contre `g(String)` de la fille (même nom, même arité,
@@ -8269,6 +8294,36 @@ class GoTypesModelTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_pair_sends_harness_writes_on_objects_the_call_does_not_reach(self):
+        """Le harnais écrit dans un objet que le code soumis garde AILLEURS (registre, pointeur
+        vers une globale, vue d'une tranche), puis appelle une fonction qui ne le reçoit pas :
+        l'écriture part quand même (tout nœud connu et changé) — avant, une réponse juste
+        échouait. Une réponse fausse échoue toujours."""
+        src = "\n".join([
+            "package main", "",
+            "type Compte struct{ Solde int }",
+            "var comptes []*Compte",
+            "func Nouveau() *Compte { c := &Compte{}; comptes = append(comptes, c); return c }",
+            "func Total() int { t := 0; for _, c := range comptes { t += c.Solde }; return t }",
+            "var compteur int",
+            "func Compteur() *int { return &compteur }",
+            "func Valeur() int { return compteur }",
+            "var tab [3]int",
+            "func Vue() []int { return tab[:] }",
+            "func Somme() int { return tab[0] + tab[1] + tab[2] }",
+            "func main() {}", ""])
+        harness = "\n".join([
+            "c := Nouveau()", "c.Solde = 50", "d := Nouveau()", "d.Solde = 7",
+            "if Total() != 57 { return false }",
+            "p := Compteur()", "*p = 5", "if Valeur() != 5 { return false }",
+            "v := Vue()", "v[0] = 3", "return Somme() == 3"])
+        code, err, _ = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        code, err, _ = self.pair_from_source(src.replace("t += c.Solde", "t += c.Solde / 2"), harness)
+        self.assertNotEqual(0, code, err[-1500:])
+
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
     def test_real_grader_refuses_a_forged_server_reply(self):
         """Le décodeur du noteur n'écrit qu'à travers un type vérifié : un serveur qui forge sa
         réponse (écriture au-delà d'une région, pointeur intérieur hors région, numéro de la
@@ -8971,6 +9026,17 @@ class CppRelayFormsTest(unittest.TestCase):
              "  template <class T> static int g(T, T) { return 2; } };\n",
              "a::P p; const Q q; C c; int v = 4; return a::id(p.x) == 4 && g(p, p.x) == 4"
              " && get(q.v) == 1 && dft(v) == 4 && dft(p.x) == 4 && c.g(1) == 1 && C::g(1, 2) == 2;", 0),
+            # Prototype puis définition (défaut écrit une fois, autres noms) ; espaces anonyme et
+            # `inline` ; défaut NON représentable : opaque, le noteur compile et l'appel part sans
+            # aiguillage (jamais servi avec la valeur opaque).
+            ("template_forms_round10", "template <class T, class U = int> T id(T a);\n"
+             "template <class T, class U> T id(T a) { return a; }\n"
+             "template <class T> T id2(T);\ntemplate <class X> X id2(X u) { return u; }\n"
+             "namespace { int f(int x) { return x + 1; } }\n"
+             "namespace a { inline namespace v1 { int g(int x) { return x * 2; } struct P { int v = 3; }; } }\n",
+             "a::P p; return id(4) == 4 && id2(5) == 5 && f(1) == 2 && a::g(2) == 4 && p.v == 3;", 0),
+            ("template_opaque_default", "template <class T, int N = sizeof(T)> int taille(T) { return N; }\n",
+             "return taille(1) == 4;", 3),
         ]
         work = tempfile.mkdtemp()
         try:

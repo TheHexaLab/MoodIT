@@ -424,7 +424,9 @@ interfaces de contrainte (`~int | ~float64`) déclarées mais jamais enregistré
   (une `var reader = bufio.NewReader(os.Stdin)` n'est pas transportée), mais le serveur les
   PARCOURT à chaque appel (`moodit_rt.Autres`) : un objet du harnais qu'elles gardent
   (`registre = append(registre, c)`) renvoie les changements qu'un appel ultérieur y fait ; ce
-  parcours saute tout type qui ne peut atteindre aucun nœud connu. Il ne voit pas tout : une
+  parcours saute tout type qui ne peut atteindre aucun nœud connu. Dans l'autre sens, le noteur
+  envoie à chaque appel tout nœud connu que le harnais a changé, même hors des arguments
+  (`c.Solde = 50; Total()`, `*p = 5; Valeur()`). Il ne voit pas tout : une
   fermeture, un canal, une goroutine, un `unsafe.Pointer`/`uintptr` ou une conversion vers un
   autre type de même mémoire (`(*[2]int)(s[1:3])`) peuvent garder un objet du harnais hors de
   sa portée ; c'est pourquoi **toute réussite Go est contre-vérifiée** par le chemin direct

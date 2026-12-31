@@ -352,13 +352,16 @@ class Inv:
     def tparams_of(self, c):
         out = []
         for ch in c.get_children():
+            # 5e élément : le paramètre A un défaut, même non représentable (`class C =
+            # std::less<T>`, `int N = sizeof(T)`) — le bouchon en écrit un opaque.
+            written = "=" in [t.spelling for t in ch.get_tokens()]
             if ch.kind == K.TEMPLATE_TYPE_PARAMETER:
-                out.append(["type", ch.spelling, None, self.tparam_default(ch, False, out)])
+                out.append(["type", ch.spelling, None, self.tparam_default(ch, False, out), written])
             elif ch.kind == K.TEMPLATE_NON_TYPE_PARAMETER:
                 r = BUILTIN.get(ch.type.kind)
                 if r is None:
                     return None
-                out.append(["value", ch.spelling, r, self.tparam_default(ch, True)])
+                out.append(["value", ch.spelling, r, self.tparam_default(ch, True), written])
             elif ch.kind == K.TEMPLATE_TEMPLATE_PARAMETER:
                 return None
         return out
@@ -491,7 +494,12 @@ class Inv:
             if not ns:
                 self.top_level(ch)
             if ch.kind == K.NAMESPACE:
-                self.scope(ch, ns + [ch.spelling], depth + 1)
+                # Espace ANONYME ou `inline` : ses noms sont ceux de l'espace englobant (`f(1)`,
+                # `a::f(1)`) — nommé tel quel, le bouchon n'était plus atteignable (`""` refusé,
+                # `inline` réécrit en espace ordinaire) et le noteur ne compilait pas.
+                first = next(iter(ch.get_tokens()), None)
+                transparent = not ch.spelling or (first is not None and first.spelling == "inline")
+                self.scope(ch, ns if transparent else ns + [ch.spelling], depth + 1)
             elif ch.kind in RECORDS and ch.is_definition():
                 self.record(ch, ns, None)
             elif ch.kind == K.ENUM_DECL and ch.is_definition():
