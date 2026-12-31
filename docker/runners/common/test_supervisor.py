@@ -7080,6 +7080,10 @@ class ApiFromStartCodeTest(unittest.TestCase):
                 self.assertIn("api_mismatch_message(stderr_text)", runner_source(runner))
 
 
+# Rapport du dernier java_pair (java_api_model, `partial` : noms à surcharge non relayée).
+JAVA_PAIR_REPORT = {}
+
+
 def java_pair(student, harness, klass="Solution"):
     """Fait tourner pour de vrai (javac, javap, deux JVM reliées par des tubes croisés) le noteur
     et le serveur Java générés : « PASS » si le nonce sort, sinon « FAIL » ou l'étape en échec."""
@@ -7100,7 +7104,9 @@ def java_pair(student, harness, klass="Solution"):
                        if f.endswith(".class") and supervisor.java_listed_class(f[:-6]))
         javap = subprocess.run(["javap", "-p", "-cp", dirs["ec"]] + names,
                                capture_output=True, text=True).stdout
-        method_list, shapes, stubbed, main_statics = supervisor.java_api_model(javap, klass, harness)
+        JAVA_PAIR_REPORT.clear()
+        method_list, shapes, stubbed, main_statics = supervisor.java_api_model(
+            javap, klass, harness, JAVA_PAIR_REPORT)
         files = {klass + ".java": supervisor.java_stub_file(
                      klass, method_list, shapes, {(i, tuple(t)) for _, i, t in main_statics}),
                  "MooditGrader.java": supervisor.java_grader_source(harness, "NONCE42")}
@@ -7534,6 +7540,44 @@ class JavaOopProxyTest(unittest.TestCase):
             for value, expected in (("3", "PASS"), ("0", "FAIL")):
                 with self.subTest(exact=k, value=value):
                     verdict, err = self._pair(template % value, harness)
+                    self.assertEqual(expected, verdict, err)
+
+    def test_unrelayed_overloads_are_reported_and_interface_implementations_kept(self):
+        """Surcharge NON relayée (`k(char)`, `k(float)`, `k(Number)`, `k(CharSequence)`) : javac
+        lie l'appel du harnais à une autre surcharge du bouchon, le serveur l'exécute — le nom est
+        rapporté (run_java_rpc contre-vérifie alors la réussite), et un homonyme d'une autre
+        classe n'est pas aplati. Implémentation d'interface sous forme effacée (`<U> k(U)` en
+        `k(Object)`, `k(Boite<T>)` en `k(Boite)` brut) : gardée, ce n'est pas un pont."""
+        for decl in ("static int k(char c) { return 0; }", "static int k(float f) { return 0; }",
+                     "static int k(Number n) { return 0; }",
+                     "static int k(CharSequence c) { return 0; }"):
+            with self.subTest(decl=decl):
+                student = ("public class Solution { " + decl + "\n    static int k(Object o) { return 3; }"
+                           "\n    static int k(int x) { return 3; }\n    static int k(double x) { return 3; }"
+                           "\n    public static void main(String[] a) {} }\n"
+                           "class A { static int k(String s) { return 3; } }\n")
+                verdict, err = self._pair(student, "return Solution.k(1) == 3;")
+                self.assertEqual("PASS", verdict, err)
+                self.assertIn("k", JAVA_PAIR_REPORT.get("partial", []))
+        # `A.k(String)` homonyme d'une surcharge écartée de la principale : non aplatie, le
+        # harnais `Solution.k("x")` part vers `k(Object)` (vrai Java : k(CharSequence) — le
+        # chemin direct tranche) et jamais vers A.
+        verdict, err = self._pair(
+            "public class Solution { static int k(CharSequence c) { return 0; }\n"
+            "    static int k(Object o) { return 5; }\n    public static void main(String[] a) {} }\n"
+            "class A { static int k(String s) { return 3; } }\n", "return Solution.k(\"x\") == 3;")
+        self.assertEqual("FAIL", verdict, err)
+        for body, harness in (
+                ("interface I { <U> int k(U u); }\nclass Impl implements I { public int k(Object o) { return %s; } }\n",
+                 "return new Impl().k(\"x\") == 3;"),
+                ("class Boite<X> { }\ninterface I<T> { int k(Boite<T> b); }\n"
+                 "class Impl implements I<String> { @SuppressWarnings(\"rawtypes\") public int k(Boite b) { return %s; } }\n",
+                 "return new Impl().k(new Boite<String>()) == 3;")):
+            for value, expected in (("3", "PASS"), ("0", "FAIL")):
+                with self.subTest(body=body[:30], value=value):
+                    verdict, err = self._pair(
+                        "public class Solution { public static void main(String[] a) {} }\n" + body % value,
+                        harness)
                     self.assertEqual(expected, verdict, err)
 
     def test_private_parent_member_that_nothing_clashes_with_stays_callable(self):
@@ -8324,6 +8368,27 @@ class GoTypesModelTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_pair_harness_loop_cost_does_not_grow_with_history(self):
+        """2000 appels indépendants avec une map de tranches NEUVE : le noteur ne renvoie que les
+        nœuds que le code soumis GARDE (liste du serveur), pas tout l'historique — avant, le coût
+        était quadratique (16 s, temps limite sur une réponse juste ; 0,4 s attendu)."""
+        src = "\n".join([
+            "package main", "",
+            "func Freq(m []string) map[string][]int { r := map[string][]int{}; "
+            "for i, s := range m { r[s] = append(r[s], i) }; return r }",
+            "func main() {}", ""])
+        harness = "\n".join([
+            "for i := 0; i < 2000; i++ {",
+            "    r := Freq([]string{\"a\", \"b\", \"a\"})",
+            "    if len(r[\"a\"]) != 2 { return false }",
+            "}", "return true"])
+        start = time.monotonic()
+        code, err, _ = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        self.assertLess(time.monotonic() - start, 8.0)
+
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
     def test_real_grader_refuses_a_forged_server_reply(self):
         """Le décodeur du noteur n'écrit qu'à travers un type vérifié : un serveur qui forge sa
         réponse (écriture au-delà d'une région, pointeur intérieur hors région, numéro de la
@@ -8859,6 +8924,18 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertEqual(["v", 8], parse(Bare, "'\\010'"))
         self.assertIsNone(parse(Bare, "'ab'"))
 
+    def test_wire_name_fills_nested_defaults_with_five_element_tparams(self):
+        """tparams à 5 éléments (`written` en dernier) : le défaut omis d'un argument IMBRIQUÉ est
+        lu à l'index 3 — avant, `[-1]` rendait un booléen (TypeError, erreur interne)."""
+        model = supervisor.CppModel({"types": [
+            {"usr": "P", "name": "Pile", "ns": [], "kind": "struct", "methods": [], "fields": [],
+             "ctors": [], "bases": [],
+             "tparams": [["type", "T", None, None, False], ["value", "N", "int", ["v", 4], True]]},
+            {"usr": "B", "name": "Boite", "ns": [], "kind": "struct", "methods": [], "fields": [],
+             "ctors": [], "bases": [], "tparams": [["type", "T", None, None, False]]}]})
+        self.assertEqual("Boite<Pile<int,4>>",
+                         supervisor.cpp_wire_name(model, ["t", "B", [["t", "P", ["int"]]]]))
+
     def test_member_template_instantiations_and_generic_relays(self):
         """Méthode template d'une classe non template : au noteur, une définition GÉNÉRALE qui
         nomme ses arguments à l'instanciation (le noteur compile toujours) ; au serveur, une
@@ -9037,6 +9114,21 @@ class CppRelayFormsTest(unittest.TestCase):
              "a::P p; return id(4) == 4 && id2(5) == 5 && f(1) == 2 && a::g(2) == 4 && p.v == 3;", 0),
             ("template_opaque_default", "template <class T, int N = sizeof(T)> int taille(T) { return N; }\n",
              "return taille(1) == 4;", 3),
+            # Défaut d'un template de classe omis par clang dans un argument IMBRIQUÉ
+            # (`Boite<Pile<int>>`, `taille(Pile<int>)`) : cpp_wire_name lit l'index 3 (le défaut),
+            # pas le 5e élément `written` (TypeError, erreur interne). `inline namespace` nommé
+            # en entier ou non ; prototype dont seule la définition a le défaut opaque ; défaut
+            # en tête d'une fonction ; argument explicite d'un type standard (sans aiguillage).
+            ("template_forms_round11", "template <class T, int N = 4> struct Pile { int cap() const { return N; } };\n"
+             "template <class T> struct Boite { T v; int k() const { return v.cap(); } };\n"
+             "template <class T> int taille(const T &p) { return p.cap(); }\n"
+             "namespace a { inline namespace v1 { int f(int x) { return x * 2; } } }\n",
+             "Pile<int> p; Boite<Pile<int>> b; return taille(p) == 4 && b.k() == 4 && a::f(1) == 2"
+             " && a::v1::f(2) == 4;", 0),
+            ("template_opaque_second", "#include <functional>\ntemplate <class T, class C> bool lt(T, T);\n"
+             "template <class T, class C = std::less<T>> bool lt(T a, T b) { return C()(a, b); }\n"
+             "template <class C = std::less<int>, class T> bool lt2(T a, T b) { return C()(a, b); }\n",
+             "return lt(1, 2) && lt2(1, 2) && lt2<std::less<int>>(1, 2);", 3),
         ]
         work = tempfile.mkdtemp()
         try:

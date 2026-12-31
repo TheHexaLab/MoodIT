@@ -3140,7 +3140,7 @@ def java_parent_mapping(parent_header, clause):
     return {n: java_erasure(n, tvars) for n in names}
 
 
-def java_api_model(javap, klass, harness):
+def java_api_model(javap, klass, harness, report=None):
     """API ORIENTÉE OBJET du code soumis compilé, lue sur javap → (statiques aplaties de la
     principale, formes des bouchons, noms binaires bouchonnés, statiques de la principale).
     FONCTION PURE (testée). Lève SubmissionRefused (bornes de la hiérarchie).
@@ -3177,6 +3177,9 @@ def java_api_model(javap, klass, harness):
     apis, own_statics, privates, headers, defaults_of = {}, {}, {}, {}, {}
     bridge_memo = {"own": {}, "all": {}}
     erased_keys = {}
+    generic_keys = {}
+    partial_names = set()
+    dropped_names = collections.defaultdict(set)
     for src, (header, block) in entries.items():
         headers[src] = header
         tvars = java_type_vars(header["tparams"])
@@ -3184,6 +3187,7 @@ def java_api_model(javap, klass, harness):
         enum = (header["extends"] or "").startswith("java.lang.Enum")
         ctors, instance, statics, hidden = [], [], [], set()
         erased_keys[src] = {}
+        generic_keys[src] = set()
         defaults_of[src] = set()
         for line in block.splitlines()[1:]:
             member = java_member(line)
@@ -3198,6 +3202,8 @@ def java_api_model(javap, klass, harness):
                 java_erasure(p.replace("...", "").replace("[]", ""), scope)
                 + "[]" * (p.count("[]") + p.count("..."))
                 for p in member["params"]))
+            if member["tparams"]:
+                generic_keys[src].add(key)
             if "private" in member["mods"]:
                 hidden.add(key)
             if member["ret"] is None:
@@ -3207,16 +3213,24 @@ def java_api_model(javap, klass, harness):
                 if all(java_transportable(t, tvars, known, students) in ("prim", "chaine", "objet")
                        for t in member["params"]):
                     ctors.append(list(member["params"]))
+                elif "private" not in member["mods"]:
+                    partial_names.add(simple)
                 continue
             static = "static" in member["mods"]
             if member["name"] in ("main",) + tuple(JAVA_UNRELAYED):
                 continue
             scope = {} if static else dict(tvars)
             scope.update(java_type_vars(member["tparams"]))
-            if java_transportable(member["ret"], scope, known, students, returning=True) is None:
-                continue
-            if any(java_transportable(t, scope, known, students) in (None, "void")
-                   for t in member["params"]):
+            if java_transportable(member["ret"], scope, known, students, returning=True) is None \
+                    or any(java_transportable(t, scope, known, students) in (None, "void")
+                           for t in member["params"]):
+                # Surcharge NON relayée (`k(char)`, `k(Number)`, `k(CharSequence)`) : javac
+                # choisit pour le harnais une autre surcharge du bouchon (élargissement,
+                # sous-typage) et le serveur l'exécute — un code faux réussissait. Le nom est
+                # rapporté (réussites contre-vérifiées) et bloque l'aplatissement d'un homonyme.
+                if "private" not in member["mods"]:
+                    partial_names.add(member["name"])
+                    dropped_names[src].add(member["name"])
                 continue
             ret = (member["tparams"] + " " + member["ret"]) if member["tparams"] else member["ret"]
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
@@ -3287,21 +3301,33 @@ def java_api_model(javap, klass, harness):
         merged_cache[src] = result
         return result
 
-    def ancestor_decls(src, depth=0):
+    ancestor_memo = {}
+
+    def ancestor_decls(src, depth=0, classes_only=False):
         """(signature effacée DÉCLARÉE, types substitués dans `src`) des méthodes d'instance non
         privées des ancêtres du code soumis : javac compare l'effacement de la DÉCLARATION
-        (`k(T)` de `Base<T>` s'efface en `k(Object)`, même si `merged` le voit `k(Integer)`)."""
+        (`k(T)` de `Base<T>` s'efface en `k(Object)`, même si `merged` le voit `k(Integer)`).
+        `classes_only` : ancêtres CLASSES seulement, méthodes génériques exclues (les ponts de
+        visibilité). Mémoïsé (un treillis d'interfaces en losange était exponentiel)."""
+        memo_key = (src, classes_only)
+        if memo_key in ancestor_memo:
+            return ancestor_memo[memo_key]
+        ancestor_memo[memo_key] = []                 # garde contre un cycle
         out = []
         if depth > MAX_ANCESTORS:
             return out
         for parent, clause in parent_links(src):
+            if classes_only and headers[parent]["kind"] == "interface":
+                continue
             mapping = java_parent_mapping(headers[parent], clause)
             statics_p = {(m[1], tuple(m[2])) for m in own_statics[parent]}
             for key, erased in erased_keys[parent].items():
-                if key not in privates[parent] and key not in statics_p:
+                if key not in privates[parent] and key not in statics_p and not (
+                        classes_only and key in generic_keys[parent]):
                     out.append((erased, [java_substitute(t, mapping) for t in key[1]]))
-            for erased, types in ancestor_decls(parent, depth + 1):
+            for erased, types in ancestor_decls(parent, depth + 1, classes_only):
                 out.append((erased, [java_substitute(t, mapping) for t in types]))
+        ancestor_memo[memo_key] = out
         return out
 
     # Pont de VISIBILITÉ (`public class Solution extends Base<Integer>`, Base non publique) :
@@ -3310,8 +3336,12 @@ def java_api_model(javap, klass, harness):
     # une méthode propre aux paramètres DÉJÀ effacés, de l'effacement d'une méthode d'ancêtre
     # dont les types substitués diffèrent (une vraie redéfinition `k(Object)` de `Base<Object>`
     # a les mêmes types, et reste).
+    # Classes seulement (javac n'émet ce pont que pour une méthode héritée d'une CLASSE non
+    # publique) : `Impl implements I` qui implémente `<U> k(U)` en `k(Object)`, ou `k(Boite<T>)`
+    # en `k(Boite)` brut, est une vraie implémentation — retirée, le bouchon n'implémentait plus
+    # l'interface et le noteur ne compilait plus.
     for src in entries:
-        anc = ancestor_decls(src)
+        anc = ancestor_decls(src, classes_only=True)
         if not anc:
             continue
         kept = []
@@ -3442,8 +3472,19 @@ def java_api_model(javap, klass, harness):
     # précise (`A.k(String)` à côté de `Solution.k(Object)`), javac la choisissait pour
     # `Solution.k("b")` et le serveur exécutait celle de A — un code faux RÉUSSISSAIT. Elle
     # reste appelable par le bouchon de sa classe (`A.k`).
+    # Noms NON relayés compris (`Solution.k(CharSequence)` écartée : `A.k(String)` aplatie
+    # était choisie par javac), de la principale et de ses ancêtres.
+    lineage = set()
+    if klass in entries:
+        stack = [klass]
+        while stack and len(lineage) <= MAX_ANCESTORS:
+            cur = stack.pop()
+            if cur not in lineage:
+                lineage.add(cur)
+                stack.extend(p for p, _ in parent_links(cur))
     main_names = {m[1] for m in main_statics} | (
-        {m[1] for m in merged(klass)} if klass in entries else set())
+        {m[1] for m in merged(klass)} if klass in entries else set()) | {
+        n for src in lineage for n in dropped_names[src]}
     flat, seen_erased = [], set()
     for k, m in enumerate(dedupe_signatures(
             list(main_statics) + [m for src in emitted for m in own_statics[src]])):
@@ -3458,6 +3499,8 @@ def java_api_model(javap, klass, harness):
     method_list = [m for m in flat if java_erased_signature(m) not in main_visible
                    and (m[1], tuple(m[2])) not in JAVA_OBJECT_KEYS]
     stubbed = [headers[src]["binary"] for src in emitted]
+    if report is not None:
+        report["partial"] = sorted(partial_names)
     return method_list, shapes, stubbed, main_statics
 
 
@@ -9367,7 +9410,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                 harness = body_text.split("__MOODIT_HARNAIS__", 1)[1].lstrip("\n")
     # API ORIENTÉE OBJET : un bouchon par classe et interface, à sa place dans la hiérarchie,
     # génériques, méthodes `void` et objets transmis par poignée compris.
-    method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness)
+    report = {}
+    method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness, report)
     # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
     check_relayed_params(method_list, [(s["name"], s.get("ctors") or [], s.get("methods") or [])
                                        for s in shapes],
@@ -9385,6 +9429,10 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # Un harnais qui ATTRAPE une erreur fait contre-vérifier ses réussites (harness_catches).
     # L'égalité n'en a plus besoin : equals, hashCode et toString sont relayés (MooditObjet).
     if harness_catches(harness, "java"):
+        EXIT_STATE.verify_pass = True
+    # Le harnais nomme une méthode ou une classe dont une surcharge n'est PAS relayée : javac a
+    # pu lier son appel à une autre surcharge du bouchon — réussite contre-vérifiée.
+    if any(harness_mentions(harness, n) for n in report.get("partial", ())):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -9827,8 +9875,18 @@ class CppModel:
             return value if isinstance(value, list) else []
         raw = [t for t in listed("types") if isinstance(t, dict)]
         self.std_exceptions = [e for e in listed("std_exceptions") if cpp_std_exception(e)]
+        # Espaces de noms `inline` du code soumis (chemins), recréés tels quels au noteur.
+        self.inline_ns = frozenset(tuple(n) for n in listed("inline_ns")
+                                   if isinstance(n, list) and n and cpp_names_ok(n))
         self.types = {}
+        named = set()
         for t in raw:
+            # Même nom qualifié deux fois (`struct P` global et celui d'un espace ANONYME, rendu
+            # transparent) : le premier seulement — deux bouchons `::P` ne compilaient pas.
+            qual = (repr(t.get("ns")), t.get("name"), t.get("outer"))
+            if qual in named:
+                continue
+            named.add(qual)
             if (t.get("skip") or not isinstance(t.get("usr"), str) or not cpp_name_ok(t.get("name"))
                     or not cpp_names_ok(t.setdefault("ns", []))
                     or not (t.setdefault("outer", None) is None or isinstance(t["outer"], str))
@@ -9995,9 +10053,10 @@ class CppModel:
                 for a, b in zip(g["tparams"], f["tparams"]):
                     while len(a) < len(b):
                         a.append(None)
-                    for i in (3, 4):
-                        if i < len(b) and a[i] is None:
-                            a[i] = b[i]
+                    if len(b) > 3 and a[3] is None:
+                        a[3] = b[3]
+                    if len(b) > 4:
+                        a[4] = a[4] is True or b[4] is True
                 continue
             seen[key] = f
             funcs.append(f)
@@ -10145,17 +10204,10 @@ class CppModel:
                           and (self.ref_ok(d, 0, k) if member else self.ref_ok(d, k, 0)))
                 if not ok:
                     p[3] = None
-            # Défaut écrit mais non représentable : OPAQUE au bouchon (cpp_relay_template_head),
-            # il compte comme présent.
-            missing = False
-            for p in reversed(tps):
-                opaque = len(p) > 4 and p[4] is True and p[3] is None
-                if len(p) > 3 and p[3] is None and not opaque:
-                    missing = True
-                elif len(p) > 3 and missing:
-                    p[3] = None
-                    if len(p) > 4:
-                        p[4] = False
+            # Défaut écrit mais non représentable : OPAQUE au bouchon (cpp_relay_template_head).
+            # Pas de règle « défauts en queue » : elle vaut pour un template de CLASSE ; une
+            # fonction ou une méthode peut avoir un défaut suivi d'un paramètre déduit
+            # (`template <class C = std::less<int>, class T> bool lt(T, T)`).
         if e.get("conversion"):
             # Nom RECONSTRUIT d'après le type rendu (cpp_conversion_name), jamais recopié.
             if not member or nm or not self.ref_ok(e.get("ret"), ntparams, 0) or e.get("ret") == "void":
@@ -10235,7 +10287,8 @@ def cpp_wire_name(model, r, targs=None):
             args = list(r[2])
             # Arguments par défaut du template.
             for k in range(len(args), len(t["tparams"])):
-                d = t["tparams"][k][-1] if len(t["tparams"][k]) > 3 else None
+                # Index 3 (le défaut), pas le dernier : tparams_of ajoute `written` en 5e.
+                d = t["tparams"][k][3] if len(t["tparams"][k]) > 3 else None
                 if d is None:
                     raise ValueError("argument manquant")
                 args.append(cpp_subst(d, args))
@@ -10572,7 +10625,14 @@ template <class T> T *pour(long h, const std::string &dyn) {
     return T::moodit_cree(h);
 }
 // Nom canonique d'un type sur le fil.
-template <class T> struct Nom { static std::string de() { return std::remove_pointer_t<T>::moodit_nom(); } };
+// Type sans nom au fil (type de la bibliothèque standard en argument explicite, `lt<std::less<int>>`)
+// : un nom qu'aucun aiguillage ne porte — le noteur compile, l'appel part sans aiguillage.
+template <class T> struct Nom {
+    static std::string de() {
+        if constexpr (requires { std::remove_pointer_t<T>::moodit_nom(); }) { return std::remove_pointer_t<T>::moodit_nom(); }
+        else { return "?autre"; }
+    }
+};
 #define MOODIT_NOM(T, N) template <> struct Nom<T> { static std::string de() { return N; } };
 MOODIT_NOM(int, "int") MOODIT_NOM(long, "long") MOODIT_NOM(long long, "long long")
 MOODIT_NOM(short, "short") MOODIT_NOM(unsigned int, "unsigned int") MOODIT_NOM(unsigned long, "unsigned long")
@@ -10882,17 +10942,17 @@ def cpp_grader_stubs(model):
                     s += " = " + cpp_spell(model, p[3], cpp_tnames(t))
                 parts.append(s)
             head = "template <" + ", ".join(parts) + "> "
-        out.append(cpp_ns_wrap(t["ns"], head + ("struct " if t["kind"] == "struct" else "class ") + t["name"] + ";"))
+        out.append(cpp_ns_wrap(t["ns"], head + ("struct " if t["kind"] == "struct" else "class ") + t["name"] + ";", model.inline_ns))
     # 2. Enums au niveau de leur espace de noms.
     for usr, t in model.types.items():
         if t["kind"] == "enum" and not t["outer"]:
-            out.append(cpp_ns_wrap(t["ns"], cpp_enum_def(t)))
+            out.append(cpp_ns_wrap(t["ns"], cpp_enum_def(t), model.inline_ns))
     # 3. Classes.
     defs = []
     for usr in order:
         t = model.types[usr]
         body = cpp_class_body(model, t)
-        out.append(cpp_ns_wrap(t["ns"], body))
+        out.append(cpp_ns_wrap(t["ns"], body, model.inline_ns))
         defs.extend(cpp_class_member_defs(model, t))
     # 3 bis. Noms au fil des énumérations (moodit::nom<E>(), méthodes et fonctions templates).
     out.extend(cpp_enum_names(model))
@@ -10901,14 +10961,14 @@ def cpp_grader_stubs(model):
     for f in model.functions:
         for n in f["ar"]:
             d, b = cpp_free_function(model, f, n)
-            fdecls.append(cpp_ns_wrap(f["ns"], d))
-            fdefs.append(cpp_ns_wrap(f["ns"], b))
+            fdecls.append(cpp_ns_wrap(f["ns"], d, model.inline_ns))
+            fdefs.append(cpp_ns_wrap(f["ns"], b, model.inline_ns))
     # Relais de transfert des champs de bouchon, après toutes les déclarations d'un même nom.
     by_ns = {}
     for f in model.functions:
         by_ns.setdefault(tuple(f["ns"]), []).append(f)
     for ns, fs in by_ns.items():
-        fdecls.extend(cpp_ns_wrap(list(ns), fw) for fw in cpp_champ_forwarders(fs, False))
+        fdecls.extend(cpp_ns_wrap(list(ns), fw, model.inline_ns) for fw in cpp_champ_forwarders(fs, False))
     return "\n".join(out + fdecls + defs + fdefs) + "\n"
 
 
@@ -10926,10 +10986,13 @@ def cpp_virtual_bases(model, t, args=None, depth=0):
     return out
 
 
-def cpp_ns_wrap(ns, text):
+def cpp_ns_wrap(ns, text, inline=frozenset()):
+    """`text` dans ses espaces de noms ; un espace `inline` du code soumis (CppModel.inline_ns)
+    le reste — `a::v1::f` comme `a::f` doivent compiler au noteur."""
     if not ns:
         return text
-    return "".join("namespace %s { " % n for n in ns) + "\n" + text + "\n" + "}" * len(ns)
+    return "".join("%snamespace %s { " % ("inline " if tuple(ns[:k + 1]) in inline else "", n)
+                   for k, n in enumerate(ns)) + "\n" + text + "\n" + "}" * len(ns)
 
 
 def cpp_enum_names(model):

@@ -111,6 +111,7 @@ class Inv:
         self.usings = []
         self.top_names = []
         self.top_types = []
+        self.inline_ns = []
         # Portée LEXICALE de la déclaration en cours (espaces de noms, puis classes englobantes) :
         # clang écrit un type dépendant sans qualificatif (`Boite<T>` dans `namespace a`), relu
         # de la portée la plus proche à la plus lointaine (ref_dependent), comme en C++.
@@ -494,12 +495,17 @@ class Inv:
             if not ns:
                 self.top_level(ch)
             if ch.kind == K.NAMESPACE:
-                # Espace ANONYME ou `inline` : ses noms sont ceux de l'espace englobant (`f(1)`,
-                # `a::f(1)`) — nommé tel quel, le bouchon n'était plus atteignable (`""` refusé,
-                # `inline` réécrit en espace ordinaire) et le noteur ne compilait pas.
+                # Espace ANONYME : ses noms sont ceux de l'espace englobant (`f(1)`) — `""` était
+                # refusé et le bouchon manquait. Espace `inline` : gardé et noté (inline_ns),
+                # recréé `inline` au noteur : `a::f` comme `a::v1::f` compilent.
+                if not ch.spelling:
+                    self.scope(ch, ns, depth + 1)
+                    continue
                 first = next(iter(ch.get_tokens()), None)
-                transparent = not ch.spelling or (first is not None and first.spelling == "inline")
-                self.scope(ch, ns if transparent else ns + [ch.spelling], depth + 1)
+                if first is not None and first.spelling == "inline":
+                    if ns + [ch.spelling] not in self.inline_ns:
+                        self.inline_ns.append(ns + [ch.spelling])
+                self.scope(ch, ns + [ch.spelling], depth + 1)
             elif ch.kind in RECORDS and ch.is_definition():
                 self.record(ch, ns, None)
             elif ch.kind == K.ENUM_DECL and ch.is_definition():
@@ -580,7 +586,7 @@ def inventory(path, cpp=True, gcc_dir=None):
     return {"errors": errors[:20], "types": inv.types, "functions": inv.functions,
             "usings": inv.usings, "std_exceptions": std_exceptions(tu) if cpp else [],
             "top_names": list(dict.fromkeys(inv.top_names)),
-            "top_types": list(dict.fromkeys(inv.top_types))}
+            "top_types": list(dict.fromkeys(inv.top_types)), "inline_ns": inv.inline_ns[:64]}
 
 
 def discover(path, gcc_dir=None):

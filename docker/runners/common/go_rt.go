@@ -1750,13 +1750,38 @@ func (e *enc) lesVars() {
 // noteur (sinon `c.Solde += 10` fait plus tard par `Interets()` se perdait).
 func (e *enc) lesAutres() {
 	vu := map[cle]bool{}
+	// Par leur ADRESSE : la variable elle-même peut être l'intérieur d'un nœud connu
+	// (`Compteur()` rend `&compteur`, `Vue()` rend `tab[:]`) — le harnais qui écrit `*p = 5`
+	// doit voir son écriture renvoyée au code soumis.
 	for i, v := range vars {
 		if !inclues[i] {
-			e.connus(v, vu, 0)
+			e.chevauche(v)
+			e.connus(v.Addr(), vu, 0)
 		}
 	}
 	for _, v := range autres {
-		e.connus(v, vu, 0)
+		e.chevauche(v)
+		e.connus(v.Addr(), vu, 0)
+	}
+}
+
+// Nœuds connus dont la région CHEVAUCHE la mémoire de la variable `v` (vue `tab[1:]` d'un
+// tableau global, pointeur vers un champ d'une globale) : visités. Borné en pages parcourues.
+func (e *enc) chevauche(v reflect.Value) {
+	if len(pages) == 0 {
+		return
+	}
+	a, t := v.Addr().Pointer(), v.Type().Size()
+	if t == 0 {
+		return
+	}
+	fin := (a + t - 1) >> pageBits
+	for p, n := a>>pageBits, 0; p <= fin && n < 1<<16; p, n = p+1, n+1 {
+		for _, id := range pages[p] {
+			if nd := noeud(id); nd != nil && nd.base < a+t && a < nd.base+nd.taille {
+				e.visite(id)
+			}
+		}
 	}
 }
 
@@ -2034,7 +2059,22 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	if e.err != "" {
 		return refus(e.err)
 	}
-	return "ok", e.texte()
+	// Nœuds connus que le code soumis GARDE (variables non synchronisées, `autres`) : le noteur
+	// renvoie à l'appel suivant ceux que le harnais y a changés, même hors des arguments
+	// (`c.Solde = 50; Total()`). Une liste, et non tout l'historique des nœuds : le coût d'un
+	// appel reste celui de l'état gardé.
+	garde := nouvelEnc()
+	garde.muet, garde.releve = 1, true
+	garde.lesAutres()
+	garde.vide()
+	var ids strings.Builder
+	for i, id := range garde.file {
+		if i > 0 {
+			ids.WriteByte(',')
+		}
+		ids.WriteString(itoa(id))
+	}
+	return "ok", ids.String() + "|" + e.texte()
 }
 
 // ───────────────────────────── Noteur ─────────────────────────────
@@ -2042,6 +2082,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 var (
 	verrou  sync.Mutex
 	lecteur = bufio.NewReaderSize(os.Stdin, 1<<16)
+	gardes  []int // nœuds que le code soumis garde (dernière réponse), renvoyés s'ils changent
 )
 
 func nouvelId() string {
@@ -2105,20 +2146,31 @@ func Appel(cle string, args []any, res []any) {
 	for _, a := range args {
 		e.valeur(reflect.ValueOf(a).Elem())
 	}
-	// Tout nœud CONNU, même hors des arguments : le harnais a pu écrire dans un objet que le
-	// code soumis garde ailleurs (registre `var comptes []*Compte`, pointeur vers une globale,
-	// vue d'une tranche) — sans cela, `c.Solde = 50; Total()` voyait 0 au serveur et une
-	// réponse juste échouait. Seuls les nœuds changés depuis leur instantané partent.
-	for id, n := range noeuds {
-		if n != nil {
-			e.visite(id)
-		}
+	// Nœuds que le code soumis GARDE (liste de sa dernière réponse), même hors des arguments :
+	// le harnais a pu y écrire (registre `var comptes []*Compte`, pointeur vers une globale, vue
+	// d'une tranche) — sans cela, `c.Solde = 50; Total()` voyait 0 au serveur et une réponse
+	// juste échouait. Seuls les nœuds changés depuis leur instantané partent.
+	for _, id := range gardes {
+		e.visite(id)
 	}
 	e.vide()
 	if e.err != "" {
 		panic("valeur non transmissible au code soumis : " + e.err)
 	}
 	rep := envoie("c", cle, e.texte())
+	// Liste des nœuds gardés, avant le premier `|` : bornée et filtrée (le serveur est le
+	// processus du code soumis) — un numéro inconnu est ignoré par visite.
+	if i := strings.IndexByte(rep, '|'); i >= 0 {
+		gardes = gardes[:0]
+		for _, f := range strings.Split(rep[:i], ",") {
+			if id, err := strconv.Atoi(f); err == nil && id > 0 && len(gardes) < len(noeuds) {
+				gardes = append(gardes, id)
+			}
+		}
+		rep = rep[i+1:]
+	} else {
+		panic("reponse illisible du code soumis : liste des nœuds gardés absente")
+	}
 	d := &dec{s: rep}
 	d.lesVars()
 	for _, a := range args {
