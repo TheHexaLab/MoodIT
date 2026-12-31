@@ -861,20 +861,6 @@ class BoxExhaustedTest(unittest.TestCase):
         self.assertIn("remove_trees(entries)", source)
         self.assertNotIn("remove_tree(fpath)", source)
 
-    def test_cpp_method_with_untransportable_return_is_skipped(self):
-        # `signed long signed int` : accepté par C_SCALAR_RET, refusé par c_scalar_type. Gardée
-        # avec un retour None, la méthode levait KeyError dans cpp_object_dispatch — « erreur
-        # interne », job incomplet, 502 à volonté pour du code qui compile (ici, dans une suite
-        # de `#define` inutilisée).
-        src = ("struct A { int g() { return 1; }\n#define Q \\\n"
-               "  signed long signed int f(int a)\n};\nint main() { return 0; }\n")
-        extraction = supervisor.blank_code(src)
-        api = supervisor.cpp_object_api(extraction)
-        self.assertEqual([("A", [[]], [("int", "g", [])])], api)
-        server = supervisor.c_server_source(supervisor.c_signatures(extraction, cpp=True), src,
-                                            cpp=True, obj_list=api)
-        self.assertIn("A.g()", server)
-        self.assertNotIn("A.f(", server)
 
     def test_main_checks_saturation_before_each_case(self):
         # La saturation n'a d'effet que si main() la consulte AVANT de lancer le cas : déplacée
@@ -932,35 +918,6 @@ class SignatureFormsTest(unittest.TestCase):
     """Revue #246 : écritures légitimes qui n'étaient pas reconnues, d'où « aucune fonction
     exploitable » ou un bouchon faux — 0 (voire faux verdict muet) sur une réponse juste."""
 
-    def test_c_unnamed_parameters_and_multiword_types(self):
-        self.assertEqual(["int", "int"], supervisor._c_param_types("int, int"))
-        self.assertEqual(["double"], supervisor._c_param_types("const double"))
-        self.assertEqual(["int", "long"], supervisor._c_param_types("int a, long b = 3"))
-        # `long double` n'est pas un `long` : plus de 2.5 tronqué en 2 sans diagnostic.
-        self.assertIsNone(supervisor._c_param_types("long double"))
-        self.assertIsNone(supervisor._c_param_types("long double x"))
-        self.assertIsNone(supervisor._c_param_types("unsigned int"))
-        api = {n: (c, m) for n, c, m in supervisor.cpp_object_api(
-            "class Rect { int l, h; public: Rect(int, int); int aire(); int ajoute(int); };\n"
-            "Rect::Rect(int a, int b) : l(a), h(b) {}\nint Rect::aire() { return l * h; }\n")}
-        self.assertEqual([["int", "int"]], api["Rect"][0])
-        self.assertIn(("int", "ajoute", ["int"]), api["Rect"][1])
-
-    def test_c_function_defined_in_two_preprocessor_branches_is_stubbed_once(self):
-        src = "#if 0\nint fact(int n) { return 0; }\n#else\nint fact(int n) { return n; }\n#endif\n"
-        self.assertEqual([("int", "fact", ["int"])], supervisor.c_signatures(src))
-        self.assertEqual([("int", "fact", ["int"])], supervisor.c_signatures(src, cpp=True))
-        # C++ garde les vraies surcharges.
-        both = "int f(int a) { return a; }\nint f(double a) { return 1; }\n"
-        self.assertEqual(2, len(supervisor.c_signatures(both, cpp=True)))
-
-    def test_go_parenthesized_or_named_result(self):
-        src = ("func A(n int) (r int) {\n\treturn n\n}\nfunc B(n int) (int) {\n\treturn n\n}\n"
-               "func C(n int) (int, error) {\n\treturn n, nil\n}\n"
-               "type R struct{ a int }\nfunc NewR(a int) *R { return &R{a} }\n"
-               "func (r *R) Aire() (v int) { return r.a }\n")
-        self.assertEqual({"A", "B"}, {n for _, n, _ in supervisor.go_signatures(src)})
-        self.assertEqual([("int", "Aire", [])], supervisor.go_object_api(src)[0][2])
 
     def test_rust_trait_impl_and_default_methods(self):
         src = ("pub trait Forme {\n    fn aire(&self) -> i32;\n"
@@ -977,241 +934,19 @@ class SignatureFormsTest(unittest.TestCase):
         # Sans trait : aucune importation, le gabarit reste valide.
         self.assertNotIn("as _;", supervisor.rust_server_source([("i32", "f", [])], "fn f() -> i32 { 1 }"))
 
-    def test_cpp_operator_multiline_members_and_qualifiers(self):
-        api = {n: (c, m) for n, c, m in supervisor.cpp_object_api(
-            "class Rect {\n  int l, h;\npublic:\n  Rect(int largeur,\n       int hauteur) : l(largeur), h(hauteur) {}\n"
-            "  int aire(int k,\n           int m) { return l * h * k * m; }\n"
-            "  [[nodiscard]] int cote() const noexcept { return l; }\n};\n"
-            "struct Carre { int operator()(int x) const { return x * x; } int f() { return 1; } };\n")}
-        self.assertEqual([["int", "int"]], api["Rect"][0])
-        self.assertEqual({("aire", ("int", "int")), ("cote", ())},
-                         {(n, tuple(t)) for _r, n, t in api["Rect"][1]})
-        # `operator()` n'est pas une méthode nommée `operator`.
-        self.assertEqual([("int", "f", [])], api["Carre"][1])
-        src = ("constexpr int carre(int x) { return x * x; }\nint cube(int x) noexcept { return x * x * x; }\n"
-               "[[nodiscard]] int moitie(int x) { return x / 2; }\nauto dbl(int x) -> int { return 2 * x; }\n")
-        self.assertEqual(["carre", "cube", "moitie", "dbl"],
-                         [n for _r, n, _t in supervisor.c_signatures(src, cpp=True)])
-        # Le retour en fin de signature est du C++ seulement.
-        self.assertEqual(["carre", "cube", "moitie"], [n for _r, n, _t in supervisor.c_signatures(src)])
-        self.assertEqual([("i32", "carre", ["i32"])], supervisor.rust_signatures(
-            "pub const fn carre(x: i32) -> i32 { x * x }\nfn main() {}\n"))
-
-    def test_cpp_final_inherited_ctors_and_spaced_labels(self):
-        # Revue #246 : `final` avant la base, `using Forme::Forme;`, `public :` et
-        # `virtual public` faisaient ignorer la classe (0 sur une réponse juste).
-        api = {n: (c, m) for n, c, m in supervisor.cpp_object_api(
-            "class Forme {\npublic:\n  Forme(int c) : c(c) {}\n  int aire() { return c * c; }\n"
-            "protected:\n  int c;\n};\n"
-            "class Carre final : public Forme {\npublic:\n  Carre(int c) : Forme(c) {}\n};\n"
-            "class Cube : public Forme {\npublic:\n  using Forme::Forme;\n};\n"
-            "class Calc {\npublic :\n  int add(int a, int b) { return a + b; }\n};\n"
-            "struct Base { int un() { return 1; } };\n"
-            "struct Derivee final : virtual public Base { };\n")}
-        self.assertEqual(([["int"]], [("int", "aire", [])]), api["Carre"])
-        # Aucun constructeur déclaré : le défaut (vérifié par moodit_cree), plus ceux repris.
-        self.assertEqual(([[], ["int"]], [("int", "aire", [])]), api["Cube"])
-        self.assertEqual([("int", "add", ["int", "int"])], api["Calc"][1])
-        # Dérivée sans constructeur déclaré, base constructible sans argument : défaut implicite.
-        self.assertEqual(([[]], [("int", "un", [])]), api["Derivee"])
-        # Base sans constructeur par défaut, ou au constructeur protégé : la dérivée reçoit le
-        # sien ; moodit_cree tranche à la compilation (revue #246).
-        protege = {n: c for n, c, _m in supervisor.cpp_object_api(
-            "class Forme {\nprotected:\n  Forme() {}\npublic:\n  int aire() { return 1; }\n};\n"
-            "class Carre : public Forme {\npublic:\n  int cote() { return 2; }\n};\n")}
-        self.assertEqual([[]], protege["Carre"])
-        # `public::x` n'est PAS une étiquette : la section privée continue, et la méthode qui
-        # suit n'est pas exposée. Assertion directe sur le motif, et par son effet.
-        self.assertIsNone(supervisor.CPP_ACCESS_LABEL.match("public::x = 1;"))
-        self.assertEqual("public", supervisor.CPP_ACCESS_LABEL.match("public :").group(1))
-        hidden = {n: m for n, _c, m in supervisor.cpp_object_api(
-            "class Bo {\nprivate:\n  int v = 0;\n"
-            "public::x;\n  int cache() { return 1; }\npublic:\n  int vu() { return 2; }\n};\n")}
-        self.assertEqual([("int", "vu", [])], hidden["Bo"])
-        # Une `class` sans étiquette est privée par défaut.
-        self.assertEqual([], [n for n, _c, _m in supervisor.cpp_object_api(
-            "class K {\n  int f() { return 1; }\n};\n")])
-
-    def test_c_scalar_spellings(self):
-        for text, expected in (("long int", "long"), ("signed", "int"), ("signed int", "int"),
-                               ("long signed int", "long"), ("signed long", "long"),
-                               ("double", "double"), ("long long", None), ("long double", None),
-                               ("unsigned int", None), ("int int", None), ("", None)):
-            with self.subTest(text=text):
-                self.assertEqual(expected, supervisor.c_scalar_type(text))
-        self.assertEqual([("long", "f", ["long", "int"]), ("int", "g", ["int"])],
-                         supervisor.c_signatures("long int f(long int a, signed b) { return a; }\n"
-                                                 "signed int g(signed int x) { return x; }\n"))
-        self.assertEqual([], supervisor.c_signatures("long long h(long long x) { return x; }\n"
-                                                     "long double k(long double x) { return x; }\n"))
-        self.assertEqual(["long", "int"], supervisor._c_param_types("long int a, signed"))
-        self.assertIsNone(supervisor._c_param_types("unsigned int a"))
-
-    def test_cpp_return_type_on_its_own_line(self):
-        api = {n: m for n, _c, m in supervisor.cpp_object_api(
-            "class C {\npublic:\n  int\n  somme(int a) const { return a; }\n"
-            "  [[nodiscard]]\n  long int\n  grand() { return 1; }\n"
-            "#ifdef X\n  int cache() { return 0; }\n#endif\n};\n")}
-        self.assertEqual({("int", "somme"), ("long", "grand"), ("int", "cache")},
-                         {(r, n) for r, n, _t in api["C"]})
 
     def test_c_server_neutralizes_submitted_keyword_macros(self):
-        server = supervisor.c_server_source([("int", "f", ["int"])], "#define int long long\n",
-                                            cpp=True)
-        self.assertLess(server.index("#define int long long"), server.index("#undef int\n"))
-        self.assertLess(server.index("#undef int\n"), server.index("moodit_lit_int"))
-        self.assertIn("(int) ::f(moodit_a0)", server)
+        for server in (supervisor.c_server_source([("int", "f", ["int"])], "#define int long long\n"),
+                       supervisor.cpp_server_source(cpp_model(), "#define int long long\n")):
+            self.assertLess(server.index("#define int long long"), server.index("#undef int\n"))
+            self.assertLess(server.index("#undef int\n"), server.index("moodit_lit_int"))
 
-    def test_c_preprocessor_segment(self):
-        pre = ('# 1 "pp.c"\n# 1 "<built-in>"\nint builtin_noise;\n# 1 "/usr/include/stdio.h" 1 3\n'
-               "int printf(const char *, ...);\n# 3 \"pp.c\" 2\nint doubler(int x) { return 2 * x; }\n")
-        self.assertEqual("int doubler(int x) { return 2 * x; }",
-                         supervisor.c_student_segment(pre, "pp.c"))
-        # Revue #246 : le fichier qui s'inclut LUI-MÊME n'est compté qu'au niveau 0 — chaque
-        # niveau d'inclusion le recopiait, 97 Ko devenaient 14 Mo d'extraction.
-        nested = ('# 1 "pp.cpp"\nint a;\n# 1 "pp.cpp" 1\nint a;\n# 1 "pp.cpp" 1\nint a;\n'
-                  '# 2 "pp.cpp" 2\n# 2 "pp.cpp" 2\nint b;\n# 1 "/usr/include/x.h" 1 3\nint h;\n'
-                  '# 3 "pp.cpp" 2\nint c;\n')
-        self.assertEqual("int a;\nint b;\nint c;", supervisor.c_student_segment(nested, "pp.cpp"))
-        # Budget en octets : dépassé, None (repli sur le texte brut) — sans avoir lu la suite.
-        self.assertIsNone(supervisor.c_student_segment(nested, "pp.cpp", budget=10))
-        self.assertEqual("int a;\nint b;\nint c;",
-                         supervisor.c_student_segment(nested, "pp.cpp", budget=30))
-
-    def test_c_preprocessor_segment_is_streamed_within_budget(self):
-        # Revue #246 : toute la sortie de `gcc -E` était décodée et découpée avant la borne ; des
-        # millions de lignes courtes coûtaient plus de 500 Mio au superviseur. En flux, la
-        # mémoire reste bornée par le budget, quelle que soit la longueur de la sortie.
-        # La lecture s'arrête aussi au premier octet au-delà du budget : 10 000 octets de lignes
-        # de 2 octets, soit 5 001 lignes consommées, jamais les 2 000 000.
-        import tracemalloc
-        consumed = 0
-
-        def lines():
-            nonlocal consumed
-            yield b'# 1 "pp.c"\n'
-            for _ in range(2_000_000):
-                consumed += 1
-                yield b"x\n"
-        tracemalloc.start()
-        try:
-            result = supervisor.c_student_segment(lines(), "pp.c", budget=10_000)
-            _current, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertIsNone(result)
-        self.assertLess(peak, 2 * 1024 * 1024)
-        self.assertEqual(5_001, consumed)
-
-    def test_cpp_const_overload_gives_one_stub(self):
-        api = {n: m for n, _c, m in supervisor.cpp_object_api(
-            "class Compteur {\n  int v;\npublic:\n  Compteur(int x) : v(x) {}\n"
-            "  int valeur() const { return v; }\n  int valeur() { return v; }\n};\n")}
-        self.assertEqual([("int", "valeur", [])], api["Compteur"])
-        # Sans directive conditionnelle : pas de préprocesseur (None), le texte brut est lu.
-        self.assertIsNone(supervisor.c_directives_only_source("int f(int x) { return x; }", "gcc",
-                                                              "-std=gnu17", ".", "c"))
-        self.assertTrue(supervisor.C_CONDITIONAL.search("int a;\n  #  ifdef X\n"))
-        self.assertFalse(supervisor.C_CONDITIONAL.search("#include <stdio.h>\n#define A 1\n"))
-
-    def test_default_arities(self):
-        self.assertEqual(0, supervisor.trailing_defaults("int a, int b"))
-        self.assertEqual(2, supervisor.trailing_defaults("int a, int b = 1, int c = 2"))
-        self.assertEqual(0, supervisor.trailing_defaults(""))
-        # Arité réduite gardée seulement sans conflit : déclaration explicite de même arité, ou
-        # deux entrées qui réduisent à la même signature (appel ambigu dans le serveur).
-        self.assertEqual(
-            [("int", "f", ["int", "int"]), ("int", "f", ["int"])],
-            supervisor.with_default_arities([("int", "f", ["int", "int"], 1),
-                                             ("int", "f", ["int"], 0)]))
-        self.assertEqual(
-            [("int", "g", ["int", "int"]), ("int", "g", ["int", "double"])],
-            supervisor.with_default_arities([("int", "g", ["int", "int"], 1),
-                                             ("int", "g", ["int", "double"], 1)]))
-        self.assertEqual(
-            [("long", "s", ["int", "int", "int"]), ("long", "s", ["int", "int"]), ("long", "s", ["int"])],
-            supervisor.with_default_arities([("long", "s", ["int", "int", "int"], 2)]))
-        # C# : une arité par paramètre optionnel de fin (lu par réflexion), la valeur par défaut
-        # complétée par le serveur, celle du code soumis.
-        opt = [("int", False), ("int", True), ("int", True)]
-        self.assertEqual([3, 2, 1], supervisor.cs_arities(opt))
-        self.assertEqual([2], supervisor.cs_arities([("int", True), ("int", False)]))
-        server = supervisor.cs_server_source()
-        self.assertIn("donnes[i] = i >= fournis ? attendus[i].DefaultValue", server)
-
-    def test_cpp_reference_parameters(self):
-        self.assertEqual(["int", "double"], supervisor._c_param_types("const int& x, const double &y"))
-        self.assertEqual(["int"], supervisor._c_param_types("const int &"))
-        self.assertEqual(["long"], supervisor._c_param_types("long const& x"))
-        # Non constante : la modification ne reviendrait pas au harnais — écartée.
-        self.assertIsNone(supervisor._c_param_types("int &a"))
-        self.assertIsNone(supervisor._c_param_types("int& a, const int& b"))
-        self.assertIsNone(supervisor._c_param_types("int&& x"))
-        self.assertIsNone(supervisor._c_param_types("int *x"))
-        # Construction testée sur des variables (lvalues), comme l'appel réel.
-        stacks, _ = supervisor.cpp_object_dispatch([("Rect", [["int"]], [])])
-        self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
-
-    def test_cpp_default_on_the_prototype_only(self):
-        # Revue #246 : prototype en haut (valeur par défaut), définition après `main` (sans).
-        src = ("int somme(int n, int acc = 0);\nint main() { return somme(3); }\n"
-               "int somme(int n, int acc) { return n == 0 ? acc : somme(n - 1, acc + n); }\n")
-        self.assertEqual([("int", "somme", ["int", "int"]), ("int", "somme", ["int"])],
-                         supervisor.c_signatures(src, cpp=True))
-        # En C, pas de valeur par défaut ; un prototype seul ne crée rien.
-        self.assertEqual([], supervisor.c_signatures("int f(int x);\n", cpp=True))
-        self.assertEqual([("int", "carre", ["int"])],
-                         supervisor.c_signatures("int carre(const int& x) { return x * x; }\n", cpp=True))
-
-    def test_go_promoted_methods_through_embedding(self):
-        src = ("type Rectangle struct {\n\tl, h int\n}\n"
-               "func (r *Rectangle) Aire() int { return r.l * r.h }\n"
-               "func (r Rectangle) Perimetre() int { return 2 * (r.l + r.h) }\n"
-               "type Carre struct {\n\t*Rectangle `json:\"r\"`\n\tnom string\n}\n"
-               "func NewCarre(c int) *Carre { return &Carre{&Rectangle{c, c}, \"c\"} }\n"
-               "func (c Carre) Perimetre(k int) int { return k }\n")
-        self.assertEqual({"Carre": ["Rectangle"]}, supervisor.go_embedded_types(src))
-        api = {t: m for t, _c, m in supervisor.go_object_api(src)}
-        # `Aire` promue ; `Perimetre` de Carre MASQUE celle de Rectangle (règle de Go).
-        self.assertEqual({("Perimetre", ("int",)), ("Aire", ())},
-                         {(m[1], tuple(m[2])) for m in api["Carre"]})
-
-    def test_go_ambiguous_promoted_methods_are_not_relayed(self):
-        """Même méthode promue par deux champs embarqués au même niveau : Go refuse le sélecteur
-        à l'usage, le serveur généré qui la relaie ne compilait pas (réponse juste → relecture)."""
-        src = ("type Moteur struct{ cv int }\nfunc (m Moteur) Puissance() int { return m.cv }\n"
-               "func (m Moteur) Cylindres() int { return 4 }\n"
-               "type Roues struct{ n int }\nfunc (r Roues) Puissance() int { return r.n }\n"
-               "type Voiture struct {\n\tMoteur\n\tRoues\n}\n"
-               "func NouvelleVoiture() *Voiture { return &Voiture{Moteur{90}, Roues{4}} }\n"
-               "func (v *Voiture) Vitesse() int { return v.Cylindres() * 10 }\n")
-        api = {t: m for t, _c, m in supervisor.go_object_api(src)}
-        self.assertEqual({"Vitesse", "Cylindres"}, {m[1] for m in api["Voiture"]})
-        own = {"A": set(), "B": {"f", "g"}, "C": {"f"}, "D": {"h"}, "E": {"f"}, "P": {"f"}}
-        # Ambigu au niveau le plus faible ; levé par une méthode propre ou un niveau plus faible.
-        self.assertEqual({"A": {"f"}}, supervisor.go_ambiguous_promotions(own, {"A": ["B", "C"]}))
-        self.assertEqual({}, supervisor.go_ambiguous_promotions(
-            dict(own, A={"f"}), {"A": ["B", "C"]}))
-        self.assertEqual({}, supervisor.go_ambiguous_promotions(
-            own, {"A": ["B", "D"], "D": ["E"]}))  # f à 1 (B) avant 2 (E)
-        # Deux chemins vers le même type au même niveau : deux champs, donc ambigu.
-        self.assertEqual({"A": {"h"}}, supervisor.go_ambiguous_promotions(
-            own, {"A": ["X", "Y"], "X": ["D"], "Y": ["D"]}))
-        # Cycle par pointeur : s'arrête.
-        self.assertEqual({}, supervisor.go_ambiguous_promotions(
-            {"P": {"f"}, "Q": set()}, {"P": ["Q"], "Q": ["P"]}))
 
     def test_rust_attribute_before_fn(self):
         self.assertEqual(["doubler", "tripler"], [n for _r, n, _t in supervisor.rust_signatures(
             "#[inline] pub fn doubler(x: i32) -> i32 { 2 * x }\n"
             "#[must_use] #[inline(always)] fn tripler(x: i32) -> i32 { 3 * x }\nfn main() {}\n")])
 
-    def test_go_method_with_unnamed_receiver(self):
-        src = ("type Calculatrice struct{}\n"
-               "func (Calculatrice) Additionner(a, b int) int { return a + b }\n"
-               "func (*Calculatrice) Un() int { return 1 }\n")
-        self.assertEqual({"Additionner", "Un"},
-                         {m[1] for m in supervisor.go_object_api(src)[0][2]})
 
     def test_rust_struct_with_attributes_or_restricted_visibility(self):
         for head in ("#[derive(Debug, Clone)] struct", "pub(crate) struct",
@@ -1232,10 +967,6 @@ class SignatureFormsTest(unittest.TestCase):
         self.assertFalse(supervisor.harness_mentions("/* abs */ return f(2) == 2;", "abs"))
         self.assertFalse(supervisor.harness_mentions('return s == "max" && r == `abs`', "max"))
         self.assertTrue(supervisor.harness_mentions("return max(f(1), 2) == 2 // max", "max"))
-        self.assertEqual((["max"], [], []), supervisor.go_hidden_names(
-            ["max"], "return max(PlusGrand(1, 5), 0) == 5"))
-        self.assertEqual(([], [], ["max"]), supervisor.go_hidden_names(
-            ["max"], "// max\nreturn PlusGrand(1, 5) == 5"))
 
     def test_java_default_method_through_a_parent_interface(self):
         polygone = ('Compiled from "S.java"\ninterface Polygone extends Forme, java.io.Serializable {\n}\n')
@@ -1424,50 +1155,6 @@ class InheritanceTest(unittest.TestCase):
         self.assertEqual("<T extends Base2>", supervisor.java_header(
             "class B<T extends Base2> {\n}\n")["tparams"])
 
-    def test_cpp_inherited_methods_public_base_only(self):
-        src = ("class Forme { public: Forme(int c) : c(c) {} int aire() { return c * c; }"
-               " protected: int c; };\n"
-               "class Carre : public Forme { public: Carre(int c) : Forme(c) {} };\n"
-               "class Cachee : Forme { public: Cachee(int c) : Forme(c) {} };\n"
-               "struct Ouverte : Forme { Ouverte(int c) : Forme(c) {} };\n")
-        api = {name: methods for name, _ctors, methods in supervisor.cpp_object_api(src)}
-        self.assertEqual([("int", "aire", [])], api["Carre"])
-        self.assertEqual([("int", "aire", [])], api["Ouverte"])
-        # Héritage privé (défaut d'une `class`) : aire() n'est pas appelable de l'extérieur.
-        self.assertNotIn("Cachee", api)
-
-    def test_cpp_derived_declaration_hides_every_base_overload_of_that_name(self):
-        # `aire(int)` dans Carre masque `aire()` de Forme (règle C++) : l'hériter quand même
-        # faisait générer au serveur `->aire()`, qui ne compile pas — 0 sur une réponse juste.
-        src = ("class Forme { public: Forme(int c) : c(c) {} int aire() { return c * c; }"
-               " int cote() { return c; } int f() { return 1; } protected: int c; };\n"
-               "class Carre : public Forme { public: Carre(int c) : Forme(c) {}"
-               " int aire(int k) { return k * cote(); } int g = f(); };\n"
-               "class Rond : public Forme { public: Rond(int c) : Forme(c) {}"
-               " using Forme::aire; int aire(int k) { return k; } };\n"
-               "class Cache : public Forme { public: Cache(int c) : Forme(c) {}"
-               " private: void cote(std::string s) {} };\n")
-        api = {name: {(n, tuple(t)) for _r, n, t in methods}
-               for name, _ctors, methods in supervisor.cpp_object_api(src)}
-        self.assertNotIn(("aire", ()), api["Carre"])
-        self.assertIn(("aire", ("int",)), api["Carre"])
-        # Un appel dans un corps (`cote()`) ou un champ initialisé (`g = f()`) ne déclare rien.
-        self.assertIn(("cote", ()), api["Carre"])
-        self.assertIn(("f", ()), api["Carre"])
-        # `using Forme::aire;` rend les surcharges de la base visibles.
-        self.assertIn(("aire", ()), api["Rond"])
-        # Une déclaration privée, même non transportable, masque aussi.
-        self.assertNotIn(("cote", ()), api["Cache"])
-
-    def test_cpp_abstract_base_lends_its_methods(self):
-        src = ("class Forme { public: virtual int aire() = 0; int double_aire() { return 2 * aire(); } };\n"
-               "class Carre : public Forme { public: Carre(int c) : c(c) {} int aire() { return c * c; }"
-               " private: int c; };\n")
-        api = {name: methods for name, _ctors, methods in supervisor.cpp_object_api(src)}
-        self.assertNotIn("Forme", api)
-        self.assertEqual({("int", "aire", ()), ("int", "double_aire", ())},
-                         {(r, n, tuple(t)) for r, n, t in api["Carre"]})
-
 
 class RemoveTreeTest(unittest.TestCase):
     """Revue #246 : shutil.rmtree, récursif sous le Python des images, levait RecursionError sur
@@ -1587,44 +1274,6 @@ class ObjectApiTest(unittest.TestCase):
            "    int secret() { return 1; }\n};\n\n"
            "int doubler(int n) { return n * 2; }\n")
 
-    def test_go_fields_and_api(self):
-        self.assertEqual(supervisor.go_struct_fields(self.GO),
-                         {"Rectangle": [("largeur", "int"), ("hauteur", "int")]})
-        # Le dernier membre dit si le constructeur rend un POINTEUR : l'aiguillage doit le savoir
-        # pour ne pas prendre l'adresse d'une adresse.
-        self.assertEqual(supervisor.go_object_api(self.GO),
-                         [("Rectangle", [("NewRectangle", ["int", "int"], False)],
-                           [("int", "aire", [])])])
-
-    def test_go_type_without_constructor_stays_proxied(self):
-        # L'idiome Go : pas de constructeur, un littéral à champs nommés. Refuser ce cas
-        # écartait la forme que les profs écrivent (et celle du quiz de démo).
-        without_ctor = self.GO.replace(
-            "func NewRectangle(l int, h int) Rectangle {\n"
-            "\treturn Rectangle{largeur: l, hauteur: h}\n}\n\n", "")
-        self.assertEqual(supervisor.go_object_api(without_ctor),
-                         [("Rectangle", [], [("int", "aire", [])])])
-
-    def test_go_stub_captures_fields(self):
-        obj_list = supervisor.go_object_api(self.GO)
-        field_list = supervisor.go_struct_fields(self.GO)
-        stub_src = supervisor.go_object_stub(obj_list, field_list)
-        # Le bouchon MIROITE les champs (le harnais écrit son littéral habituel) et la méthode
-        # construit l'objet CHEZ l'étudiant au moment de l'appel.
-        self.assertIn("type Rectangle struct {\n    largeur int\n    hauteur int\n}", stub_src)
-        self.assertIn('mooditNouvelle("Rectangle", []interface{}{o.largeur, o.hauteur})', stub_src)
-        # La fonction-constructeur reste proxifiée, en relisant les champs du résultat.
-        self.assertIn('mooditChamps("NewRectangle"', stub_src)
-
-    def test_go_dispatch_covers_literal_method_and_constructor(self):
-        obj_list = supervisor.go_object_api(self.GO)
-        field_list = supervisor.go_struct_fields(self.GO)
-        new_branch, method_branch = supervisor.go_object_dispatch(obj_list, field_list)
-        self.assertIn('case "Rectangle":', new_branch)
-        self.assertIn('case "NewRectangle":', new_branch)
-        # La boucle des méthodes ne doit PAS être sautée pour un type à champs capturés : elle
-        # l'était, et tout appel de méthode remontait « methode inconnue ».
-        self.assertIn('case "Rectangle.aire":', method_branch)
 
     def test_rust_fields_and_api(self):
         self.assertEqual(supervisor.rust_struct_fields(self.RUST),
@@ -1689,56 +1338,6 @@ class ObjectApiTest(unittest.TestCase):
         self.assertIn('"method|Rectangle.aire" =>', branches)
         self.assertNotIn("unsafe", stub_src + stacks + branches)
 
-    def test_cpp_class_spans_and_api(self):
-        self.assertEqual(len(supervisor.cpp_class_spans(self.CPP)), 1)
-        self.assertEqual(supervisor.cpp_object_api(self.CPP),
-                         [("Rectangle", [["int", "int"]], [("int", "aire", [])])])
-
-    def test_forward_declaration_before_anonymous_namespace(self):
-        # `struct Noeud;` puis `namespace {` : « la première `{` après l'en-tête » donnait tout
-        # l'espace de noms à Noeud, et sa fonction et sa struct disparaissaient (0 au cas).
-        src = supervisor.blank_code(
-            "struct Noeud;\nnamespace {\nint doubler(int n) { return 2 * n; }\n"
-            "struct Boite { int v; int lire() { return v; } };\n}\n")
-        spans = supervisor.cpp_class_spans(src)
-        self.assertEqual([src.index("{ int v;")], [begin for begin, _ in spans])
-        self.assertEqual([("int", "doubler", ["int"])], supervisor.c_signatures(src, cpp=True))
-        self.assertEqual([("Boite", [[]], [("int", "lire", [])])], supervisor.cpp_object_api(src))
-
-    def test_cpp_private_method_excluded(self):
-        _, _, method_list = supervisor.cpp_object_api(self.CPP)[0]
-        self.assertEqual([n for _, n, _ in method_list], ["aire"])
-
-    def test_cpp_method_not_taken_for_free_function(self):
-        # Sans ce filtre, `int aire()` passait pour une fonction de premier niveau et le bouchon
-        # généré appelait `aire()` sans objet : le code soumis ne compilait plus.
-        self.assertEqual(supervisor.c_signatures(self.CPP, cpp=True),
-                         [("int", "doubler", ["int"])])
-        self.assertIn(("int", "aire", []), supervisor.c_signatures(self.CPP))
-
-    def test_cpp_stub_and_dispatch(self):
-        obj_list = supervisor.cpp_object_api(self.CPP)
-        stub_src = supervisor.cpp_object_stub(obj_list)
-        self.assertIn("class Rectangle {", stub_src)
-        self.assertIn('"%s|new|Rectangle(int,int)|%d|%d"', stub_src)
-        stacks, branches = supervisor.cpp_object_dispatch(obj_list)
-        self.assertIn("static ::Rectangle **moodit_objets_Rectangle = 0;", stacks)
-        self.assertIn('moodit_egal(moodit_nom, "Rectangle.aire()")', branches)
-
-    def test_java_stub_when_public_class_is_the_object(self):
-        # Classe publique `Rectangle`, AUCUNE méthode statique : le bouchon de premier niveau
-        # doit porter le constructeur et les méthodes, sinon la question était refusée.
-        source = supervisor.java_stub_source(
-            "Rectangle", [], (), [["int", "int"]], [("int", "aire", [])])
-        self.assertIn("public Rectangle(int a0, int a1) {", source)
-        self.assertIn('MooditRpc.nouvelle("Rectangle(int,int)"', source)
-        self.assertIn("public int aire() {", source)
-        self.assertNotIn("private Rectangle() {}", source)
-
-    def test_java_stub_without_object_keeps_private_constructor(self):
-        source = supervisor.java_stub_source("Solution", [("int", "doubler", ["int"])])
-        self.assertIn("private Solution() {}", source)
-
 
 class TypeAndIdiomGenerationTest(unittest.TestCase):
     """Types de retour et idiomes que la première version du générateur ne savait pas produire.
@@ -1746,17 +1345,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
     Chacun rendait « Échec de compilation » à un étudiant dont le code était juste : ce sont les
     régressions les plus coûteuses du chemin non falsifiable, et aucune n'était mesurée."""
 
-    def test_java_return_types_without_reserved_word(self):
-        # `long`, `double` et `boolean` sont des mots réservés : le nom de la méthode RPC ne peut
-        # pas être dérivé du type. `MooditRpc.double(…)` ne compilait pas.
-        for ret, expected in (("int", "MooditRpc.integer("), ("long", "MooditRpc.long_("),
-                                ("double", "MooditRpc.double_("),
-                                ("boolean", "MooditRpc.boolean_("),
-                                ("java.lang.String", "MooditRpc.string(")):
-            source = supervisor.java_stub_source("Solution", [(ret, "f", ["int"])])
-            self.assertIn(expected, source, ret)
-            for reserve in ("MooditRpc.double(", "MooditRpc.long(", "MooditRpc.boolean("):
-                self.assertNotIn(reserve, source)
 
     def test_rust_method_passes_its_arguments(self):
         obj_list = [("Compteur", [], [("i32", "plus", ["i32"])])]
@@ -1774,36 +1362,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         self.assertEqual(branches.count('"new|Rectangle::new" =>'), 1)
         self.assertEqual(branches.count('"new|Rectangle" =>'), 1)
 
-    def test_go_pointer_receiver(self):
-        source = ("package main\n\n"
-                  "type Compteur struct {\n\tvaleur int\n}\n\n"
-                  "func NewCompteur(v int) *Compteur {\n\treturn &Compteur{valeur: v}\n}\n\n"
-                  "func (c *Compteur) Plus(n int) int { return c.valeur + n }\n")
-        # Le constructeur rendant *T était ignoré, donc le type n'était pas proxifié du tout.
-        obj_list = supervisor.go_object_api(source)
-        self.assertEqual(obj_list, [("Compteur", [("NewCompteur", ["int"], True)],
-                                   [("int", "Plus", ["int"])])])
-        # Un récepteur pointeur n'écarte plus la capture de champs : la modification de l'objet
-        # est reportée par relecture des champs (test_go_pointer_receiver_keeps_field_capture).
-        self.assertEqual(supervisor.go_capture_fields(source), {"Compteur": [("valeur", "int")]})
-        self.assertEqual(supervisor.go_pointer_methods(source), {("Compteur", "Plus")})
-        # Et l'objet est stocké par POINTEUR : une méthode à récepteur pointeur ne peut pas être
-        # appelée sur le résultat d'une assertion de type, qui n'est pas adressable.
-        new_branch, method_branch = supervisor.go_object_dispatch(obj_list, {})
-        self.assertIn("mooditObjets = append(mooditObjets, moodit_cree)", new_branch)
-        # Poignée 0 réservée : un bouchon à valeur zéro (`&C{}`) n'adresse aucun objet soumis.
-        server = supervisor.go_server_source([], [("Compte", [("NouveauCompte", [], True)], [])], {})
-        self.assertIn("var mooditObjets = []interface{}{nil}", server)
-        self.assertIn(".(*Compteur).Plus(", method_branch)
-        self.assertIn("func NewCompteur(a0 int) *Compteur {",
-                      supervisor.go_object_stub(obj_list, {}))
-
-    def test_go_value_receiver_keeps_field_capture(self):
-        source = ("package main\n\n"
-                  "type Rectangle struct {\n\tlargeur int\n\thauteur int\n}\n\n"
-                  "func (r Rectangle) aire() int { return r.largeur * r.hauteur }\n")
-        self.assertEqual(supervisor.go_pointer_methods(source), set())
-        self.assertIn("Rectangle", supervisor.go_capture_fields(source))
 
     def test_double_keeps_its_precision(self):
         # `%g` s'arrête à 6 chiffres significatifs, pour les arguments COMME pour les retours :
@@ -1879,34 +1437,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
             self.assertIn('expect("[MOODIT]', stub_src)
         self.assertRegex(stub_src, r'let moodit_c_x = .*expect\("\[MOODIT\] valeur illisible"\)')
 
-    def test_go_exact_integers_beyond_two_to_the_53(self):
-        # Le JSON décodé dans un interface{} donne un float64 : au-delà de 2^53, une somme de
-        # grands nombres revenait fausse, et une réponse juste était notée fausse.
-        self.assertEqual(supervisor.GO_CONV["int64"], "mooditEntier(%s)")
-        self.assertEqual(supervisor.GO_CONV["int"], "int(mooditEntier(%s))")
-        for source in (supervisor.go_grader_source([("int64", "somme", ["int64"])], "true", "N"),
-                       supervisor.go_server_source([("int64", "somme", ["int64"])])):
-            self.assertIn(".UseNumber()", source)
-            self.assertIn("func mooditEntier(", source)
-            # Strict : une valeur non entière arrête le noteur, jamais tronquée (faux réussi).
-            self.assertIn('panic("moodit: valeur non entière")', source)
-            self.assertNotIn("int64(f)", source)
-            # Une seule table de conversion : l'aiguillage du serveur avait la sienne, restée sur
-            # la lecture en flottant. Aucun chemin ne doit lire un entier autrement.
-            self.assertNotIn("int64(mooditNombre(", source)
-            self.assertNotIn("int(mooditNombre(", source)
-        self.assertIn("mooditValeur = somme(mooditEntier(mooditDemande.Args[0]))",
-                      supervisor.go_server_source([("int64", "somme", ["int64"])]))
-
-    def test_go_pointer_constructor_with_field_capture(self):
-        # La branche à poignée gardait la signature du constructeur, pas celle-ci : un harnais
-        # rangeant le résultat dans un *T ne compilait que d'un côté.
-        obj_list = [("Rectangle", [("NewRectangle", ["int", "int"], True)],
-                   [("int", "aire", [])])]
-        field_list = {"Rectangle": [("largeur", "int"), ("hauteur", "int")]}
-        stub_src = supervisor.go_object_stub(obj_list, field_list)
-        self.assertIn("func NewRectangle(a0 int, a1 int) *Rectangle {", stub_src)
-        self.assertIn("return &Rectangle{", stub_src)
 
     def test_csharp_double_exact_round_trip(self):
         # Le format « G » par défaut n'est pas garanti exact. Et c'est « G17 », pas « R » : la
@@ -1969,11 +1499,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         # Cause racine de trois tours de correctifs : une table dupliquée reste en arrière au
         # changement d'invariant suivant. Le garde-fou utile n'est pas « ce générateur-là utilise
         # la table » mais « il n'existe AUCUNE table littérale hors des constantes ».
-        for t in supervisor.GO_CONV:
-            self.assertIn(supervisor.GO_CONV[t] % "v",
-                          supervisor.go_grader_source([(t, "f", [])], "true", "N"))
-            self.assertIn(supervisor.GO_CONV[t] % "mooditDemande.Args[0]",
-                          supervisor.go_server_source([("int", "f", [t])]))
         for t in supervisor.RUST_CONV:
             expected = supervisor.RUST_CONV[t] % 'args.next().unwrap_or("")'
             self.assertIn(expected,
@@ -1984,34 +1509,22 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         with open(supervisor.__file__, encoding="utf-8") as f:
             source = f.read()
         # Une seule DÉFINITION par table, et aucune copie littérale ailleurs.
-        for fingerprint in ('"long": "atol"', '"int64": "mooditEntier', '"bool": "%s.parse::<bool>'):
+        for fingerprint in ('"long": "atol"', '"bool": "%s.parse::<bool>'):
             self.assertEqual(source.count(fingerprint), 1, fingerprint)
 
-    def test_go_unrepresentable_value_does_not_block_the_pair(self):
-        # json.Marshal échoue sur NaN et ±Inf : l'erreur ignorée donnait une ligne vide, que le
-        # décodeur d'en face rejette — les deux processus s'attendaient jusqu'au temps limite.
-        grader_dir = supervisor.go_grader_source([("float64", "moyenne", [])], "true", "N")
-        self.assertIn("errReq != nil", grader_dir)
-        self.assertIn("errRep != nil", supervisor.go_server_source([("float64", "moyenne", [])]))
 
     # Liste UNIQUE des répartiteurs. Ajouter un langage sans tenir l'invariant fait échouer la
     # CI : c'est le seul garde-fou qui ferme vraiment le motif « invariant tenu presque partout »,
     # celui qui a produit quatre des cinq tours de correctifs de cette série.
     DISPATCHERS = (
         ("java", lambda: supervisor.java_server_source(["Solution"])),
-        ("go", lambda: supervisor.go_server_source([("int", "f", [])])),
-        ("go objets", lambda: supervisor.go_server_source(
-            [], [("R", [], [("int", "m", [])])], {"R": [("c", "int")]})),
+        ("go", lambda: open(supervisor.GO_RT, encoding="utf-8").read()),
         ("rust", lambda: supervisor.rust_server_source([("i32", "f", [])], "fn f() {}")),
         ("rust objets", lambda: supervisor.rust_server_source(
             [], "struct R { c: i32 }", [("R", [], [("i32", "m", [])])], {"R": [("c", "i32")]})),
         ("csharp", lambda: supervisor.cs_server_source()),
         ("c", lambda: supervisor.c_server_source([("int", "f", [])], "int f(void){return 1;}")),
-        ("cpp", lambda: supervisor.c_server_source(
-            [("int", "f", [])], "int f(void){return 1;}", cpp=True)),
-        ("cpp objets", lambda: supervisor.c_server_source(
-            [], "class R { public: R(int a){} int m(){return 1;} };", cpp=True,
-            obj_list=[("R", [["int"]], [("int", "m", [])])])),
+        ("cpp", lambda: supervisor.cpp_server_source(cpp_model(), CPP_SRC)),
     )
 
     def test_every_reply_is_self_framed(self):
@@ -2035,6 +1548,7 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
         # échapper un site réécrit `Console.Out.WriteLine(reponse)` (sans saut de ligne AVANT).
         emitted = _re.compile(
             r"(?P<call>System[.]out[.]print(?:ln|f)?|fmt[.]F?Print(?:ln|f)?|\bprint(?:ln)?!"
+            r"|\b(?:sortie|os[.]Stdout)[.]WriteString"
             r"|\bwrite(?:ln)?!|Console[.](?:Out[.])?Write(?:Line)?"
             r"|\b(?:moodit_)?(?:printf|puts|fputs|fprintf|putchar|fputc|fwrite))[(]")
         for ident, factory in self.DISPATCHERS:
@@ -2108,25 +1622,6 @@ class TypeAndIdiomGenerationTest(unittest.TestCase):
                     "fn doubler(n: i32) -> i32 { n * 2 }\n")
         self.assertEqual([n for _, n, _ in supervisor.rust_signatures(nested)], ["doubler"])
 
-    def test_cpp_digit_separator(self):
-        # `1'000` : l'apostrophe n'ouvre pas de littéral. Elle faisait avaler la fin du
-        # fichier par la plage de classe, et la fonction libre suivante disparaissait.
-        source = ("class Grand {\npublic:\n    Grand() {}\n"
-                  "    int mille() { return 1'000; }\n};\n\n"
-                  "int doubler(int n) { return n * 2; }\n")
-        self.assertEqual(supervisor.c_signatures(source, cpp=True),
-                         [("int", "doubler", ["int"])])
-
-    def test_shared_brace_matching(self):
-        # Le même balayage sert aux quatre endroits qui appariaient des accolades à la main.
-        source = ("class Rectangle {\n    int largeur, hauteur;\npublic:\n"
-                  "    Rectangle(int l, int h) : largeur(l), hauteur(h) {}\n"
-                  "    int aire() { return largeur * hauteur; }\n"
-                  "    char ouvrante() { return '{'; }\n};\n\n"
-                  "int doubler(int n) { return n * 2; }\n")
-        self.assertEqual(supervisor.c_signatures(source, cpp=True),
-                         [("int", "doubler", ["int"])])
-        self.assertEqual([c for c, _, _ in supervisor.cpp_object_api(source)], ["Rectangle"])
 
     def test_rpc_verdict_fails_closed(self):
         # Le nonce ne vaut verdict que s'il occupe UNE LIGNE ENTIERE du stderr du noteur : en
@@ -2306,145 +1801,6 @@ class WithoutCommentsTest(unittest.TestCase):
         # Et une methode COMMENTEE disparait du texte que lit le chemin direct.
         with_dead = cleaned + "// static int Morte(int n) { return 0; }" + chr(10)
         self.assertNotIn("Morte", supervisor.cs_strip_comments(with_dead))
-
-
-class CoverageGoTest(unittest.TestCase):
-    """Formes Go LÉGITIMES non reconnues (revue #246) : `Rect{L: 3, H: 4}.Aire() == 12` était
-    « undefined: Rect » dans le harnais, donc 0 sur une réponse juste."""
-
-    NL, TAB = chr(10), chr(9)
-
-    def src(self, *lines):
-        return supervisor.blank_code(self.NL.join(lines) + self.NL, backticks=True)
-
-    def extra_field(self, *methods):
-        return self.src("package main", "", "type Rect struct {",
-                        self.TAB + "L, H  int", self.TAB + "histo []int", "}", "", *methods)
-
-    # ── Forme 1 : champ non transportable ──────────────────────────────────────────────
-    def test_non_transportable_field_is_omitted_from_the_mirror(self):
-        source = self.extra_field("func (r Rect) Aire() int { return r.L * r.H }")
-        self.assertEqual(supervisor.go_struct_layout(source),
-                         {"Rect": ([("L", "int"), ("H", "int")], ["histo"])})
-        # go_struct_fields garde son sens (structures TOUT transportables) ; la capture admet
-        # la structure, sans le champ omis.
-        self.assertEqual(supervisor.go_struct_fields(source), {})
-        fields = supervisor.go_capture_fields(source)
-        self.assertEqual(fields, {"Rect": [("L", "int"), ("H", "int")]})
-        obj_list = supervisor.go_object_api(source)
-        self.assertEqual(obj_list, [("Rect", [], [("int", "Aire", [])])])
-        stub = supervisor.go_object_stub(obj_list, fields, supervisor.go_pointer_methods(source))
-        self.assertIn("type Rect struct {\n    L int\n    H int\n}", stub)
-        # Le harnais qui nommerait `histo` ne compile pas (« unknown field ») : jamais forgé.
-        self.assertNotIn("histo", stub)
-        new_branch, _ = supervisor.go_object_dispatch(obj_list, fields)
-        self.assertIn("&Rect{L: int(mooditEntier(mooditDemande.Args[0])), "
-                      "H: int(mooditEntier(mooditDemande.Args[1]))}", new_branch)
-        self.assertNotIn("histo", new_branch)
-
-    def test_non_transportable_field_with_pointer_method_is_not_captured(self):
-        # Objet reconstruit à chaque appel : ce qu'une méthode à récepteur pointeur écrirait
-        # dans `histo` serait perdu en silence. Pas de capture (comportement d'avant).
-        source = self.extra_field(
-            "func (r *Rect) Noter(v int) int { r.histo = append(r.histo, v); return len(r.histo) }",
-            "func (r Rect) Aire() int { return r.L * r.H }")
-        self.assertEqual(supervisor.go_capture_fields(source), {})
-        self.assertEqual(supervisor.go_object_api(source), [])
-
-    def test_non_transportable_field_with_constructor_keeps_its_handle(self):
-        # Le constructeur peut initialiser le champ omis : l'objet reste à POIGNÉE, chez
-        # l'étudiant, comme avant.
-        source = self.extra_field(
-            "func NewRect(l, h int) *Rect { return &Rect{L: l, H: h, histo: []int{1}} }",
-            "func (r Rect) Aire() int { return r.L * r.H }")
-        self.assertEqual(supervisor.go_capture_fields(source), {})
-        obj_list = supervisor.go_object_api(source)
-        self.assertEqual(obj_list, [("Rect", [("NewRect", ["int", "int"], True)],
-                                     [("int", "Aire", [])])])
-        self.assertIn("__h int", supervisor.go_object_stub(obj_list, {}))
-
-    def test_field_type_with_spaces_is_one_field(self):
-        # `ch chan int` était découpé en deux champs `ch int` et `chan int` (mot-clé).
-        source = self.src("type T struct {", self.TAB + "ch chan int", self.TAB + "n int", "}")
-        self.assertEqual(supervisor.go_struct_layout(source),
-                         {"T": ([("n", "int")], ["ch"])})
-        # Un champ EMBARQUÉ écarte toujours la structure (méthodes promues).
-        self.assertEqual(supervisor.go_struct_layout(
-            self.src("type C struct {", self.TAB + "*Rect", "}")), {})
-
-    def test_semicolon_separated_fields_are_all_read(self):
-        # `X int; Y int` : X prenait le type « int; Y int » (omis) et Y disparaissait ;
-        # `n int;` (habitude du C) devenait un champ de type « int; ». Réponse juste notée 0.
-        self.assertEqual(supervisor.go_struct_layout("type Point struct { X int; Y int }\n"),
-                         {"Point": ([("X", "int"), ("Y", "int")], [])})
-        self.assertEqual(supervisor.go_struct_layout(
-            self.src("type Compteur struct {", self.TAB + "n int;", self.TAB + "h []int; k string", "}")),
-            {"Compteur": ([("n", "int"), ("k", "string")], ["h"])})
-        # Le refus cite le champ non transportable seul, pas la ligne entière.
-        pile = ("type Pile struct {\n    elems []int; n int\n}\n"
-                "func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }\n")
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.check_go_uncapturable_types(
-                supervisor.blank_code(pile, backticks=True), "p := Pile{}\nreturn p.Taille() == 0")
-        self.assertIn("(`elems []int`)", str(refused.exception))
-        self.assertEqual(list(supervisor.go_field_lines(" a int; ;b int // c; d\n\n")),
-                         ["a int", "b int"])
-
-    def test_field_line_is_linear(self):
-        # Ligne de champ démesurée : le motif ne revient jamais en arrière sur ses blancs.
-        long_line = self.src("type T struct {", "a b" + " " * 200_000 + "c", "}")
-        self.assertEqual(supervisor.go_struct_layout(long_line), {"T": ([], ["a"])})
-
-    # ── Forme 2 : groupe `type ( … )` ─────────────────────────────────────────────────
-    GROUPED = ("package main", "", "type (",
-               "\tRect struct {", "\t\tL, H int", "\t\tpos  struct{ x int }", "\t}",
-               "\tCarre struct {", "\t\tC int", "\t}",
-               "\tNombre = int", ")", "",
-               "func (r Rect) Aire() int { return r.L * r.H }",
-               "func (c *Carre) Aire() int { return c.C * c.C }")
-
-    def test_grouped_type_specs_are_seen(self):
-        source = self.src(*self.GROUPED)
-        view = supervisor.go_type_view(source)
-        self.assertIn("type Rect struct {", view)
-        self.assertIn("type Carre struct {", view)
-        # Un champ `pos struct{…}` d'une structure du groupe n'est pas un type.
-        self.assertNotIn("type pos", view)
-        # Rect a un champ anonyme `struct{…}` : écarté de la capture (corps à accolades), mais
-        # Carre est lu, champs et méthode à récepteur pointeur compris.
-        self.assertEqual(supervisor.go_capture_fields(source), {"Carre": [("C", "int")]})
-        self.assertEqual(supervisor.go_object_api(source),
-                         [("Carre", [], [("int", "Aire", [])])])
-        simple = self.src("type (", "\tRect struct {", "\t\tL, H int", "\t}", ")", "",
-                          "func (r Rect) Aire() int { return r.L * r.H }")
-        self.assertEqual(supervisor.go_object_api(simple), [("Rect", [], [("int", "Aire", [])])])
-        self.assertEqual(supervisor.go_capture_fields(simple),
-                         {"Rect": [("L", "int"), ("H", "int")]})
-        # Le même type n'apparaît pas deux fois, et sans groupe la source est inchangée.
-        self.assertEqual(supervisor.go_type_view("type T struct{}\n"), "type T struct{}\n")
-        self.assertEqual(supervisor.go_type_view(None), "")
-
-    def test_grouped_embedding_is_seen(self):
-        source = self.src("type (", "\tRect struct {", "\t\tL, H int", "\t}",
-                          "\tCarre struct {", "\t\tRect", "\t}", ")", "",
-                          "func (r Rect) Aire() int { return r.L * r.H }",
-                          "func NewCarre(c int) Carre { return Carre{Rect{c, c}} }")
-        self.assertEqual(supervisor.go_embedded_types(source), {"Carre": ["Rect"]})
-        api = {t: m for t, _c, m in supervisor.go_object_api(source)}
-        self.assertEqual(api["Carre"], [("int", "Aire", [])])
-
-    def test_unclosed_type_groups_are_linear(self):
-        # 100 Ko de `type (` jamais fermés : la première ouverture sans fermeture arrête tout.
-        source = "type (\n\tA struct {\n" * 8_000
-        self.assertEqual(supervisor.go_object_api(source), [])
-        # Et un groupe FERMÉ de milliers de structures : coût linéaire (un rapport de ~1 ; 16
-        # en quadratique).
-        ratio = growth_ratio(
-            supervisor.go_object_api,
-            lambda n: ("type (\n" + "".join("\tA%d struct {\n\t\tx int\n\t}\n" % i
-                                            for i in range(n)) + ")\n",),
-            500, 8_000)
-        self.assertLess(ratio, 4, "groupe de types quadratique (rapport %.1f)" % ratio)
 
 
 class PackageJavaTest(unittest.TestCase):
@@ -2715,45 +2071,6 @@ class CoverageRound59Test(unittest.TestCase):
             "func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }\n\n"
             "func (p Pile) Taille() int { return len(p.elems) }\n")
 
-    def test_go_stack_without_constructor_is_refused_when_named(self):
-        extraction = supervisor.blank_code(self.PILE, backticks=True)
-        self.assertEqual(supervisor.go_object_api(extraction), [])
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.check_go_uncapturable_types(
-                extraction, "p := Pile{}\np.Empiler(3)\nreturn p.Taille() == 1")
-        message = str(refused.exception)
-        for word in ("`Pile`", "`elems []int`", "récepteur pointeur", "func NewPile() *Pile"):
-            self.assertIn(word, message)
-        # Le harnais ne le nomme pas (ou seulement en commentaire, en chaîne) : pas de refus.
-        for harness in ("return true", "// Pile\nreturn true", 'return "Pile" != ""'):
-            supervisor.check_go_uncapturable_types(extraction, harness)
-
-    def test_go_stack_forms_that_stay_notable_are_not_refused(self):
-        harness = "p := Pile{}\nreturn p.Taille() == 0"
-        # Avec un constructeur : poignée, comme avant.
-        with_ctor = self.PILE + "\nfunc NewPile() *Pile { return &Pile{} }\n"
-        supervisor.check_go_uncapturable_types(supervisor.blank_code(with_ctor, backticks=True), harness)
-        # Sans récepteur pointeur : miroitée sans le champ omis (go_capture_fields).
-        values = self.PILE.replace("func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }",
-                                   "func (p Pile) Vide() bool { return len(p.elems) == 0 }")
-        supervisor.check_go_uncapturable_types(supervisor.blank_code(values, backticks=True), harness)
-        # Tous les champs transportables : capture avec relecture des champs.
-        simple = self.PILE.replace("elems []int", "n int").replace(
-            "append(p.elems, x)", "p.n").replace("len(p.elems)", "p.n").replace("p.elems =", "p.n +=")
-        supervisor.check_go_uncapturable_types(supervisor.blank_code(simple, backticks=True), harness)
-
-    def test_go_object_stub_docstring_matches_capture(self):
-        # Structure à champ non transportable SANS récepteur pointeur ni constructeur : miroitée
-        # sans ce champ (la docstring de go_object_stub le dit désormais).
-        values = self.PILE.replace("func (p *Pile) Empiler(x int) { p.elems = append(p.elems, x) }",
-                                   "func (p Pile) Vide() bool { return len(p.elems) == 0 }")
-        extraction = supervisor.blank_code(values, backticks=True)
-        fields = supervisor.go_capture_fields(extraction)
-        self.assertEqual(fields, {"Pile": []})
-        stub = supervisor.go_object_stub(supervisor.go_object_api(extraction), fields)
-        self.assertIn("type Pile struct {", stub)
-        self.assertNotIn("elems", stub)
-        self.assertIn("miroitée SANS ce", supervisor.go_object_stub.__doc__)
 
 class IncompleteGradingTest(unittest.TestCase):
     """Une PANNE ne doit jamais devenir une note ; une panne PROVOQUEE ne doit jamais devenir un
@@ -2802,140 +2119,6 @@ class CoverageCppJavaTest(unittest.TestCase):
 
     NL = chr(10)
 
-    def _api(self, src):
-        return {name: methods for name, _ctors, methods in supervisor.cpp_object_api(src)}
-
-    # 1. Retour déduit : refusé avec un message qui dit quoi écrire.
-    def test_deduced_return_called_by_harness_is_refused_with_a_fix(self):
-        src = "auto doubler(int n) { return n * 2; }" + self.NL
-        methods = supervisor.c_signatures(src, cpp=True)
-        self.assertEqual(methods, [])
-        message = supervisor.cpp_deduced_return_refusal(src, "return doubler(4) == 8;", methods,
-                                                        supervisor.cpp_object_api(src))
-        self.assertIn("« doubler »", message)
-        self.assertIn("int doubler(int n)", message)
-        self.assertIn("auto doubler(int n) -> int", message)
-
-    def test_deduced_return_not_called_or_relayed_is_not_refused(self):
-        src = self.NL.join(["auto aide(int n) { return n + 1; }",
-                            "auto max(int a, int b) { return a > b ? a : b; }",
-                            "int f(int n) { return aide(n); }", ""])
-        methods = supervisor.c_signatures(src, cpp=True)
-        # Fonction d'aide que le harnais n'appelle pas, et `std::max` qui n'appelle pas la
-        # `max` soumise : rien à refuser.
-        self.assertIsNone(supervisor.cpp_deduced_return_refusal(
-            src, "return f(1) == 2 && std::max(1, 2) == 2;", methods, []))
-        # Retour écrit en fin de signature : admis, donc relayé, donc jamais refusé.
-        trailing = "auto doubler(int n) -> int { return n * 2; }" + self.NL
-        relayed = supervisor.c_signatures(trailing, cpp=True)
-        self.assertEqual(relayed, [("int", "doubler", ["int"])])
-        self.assertIsNone(supervisor.cpp_deduced_return_refusal(
-            trailing, "return doubler(4) == 8;", relayed, []))
-
-    def test_deduced_return_method_called_by_harness_is_refused(self):
-        src = self.NL.join(["struct R {", "    auto aire() const { return 6; }", "};", ""])
-        message = supervisor.cpp_deduced_return_refusal(
-            src, "return R().aire() == 6;", [], supervisor.cpp_object_api(src))
-        self.assertIn("« aire »", message)
-
-    # 2. `using` d'un espace de noms au premier niveau.
-    def test_using_declaration_imports_a_namespaced_function(self):
-        src = self.NL.join(["namespace util {", "    int doubler(int n) { return n * 2; }",
-                            "    int autre(int n) { return n; }", "}",
-                            "using util::doubler;", ""])
-        self.assertEqual(supervisor.c_signatures(src, cpp=True), [])
-        methods, objects, scopes = supervisor.cpp_namespace_imports(src)
-        self.assertEqual(methods, [("int", "doubler", ["int"])])     # `autre` non importée
-        self.assertEqual(objects, [])
-        self.assertEqual(scopes, {("doubler", ("int",)): "util"})
-        server = supervisor.c_server_source(methods, src, cpp=True, scopes=scopes)
-        self.assertIn("::util::doubler(moodit_a0)", server)
-        # Le noteur garde le nom que le harnais écrit.
-        grader = supervisor.c_grader_source(methods, "return doubler(4) == 8;", "N", cpp=True)
-        self.assertIn("#define doubler moodit_f_doubler", grader)
-
-    def test_using_directive_imports_classes_and_functions(self):
-        src = self.NL.join(["namespace geo {", "    struct Rect {", "        int l, h;",
-                            "        Rect(int a, int b) { l = a; h = b; }",
-                            "        int aire() { return l * h; }", "    };",
-                            "    int carre(int n) { return n * n; }", "}",
-                            "using namespace geo;", "using namespace std;", ""])
-        methods, objects, scopes = supervisor.cpp_namespace_imports(src)
-        self.assertEqual(methods, [("int", "carre", ["int"])])
-        self.assertEqual([o[0] for o in objects], ["Rect"])
-        self.assertEqual(scopes["Rect"], "geo")
-        server = supervisor.c_server_source(methods, src, cpp=True, obj_list=objects,
-                                            scopes=scopes)
-        self.assertIn("::geo::Rect *moodit_o = moodit_cree< ::geo::Rect >", server)
-        self.assertIn("static ::geo::Rect **moodit_objets_Rect", server)
-        self.assertIn("::geo::carre(moodit_a0)", server)
-
-    def test_namespace_import_rules(self):
-        # Le premier niveau l'emporte ; un `using` dans une fonction n'importe rien ; `a::b`
-        # suit l'imbrication.
-        src = self.NL.join(["namespace a { namespace b { int f(int n) { return n; } } }",
-                            "namespace a::b { int g(int n) { return n; } }",
-                            "namespace c { int h(int n) { return n; } }",
-                            "int h(int n) { return 2 * n; }",
-                            "using namespace a::b;", "using namespace c;",
-                            "int k() {", "    using namespace d;", "    return 0;", "}", ""])
-        self.assertEqual([b[0] for b in supervisor.cpp_namespace_blocks(src)],
-                         ["a", "a::b", "a::b", "c"])
-        methods, _objects, scopes = supervisor.cpp_namespace_imports(
-            src, supervisor.c_signatures(src, cpp=True))
-        self.assertEqual([m[1] for m in methods], ["f", "g"])
-        self.assertEqual(scopes, {("f", ("int",)): "a::b", ("g", ("int",)): "a::b"})
-        self.assertEqual(supervisor.cpp_namespace_imports("int f(int n) { return n; }"),
-                         ([], [], {}))
-
-    # 3. Héritage multiple : toutes les bases sont suivies.
-    def test_method_of_second_base_is_inherited(self):
-        src = self.NL.join(["struct A { int un() { return 1; } };",
-                            "struct B { int deux() { return 2; } };",
-                            "struct C : A, B { };",
-                            "class P : public A, B { public: int trois() { return 3; } };", ""])
-        api = self._api(src)
-        self.assertEqual([m[1] for m in api["C"]], ["un", "deux"])
-        # Base sans accès écrit dans une `class` : privée, ses méthodes ne s'appellent pas.
-        self.assertEqual([m[1] for m in api["P"]], ["trois", "un"])
-
-    def test_base_list_parsing(self):
-        self.assertEqual(supervisor.cpp_base_list(" final : public A, private B, virtual C ", False),
-                         [("A", True), ("B", False), ("C", False)])
-        self.assertEqual(supervisor.cpp_base_list(" : Paire<int, int>, protected virtual D", True),
-                         [("Paire", True), ("D", False)])
-        self.assertEqual(supervisor.cpp_base_list(" ", True), [])
-
-    def test_name_inherited_from_two_bases_is_dropped(self):
-        # `C().id()` est ambigu : proxifié, l'appel du serveur faisait refuser tout le programme.
-        src = self.NL.join(["struct A { int id() { return 1; } int un() { return 1; } };",
-                            "struct B { int id() { return 2; } };",
-                            "struct C : A, B { };",
-                            "struct D : A, B { int id() { return 3; } };",
-                            "struct E : C { };", ""])
-        api = self._api(src)
-        self.assertEqual([m[1] for m in api["C"]], ["un"])
-        self.assertEqual([m[1] for m in api["D"]], ["id", "un"])
-        self.assertEqual([m[1] for m in api["E"]], ["un"])
-        # Losange VIRTUEL : la même classe atteinte par deux chemins n'est qu'un sous-objet ; non
-        # virtuel, elle en est deux, et le nom est ambigu (cf. CoverageCppRound59Test).
-        virtual = {"D": [("L", False), ("R", False)], "L": [("T", True)], "R": [("T", True)]}
-        self.assertEqual(supervisor.cpp_name_origins("D", "f", virtual, {"T": {"f"}}),
-                         [("T", "T")])
-
-    # 4. Retour en fin de signature dans une classe.
-    def test_trailing_return_method_is_extracted(self):
-        src = self.NL.join(["class Rect {", "    int l, h;", "public:",
-                            "    Rect(int a, int b) : l(a), h(b) {}",
-                            "    auto aire() const -> int { return l * h; }",
-                            "    virtual auto moitie(double x) const noexcept -> double override;",
-                            "    auto adresse() -> int* { return &l; }",
-                            "    auto ref() -> int& { return l; }", "};", ""])
-        self.assertEqual(self._api(src)["Rect"],
-                         [("int", "aire", []), ("double", "moitie", ["double"])])
-        # Virtuelle pure en fin de signature : classe abstraite, non proxifiée.
-        abstract = self.NL.join(["struct F {", "    virtual auto aire() const -> int = 0;", "};", ""])
-        self.assertEqual(supervisor.cpp_object_api(abstract), [])
 
     # 5. Java : statique héritée appelée par la sous-classe.
     def test_java_statics_inherited_from_superclasses(self):
@@ -2955,167 +2138,12 @@ class CoverageCppJavaTest(unittest.TestCase):
         with self.assertRaises(supervisor.SubmissionRefused):
             supervisor.java_inherited_statics(chain, supers)
 
-    def test_java_server_walks_superclasses_of_a_named_class(self):
-        server = supervisor.java_server_source(["Solution", "Base", "D"])
-        self.assertIn("__k = diese >= 0 ? __k.getSuperclass() : null", server)
-        # Le bouchon de `D` porte la statique héritée, adressée à `D`.
-        stub = supervisor.java_stub_source("Solution", [], [("D", [[]], [])], (), (),
-                                           {"D": [("int", "util", ["int"])]})
-        self.assertIn("public static int util(int a0)", stub)
-        self.assertIn('"D#util(int)"', stub)
-
 
 class CoverageCppRound59Test(unittest.TestCase):
     """Héritage C++ (revue #246, 59e tour) : `using Base::nom;` en héritage multiple, losanges
     virtuels et non virtuels, et coût des bases répétées et des espaces de noms imbriqués."""
 
     NL = chr(10)
-
-    def _api(self, src):
-        return {name: [(m[1], m[2]) for m in methods]
-                for name, _ctors, methods in supervisor.cpp_object_api(src)}
-
-    # 1. `using A::id;` : la recherche s'arrête dans la classe et trouve les `id` de A.
-    def test_using_declaration_resolves_multiple_inheritance(self):
-        src = self.NL.join(["struct A { int id() { return 1; } };",
-                            "struct B { int id() { return 2; } int deux() { return 2; } };",
-                            "struct C : A, B { using A::id; };",
-                            "struct E : C { };", ""])
-        api = self._api(src)
-        self.assertEqual(api["C"], [("id", []), ("deux", [])])
-        # La dérivée hérite le nom résolu par C : pas d'ambiguïté non plus.
-        self.assertEqual(api["E"], [("id", []), ("deux", [])])
-
-    def test_public_using_over_private_base_is_relayed(self):
-        # Idiome `class C : private A { public: using A::id; }` : les `id` de A, toutes
-        # surcharges, s'appellent sur C et sur ses dérivées publiques.
-        src = self.NL.join(["struct A { int id() { return 1; } int id(int x) { return x; } };",
-                            "class C : private A {", "public:", "    using A::id;",
-                            "    int k() { return 0; }", "};",
-                            "struct E : C { };", ""])
-        api = self._api(src)
-        self.assertEqual(api["C"], [("k", []), ("id", []), ("id", ["int"])])
-        self.assertEqual(api["E"], [("k", []), ("id", []), ("id", ["int"])])
-
-    def test_own_overload_and_using_are_both_kept(self):
-        src = self.NL.join(["struct A { int id() { return 1; } int id(int x) { return x; } };",
-                            "struct B { int id() { return 2; } };",
-                            "struct C : A, B { int id(int x) { return -x; } using A::id; };", ""])
-        # La surcharge de C l'emporte sur celle de A (mêmes types) ; B n'est pas consulté.
-        self.assertEqual(self._api(src)["C"], [("id", ["int"]), ("id", [])])
-
-    def test_private_using_hides_without_relaying(self):
-        # `private: using A::id;` déclare `id` privé dans C : `c.id()` ne compile pas, et le
-        # relayer faisait refuser tout le programme par le serveur.
-        src = self.NL.join(["struct A { int id() { return 1; } };",
-                            "struct C : A {", "private:", "    using A::id;", "public:",
-                            "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(src)["C"], [("k", [])])
-
-    def test_using_unknown_or_ambiguous_base_relays_nothing(self):
-        resolve = supervisor.cpp_resolve_usings
-        apis = {"A": ([[]], [("int", "id", [])]), "B": ([[]], [("int", "id", [])]),
-                "M": ([[]], []), "C": ([[]], [])}
-        all_bases = {"M": [("A", False), ("B", False)], "C": [("M", False)]}
-        hiding = {"A": {"id"}, "B": {"id"}, "C": {"id", "x"}}
-        # `using M::id;` alors que `M::id` est ambigu, et `using std::x;` : rien n'est amené.
-        resolve(apis, all_bases, hiding, {"C": [("M", "id"), ("std", "x")]})
-        self.assertEqual(apis["C"][1], [])
-        resolve(apis, all_bases, hiding, {})
-        self.assertEqual(apis["C"][1], [])
-
-    # 4. Losanges : non virtuel, deux sous-objets (ambigu) ; virtuel, un seul.
-    def test_non_virtual_diamond_is_ambiguous(self):
-        src = self.NL.join(["struct A { int f() { return 1; } };",
-                            "struct B : A { };", "struct C2 : A { };",
-                            "struct D : B, C2 { int g() { return 3; } };", ""])
-        # Relayé, `->f()` faisait refuser tout le programme, même pour un harnais `d.g()`.
-        self.assertEqual(self._api(src)["D"], [("g", [])])
-        plain = {"D": [("L", False), ("R", False)], "L": [("T", False)], "R": [("T", False)]}
-        self.assertEqual(supervisor.cpp_name_origins("D", "f", plain, {"T": {"f"}}),
-                         [("T", None), ("T", None)])
-        # Mixte : un chemin virtuel et un non virtuel font aussi deux sous-objets.
-        mixed = {"D": [("L", False), ("R", False)], "L": [("T", True)], "R": [("T", False)]}
-        self.assertEqual(len(supervisor.cpp_name_origins("D", "f", mixed, {"T": {"f"}})), 2)
-
-    def test_virtual_diamond_counts_once_and_dominance(self):
-        virtual = self.NL.join(["struct A { int f() { return 1; } };",
-                                "struct B : virtual A { };", "struct C2 : virtual A { };",
-                                "struct D : B, C2 { int g() { return 3; } };", ""])
-        self.assertEqual(self._api(virtual)["D"], [("g", []), ("f", [])])
-        # `B::f` domine `A::f` (A est une base virtuelle de B) : `d.f()` appelle `B::f`.
-        dominated = virtual.replace("struct B : virtual A { };",
-                                    "struct B : virtual A { int f() { return 2; } };")
-        self.assertEqual(self._api(dominated)["D"], [("g", []), ("f", [])])
-        bases = {"D": [("B", False), ("C", False)], "B": [("A", True)], "C": [("A", True)]}
-        self.assertEqual(supervisor.cpp_name_origins("D", "f", bases, {"A": {"f"}, "B": {"f"}}),
-                         [("B", None)])
-        # Une surcharge de la base dominée ne s'appelle pas sur la dérivée : écartée.
-        overload = self.NL.join(["struct A { int f() { return 1; } };",
-                                 "struct B : virtual A { int f(int x) { return x; } };",
-                                 "struct D : virtual A, B { int g() { return 3; } };", ""])
-        self.assertEqual(self._api(overload)["D"], [("g", [])])
-
-    def test_name_lookup_bounds_count_as_ambiguous(self):
-        origins = supervisor.cpp_name_origins
-        # Cycle (impossible en C++ compilé) et base trop large : tenus pour ambigus.
-        # Le cycle mène à un déclarant (C) : sans déclarant atteignable, la branche est sautée
-        # sans être parcourue (revue #246, cpp_name_origins) et rien n'est trouvé.
-        cycle = {"A": [("B", False)], "B": [("A", False), ("C", False)]}
-        self.assertEqual(len(origins("A", "f", cycle, {"C": {"f"}})), 2)
-        wide = {"D": [("B%d" % i, False) for i in range(supervisor.MAX_ANCESTORS + 1)]}
-        self.assertEqual(len(origins("D", "f", wide, {})), 2)
-        # Plus de MAX_LOOKUP_SOURCES déclarations distinctes : ambigu sans les énumérer.
-        many = {"D": [("B%d" % i, True) for i in range(supervisor.MAX_LOOKUP_SOURCES + 1)]}
-        hiding = {"B%d" % i: {"f"} for i in range(supervisor.MAX_LOOKUP_SOURCES + 1)}
-        self.assertEqual(len(origins("D", "f", many, hiding)), 2)
-        # Base introuvable : aucune déclaration.
-        self.assertEqual(origins("D", "f", {"D": [("X", False)]}, {}), [])
-        self.assertEqual(supervisor.cpp_base_list(" : public virtual A, virtual protected B, C",
-                                                  False, with_virtual=True),
-                         [("A", True, True), ("B", False, True), ("C", False, False)])
-
-    # 2. Bases répétées : une fois chacune, quel que soit le nombre de méthodes héritées.
-    def test_repeated_bases_are_linear(self):
-        def prepare(size):
-            src = ("struct A {" + self.NL + "".join("int m%d();" % i + self.NL
-                                                    for i in range(size // 40))
-                   + "};" + self.NL + "struct B { int b(); };" + self.NL
-                   + "struct C : A, B" + ", B" * (size // 4) + " {};" + self.NL)
-            return (supervisor.blank_code(src),)
-        # Mesuré : 0,8 à 1,0 ; 5,2 avant (bases reparcourues pour chaque méthode héritée).
-        ratio = growth_ratio(supervisor.cpp_object_api, prepare, 2_000, 18_000)
-        self.assertLess(ratio, 4, "bases répétées quadratiques (rapport %.1f)" % ratio)
-        api = self._api(prepare(400)[0])
-        self.assertEqual([m[0] for m in api["C"]], ["m%d" % i for i in range(10)] + ["b"])
-
-    # 3. Espaces de noms imbriqués : nom complet reconstruit seulement s'il est demandé.
-    def test_nested_namespace_names_are_linear(self):
-        def prepare(size):
-            src = ("using namespace a;" + self.NL + "namespace a{" * (size // 12)
-                   + "}" * (size // 12) + self.NL)
-            return (supervisor.blank_code(src),)
-        # Mesuré : 2,1 à 2,7 ; 5,5 avant (les noms recopiés à chaque niveau).
-        ratio = growth_ratio(supervisor.cpp_namespace_imports, prepare, 3_000, 96_000)
-        self.assertLess(ratio, 4, "noms d'espaces de noms quadratiques (rapport %.1f)" % ratio)
-        # Mémoire : 4 Mo pour 96 000 caractères, contre 102 Mo avant.
-        peaks = []
-        for size in (8_000, 96_000):
-            args = prepare(size)
-            supervisor._closings(args[0])
-            tracemalloc.start()
-            try:
-                supervisor.cpp_namespace_imports(*args)
-                peaks.append(tracemalloc.get_traced_memory()[1])
-            finally:
-                tracemalloc.stop()
-        self.assertLess(peaks[1], 24 * peaks[0], "mémoire quadratique (%d contre %d)" % tuple(peaks))
-        # Seuls les noms demandés sont rendus, chacun tel que demandé.
-        src = self.NL.join(["namespace a { namespace b { int f(); } }", "namespace a::b { }",
-                            "namespace c { }", ""])
-        self.assertEqual([b[0] for b in supervisor.cpp_namespace_blocks(src, {"a::b", "z"})],
-                         ["a::b", "a::b"])
-        self.assertEqual(supervisor.cpp_namespace_blocks(src, {"b"}), [])
 
 
 class CoverageCppRound60Test(unittest.TestCase):
@@ -3124,9 +2152,6 @@ class CoverageCppRound60Test(unittest.TestCase):
 
     NL = chr(10)
 
-    def _api(self, src):
-        return {name: [(m[1], m[2]) for m in methods]
-                for name, _ctors, methods in supervisor.cpp_object_api(src)}
 
     @staticmethod
     def _virtual_fan(virtuals, classes=1, roots=60):
@@ -3142,192 +2167,6 @@ class CoverageCppRound60Test(unittest.TestCase):
         parts += ["struct Y%d : P, %s { int g(); };" % (y, vs) for y in range(classes)]
         return chr(10).join(parts) + chr(10)
 
-    # 1. Bornes de la recherche de nom vérifiées pendant l'accumulation, bases virtuelles une
-    #    fois par classe : 297 s par cas pour 91 Ko avant.
-    def test_many_virtual_bases_lookup_is_bounded(self):
-        # La forme du 60e tour (60 bases directes par classe, 100 dérivées à 64 bases) est
-        # désormais refusée d'emblée par la borne structurelle (revue #246, 62e tour).
-        started = time.perf_counter()
-        with self.assertRaises(supervisor.SubmissionRefused) as caught:
-            supervisor.cpp_object_api(supervisor.blank_code(self._virtual_fan(63, 100)))
-        self.assertLess(time.perf_counter() - started, 2)
-        self.assertIn("bases directes", str(caught.exception))
-        # Sous la borne : 15 bases virtuelles par dérivée, 4 dérivées (232 liens), résultat juste.
-        started = time.perf_counter()
-        api = self._api(supervisor.blank_code(self._virtual_fan(15, 4, roots=6)))
-        self.assertLess(time.perf_counter() - started, 2)
-        self.assertEqual(api["Y0"], [("g", [])])
-        self.assertEqual(api["Y3"], [("g", [])])
-        # La domination reste juste, bases virtuelles mémoïsées comprises : B::f domine A::f.
-        bases = {"D": [("B", False), ("C", False)], "B": [("A", True)], "C": [("A", True)]}
-        memo = {}
-        for _ in range(2):
-            self.assertEqual(supervisor.cpp_name_origins("D", "f", bases, {"A": {"f"}, "B": {"f"}},
-                                                         memo), [("B", None)])
-
-    # 2. Méthodes amenées par `using` : même budget que les méthodes héritées.
-    def test_using_methods_count_in_inherited_budget(self):
-        import itertools
-        sigs = [t for n in (5, 6) for t in itertools.product(["int", "long", "double"], repeat=n)]
-        src = ("struct A {" + self.NL
-               + "".join("int f(%s){return 0;}" % ",".join(t) + self.NL for t in sigs) + "};"
-               + self.NL + "".join("struct C%d:A{using A::f;};" % k + self.NL for k in range(60)))
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.cpp_object_api(supervisor.blank_code(src))
-        self.assertIn("trop étendue", str(refused.exception))
-        self.assertIn("using Base::nom;", str(refused.exception))
-        # Le nombre amené est rendu, et inherit_instance_methods le reprend dans son budget.
-        apis = {"A": ([[]], [("int", "f", []), ("int", "f", ["int"])]), "C": ([[]], [])}
-        self.assertEqual(supervisor.cpp_resolve_usings(apis, {"C": [("A", False)]}, {"A": {"f"}},
-                                                       {"C": [("A", "f")]}), 2)
-        self.assertEqual(supervisor.cpp_resolve_usings(apis, {}, {}, {}), 0)
-        plain = {"A": ([[]], [("int", "f", [])]), "C": ([[]], [])}
-        self.assertEqual(len(supervisor.inherit_instance_methods(
-            plain, {"C": "A"}, {}, inherited=supervisor.MAX_INHERITED_METHODS - 1)["C"]), 1)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.inherit_instance_methods(plain, {"C": "A"}, {},
-                                                inherited=supervisor.MAX_INHERITED_METHODS)
-
-    # 3. Chaîne de `using` résolue itérativement et bornée : RecursionError (502) avant.
-    def test_using_chain_is_iterative_and_bounded(self):
-        def chain(size):
-            lines = ["struct C%d : C%d { using C%d::f; };" % (k, k - 1, k - 1)
-                     for k in range(size, 0, -1)]
-            return self.NL.join(lines + ["struct C0 { int f() { return 1; } };", ""])
-        # 1 200 classes dérivées : refusées d'emblée par la borne structurelle (62e tour).
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.cpp_object_api(supervisor.blank_code(chain(1200)))
-        self.assertIn("1200 classes avec des bases", str(refused.exception))
-        # Chaîne courte écrite à l'envers : `f` remonte jusqu'à la dernière dérivée.
-        api = self._api(supervisor.blank_code(chain(30)))
-        self.assertEqual(api["C30"], [("f", [])])
-        # Directement, sans inherit_instance_methods : refus au-delà de MAX_ANCESTORS maillons.
-        depth = supervisor.MAX_ANCESTORS + 2
-        apis = {"C%d" % k: ([[]], [] if k else [("int", "f", [])]) for k in range(depth)}
-        usings = {"C%d" % k: [("C%d" % (k - 1), "f")] for k in range(1, depth)}
-        hiding = {"C%d" % k: {"f"} for k in range(depth)}
-        bases = {"C%d" % k: [("C%d" % (k - 1), False)] for k in range(1, depth)}
-        reversed_apis = dict(reversed(list(apis.items())))
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cpp_resolve_usings(reversed_apis, bases, hiding, usings)
-
-    # 4. `using geo::A::id;` : le `A` de premier niveau homonyme n'est pas la base désignée.
-    def test_qualified_using_base_relays_nothing(self):
-        src = self.NL.join(["struct A { int id(int x) { return x; } };",
-                            "namespace geo { struct A { int id() { return 1; } }; }",
-                            "struct C : geo::A {", "    using geo::A::id;",
-                            "    int k() { return 4; }", "};", ""])
-        # Relayé, `id(int)` du `A` de premier niveau faisait refuser le serveur.
-        self.assertEqual(self._api(src)["C"], [("k", [])])
-        # `::A` est le `A` de premier niveau : relayé.
-        top = self.NL.join(["struct A { int id(int x) { return x; } };",
-                            "struct C : A {", "    using ::A::id;",
-                            "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(top)["C"], [("k", []), ("id", ["int"])])
-
-
-class CoverageCppRound61Test(unittest.TestCase):
-    """Revue #246, 61e tour (C++) : coût des recherches de nom sur une ascendance privée étendue,
-    et `using B::A::f;` (nom de classe injecté) de nouveau relayé."""
-
-    NL = chr(10)
-
-    def _api(self, src):
-        return {name: [(m[1], m[2]) for m in methods]
-                for name, _ctors, methods in supervisor.cpp_object_api(supervisor.blank_code(src))}
-
-    @staticmethod
-    def _tree_source(methods, nodes):
-        # `struct T` à `methods` méthodes, arbre binaire de bases PRIVÉES N1..N<nodes> (hors de
-        # `parents`), et `struct D : T, N1` : chaque nom hérité de T était recherché dans tout
-        # l'arbre, et chaque nœud mémoïsé pour chaque nom.
-        lines = ["struct T {"] + ["int a%d();" % i for i in range(methods)] + ["};"]
-        for k in range(nodes, 0, -1):
-            kids = [c for c in (2 * k, 2 * k + 1) if c <= nodes]
-            lines.append("class N%d%s {};" % (k, (" : " + ",".join("N%d" % c for c in kids))
-                                              if kids else ""))
-        lines.append("struct D : T, N1 { int z(); };")
-        return chr(10).join(lines + [""])
-
-    # 1. Ascendance privée trop étendue : refusée vite, sans mémoire, avec un message qui dit
-    #    quoi faire (10 s et 1,36 Go par cas avant le correctif).
-    def test_huge_private_ancestry_is_refused_cheaply(self):
-        src = supervisor.blank_code(self._tree_source(4000, 2047))
-        self.assertLess(len(src), 100_000)
-        tracemalloc.start()
-        try:
-            with self.assertRaises(supervisor.SubmissionRefused) as caught:
-                supervisor.cpp_object_api(src)
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        # Refusé par la borne structurelle (62e tour) : 1 023 classes à bases sur 64.
-        self.assertIn("Hiérarchie de classes trop étendue", str(caught.exception))
-        self.assertIn("classes avec des bases (au plus 64)", str(caught.exception))
-        self.assertLess(peak, 60_000_000)
-
-    # 2. Sous la borne d'ascendance : les branches qui ne déclarent pas le nom sont sautées, le
-    #    coût suit la taille du code (pas noms × classes) et les méthodes de T restent héritées.
-    def test_private_tree_lookup_is_linear(self):
-        # 127 nœuds : 63 classes à bases, sous la borne structurelle (62e tour).
-        api = self._api(self._tree_source(4000, 127))
-        self.assertEqual(len(api["D"]), 4001)
-        tracemalloc.start()
-        try:
-            supervisor.cpp_object_api(supervisor.blank_code(self._tree_source(4000, 127)))
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, 60_000_000)
-
-        def prepare(n):
-            return (supervisor.blank_code(self._tree_source(n, min(127, max(1, n // 20)))),)
-
-        # Avant le correctif : environ 9 (noms et classes grandissent ensemble).
-        self.assertLess(growth_ratio(supervisor.cpp_object_api, prepare, 500, 4500), 3.0)
-
-    # 3. Bases nombreuses (le budget de travail compté au fil des recherches est remplacé par la
-    #    borne structurelle, 62e tour) : sous la borne, `a0` est ambigu (T direct et par les X),
-    #    rien n'est relayé faussement ; au-delà de 16 bases directes, refus explicite.
-    def test_total_lookup_work_is_bounded(self):
-        lines = ["struct T {"] + ["int a%d();" % i for i in range(50)] + ["};"]
-        lines += ["class X%d : T {};" % k for k in range(15)]
-        lines.append("struct D : T, " + ",".join("X%d" % k for k in range(15)) + " { int z(); };")
-        self.assertEqual(self._api(self.NL.join(lines + [""]))["D"], [("z", [])])
-        wide = self.NL.join(lines + [""]).replace("X14 {", "X14, X15 {").replace(
-            "class X0 :", "class X15 : T {};" + self.NL + "class X0 :")
-        with self.assertRaises(supervisor.SubmissionRefused) as caught:
-            supervisor.cpp_object_api(supervisor.blank_code(wide))
-        self.assertIn("« D » a 17 bases directes (au plus 16)", str(caught.exception))
-
-    # 4. `using B::A::f;` : A, base de B, nommée par le nom de classe injecté — relayé, comme
-    #    g++ l'accepte ; un préfixe qui n'est pas une classe dont A est un ancêtre ne relaie rien.
-    def test_injected_class_name_using_relays(self):
-        src = self.NL.join(["struct A { int f(int x) { return x; } };",
-                            "struct B : A { int f() { return 0; } };",
-                            "struct C : B {", "    using B::A::f;",
-                            "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(src)["C"], [("k", []), ("f", ["int"])])
-        deep = self.NL.join(["struct A { int f(int x) { return x; } };",
-                             "struct M : A {};", "struct B : M { int f() { return 0; } };",
-                             "struct C : B {", "    using ::B::M::A::f;",
-                             "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(deep)["C"], [("k", []), ("f", ["int"])])
-        # `X` n'a pas A pour base : rien n'est relayé (et `f` reste masqué).
-        stranger = self.NL.join(["struct A { int f(int x) { return x; } };",
-                                 "struct X { int g() { return 1; } };",
-                                 "struct C : A, X {", "    using X::A::f;",
-                                 "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(stranger)["C"], [("k", []), ("g", [])])
-        chain = supervisor.cpp_class_qualifier_chain
-        bases = {"B": [("A", False)], "C": [("B", False)]}
-        apis = {"A": None, "B": None, "C": None}
-        self.assertTrue(chain(["B", "A"], apis, bases))
-        self.assertTrue(chain(["C", "B", "A"], apis, bases))
-        self.assertTrue(chain(["A", "A"], apis, bases))
-        self.assertFalse(chain(["A", "B"], apis, bases))
-        self.assertFalse(chain(["geo", "A"], apis, bases))
-
 
 class CoverageCppRound62Test(unittest.TestCase):
     """Revue #246, 62e tour (C++) : borne STRUCTURELLE de la hiérarchie vérifiée une fois avant
@@ -3336,9 +2175,6 @@ class CoverageCppRound62Test(unittest.TestCase):
 
     NL = chr(10)
 
-    def _api(self, src):
-        return {name: [(m[1], m[2]) for m in methods]
-                for name, _ctors, methods in supervisor.cpp_object_api(supervisor.blank_code(src))}
 
     @staticmethod
     def _dense(methods, levels, width, virtual=False):
@@ -3374,140 +2210,6 @@ class CoverageCppRound62Test(unittest.TestCase):
         lines.append("struct D:%s{int z();};" % ",".join(ps))
         return chr(10).join(lines + [""])
 
-    def _cost(self, src):
-        # (durée, pic mémoire) d'une extraction, refus compris : durée mesurée sans tracemalloc
-        # (qui la multiplie), pic mesuré par une seconde extraction.
-        src = supervisor.blank_code(src)
-        supervisor._closings(src)
-
-        def run():
-            try:
-                supervisor.cpp_object_api(src)
-            except supervisor.SubmissionRefused:
-                pass
-        started = time.perf_counter()
-        run()
-        elapsed = time.perf_counter() - started
-        tracemalloc.start()
-        try:
-            run()
-            peak = tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
-        return elapsed, peak
-
-    # 1. `using A::f;` / `using B::A::f;` sur une base A AMBIGUË (deux sous-objets) : rien relayé.
-    def test_using_of_an_ambiguous_base_relays_nothing(self):
-        for using in ("using B::A::f;", "using A::f;"):
-            src = self.NL.join(["struct A { int f(int x) { return x; } };",
-                                "struct X : A {};", "struct Y : A {};",
-                                "struct B : X, Y { int f() { return 0; } };",
-                                "struct C : B {", "    " + using, "    int k() { return 4; }",
-                                "};", ""])
-            # Relayé, `f(int)` faisait refuser le serveur : « 'A' is an ambiguous base of 'C' ».
-            self.assertEqual(self._api(src)["C"], [("k", [])], using)
-        # Base VIRTUELLE par les deux chemins : un seul sous-objet, `f(int)` relayé.
-        virtual = self.NL.join(["struct A { int f(int x) { return x; } };",
-                                "struct X : virtual A {};", "struct Y : virtual A {};",
-                                "struct B : X, Y { int f() { return 0; } };",
-                                "struct C : B {", "    using A::f;", "    int k() { return 4; }",
-                                "};", ""])
-        self.assertEqual(self._api(virtual)["C"], [("k", []), ("f", ["int"])])
-        count = supervisor.cpp_base_subobjects
-        diamond = {"C": [("B", False)], "B": [("X", False), ("Y", False)],
-                   "X": [("A", False)], "Y": [("A", False)]}
-        self.assertEqual(count("C", "A", diamond, {}), 2)
-        self.assertEqual(count("C", "X", diamond, {}), 1)
-        self.assertEqual(count("C", "Z", diamond, {}), 0)
-        shared = {"C": [("B", False)], "B": [("X", False), ("Y", False)],
-                  "X": [("A", True)], "Y": [("A", True)]}
-        self.assertEqual(count("C", "A", shared, {}), 1)
-
-    # 2. Classe imbriquée homonyme d'une base : `B::A` la désigne, elle ; rien n'est relayé.
-    def test_nested_class_named_like_a_base_relays_nothing(self):
-        src = self.NL.join(["struct A { int f(int x) { return x; } };",
-                            "struct B : A { struct A { int f() { return 1; } }; };",
-                            "struct C : B, B::A {", "    using B::A::f;",
-                            "    int k() { return 4; }", "};", ""])
-        self.assertEqual(self._api(src)["C"], [("k", [])])
-        chain = supervisor.cpp_class_qualifier_chain
-        bases = {"B": [("A", False)], "C": [("B", False)]}
-        apis = {"A": None, "B": None, "C": None}
-        self.assertTrue(chain(["C", "B", "A"], apis, bases))
-        self.assertFalse(chain(["C", "B", "A"], apis, bases, nested={"A"}))
-        # Au plus MAX_QUALIFIER_WORDS mots : au-delà, rien n'est relayé (sans parcours).
-        loop = {"B": [("Q", False)], "Q": [("B", False)]}
-        words = supervisor.MAX_QUALIFIER_WORDS
-        self.assertTrue(chain(["B", "Q"] * (words // 2), {"B": None, "Q": None}, loop))
-        self.assertFalse(chain(["B", "Q"] * (words // 2) + ["B"], {"B": None, "Q": None}, loop))
-
-    # 3. Borne structurelle : chacune des trois limites, au plus juste et au-delà.
-    def test_structural_bound_limits(self):
-        check = supervisor.cpp_check_hierarchy
-        n, edges, wide = (supervisor.MAX_BASED_CLASSES, supervisor.MAX_BASE_EDGES,
-                          supervisor.MAX_DIRECT_BASES)
-        check({"C%d" % k: [("A", False)] for k in range(n)})
-        check({"C%d" % k: [("A%d" % b, False) for b in range(wide)] for k in range(edges // wide)})
-        check({"C": [], "D": []})
-        with self.assertRaises(supervisor.SubmissionRefused) as caught:
-            check({"C%d" % k: [("A", False)] for k in range(n + 1)})
-        self.assertIn("65 classes avec des bases (au plus 64)", str(caught.exception))
-        self.assertIn("simplifiez", str(caught.exception).lower())
-        with self.assertRaises(supervisor.SubmissionRefused) as caught:
-            check({"C%d" % k: [("A%d" % b, False) for b in range(wide)]
-                   for k in range(edges // wide + 1)})
-        self.assertIn("272 liens de base en tout (au plus 256)", str(caught.exception))
-        with self.assertRaises(supervisor.SubmissionRefused) as caught:
-            check({"C": [("A%d" % b, True) for b in range(wide + 1)]})
-        self.assertIn("« C » a 17 bases directes (au plus 16)", str(caught.exception))
-        # Seules les bases du code soumis comptent : `std::vector` et une base répétée, non.
-        src = self.NL.join(["struct A { int a() { return 1; } };",
-                            "struct C : A, A, std::vector<int> { int k() { return 4; } };", ""])
-        self.assertEqual(self._api(src)["C"], [("k", []), ("a", [])])
-
-    # 4. Formes hostiles du 62e tour : DAG dense (5 s par cas pour 60 Ko avant) et chaîne de
-    #    qualificatifs (1 s) refusés d'emblée, sans mémoire.
-    def test_hostile_hierarchies_are_refused_cheaply(self):
-        dense = self._dense(700, 4, 63)
-        qual = "".join("class Q%d:B{};" % i + self.NL for i in range(2000))
-        qual += ("class B:" + ",".join("Q%d" % i for i in range(2000)) + "{public:int f();};"
-                 + self.NL + "struct C:B{using B" + "::Q0::B" * 7000 + "::f;int k();};" + self.NL)
-        for src in (dense, qual):
-            self.assertLess(len(src), 100_000)
-            with self.assertRaises(supervisor.SubmissionRefused) as caught:
-                supervisor.cpp_object_api(supervisor.blank_code(src))
-            self.assertIn("Hiérarchie de classes trop étendue", str(caught.exception))
-            elapsed, peak = self._cost(src)
-            # Mesuré : 0,05 s et 4 Mo (5,2 s et 85 Mo, 1,3 s avant).
-            self.assertLess(elapsed, 2)
-            self.assertLess(peak, 50_000_000)
-
-    # 5. Pires formes SOUS la borne, à ~100 000 caractères : mesurées sous 0,35 s et 30 Mo
-    #    (DAG dense de 30 classes à 240 liens, virtuel ou non ; DAG profond de 20 niveaux ; arbre
-    #    privé de 127 nœuds ; noms déclarés par 2 048 paires de classes distinctes).
-    def test_worst_forms_under_the_bound_are_cheap(self):
-        forms = {"dense": self._dense(6900, 2, 14), "dense virtuel": self._dense(6900, 2, 14, True),
-                 "profond": self._dense(6900, 20, 3, True),
-                 "arbre privé": CoverageCppRound61Test._tree_source(6900, 127),
-                 "paires": self._roots_pairs(4000)}
-        for label, src in forms.items():
-            self.assertLess(len(src), 110_000, label)
-            elapsed, peak = self._cost(src)
-            # Marge pour une machine chargée : mesuré sous 0,35 s.
-            self.assertLess(elapsed, 2, label)
-            self.assertLess(peak, 50_000_000, label)
-        # Résultats justes : `f0` est ambigu sur D (T direct et par X), rien n'est relayé ; chaque
-        # `g` est ambigu (Pa et la racine par les autres P), seul `z` reste.
-        self.assertEqual(self._api(self._dense(5, 2, 3))["D"], [("z", [])])
-        self.assertEqual(self._api(self._roots_pairs(50))["D"], [("z", [])])
-        # Coût linéaire en nombre de noms, hiérarchie fixe (mémo par JEU de déclarants : les
-        # 7 000 méthodes de T ne font qu'une recherche).
-        for build in (lambda n: self._dense(n, 2, 14, True), self._roots_pairs):
-            ratio = growth_ratio(supervisor.cpp_object_api,
-                                 lambda n, build=build: (supervisor.blank_code(build(n)),),
-                                 300, 2700)
-            self.assertLess(ratio, 3.0, "recherche de nom non linéaire (rapport %.1f)" % ratio)
-
 
     @staticmethod
     def _distinct_triples(names):
@@ -3539,172 +2241,12 @@ class CoverageCppRound62Test(unittest.TestCase):
         parts.append("struct D:%s{int z();};\n" % ",".join(pubs + [chain[-1]]))
         return "".join(parts)
 
-    def test_declarer_sets_are_bounded(self):
-        src = self._distinct_triples(3400)
-        self.assertLess(len(src), 100_000)
-        elapsed, peak = self._cost(src)
-        self.assertLess(elapsed, 2)
-        self.assertLess(peak, 50_000_000)
-        # Sans la borne sur le nombre de jeux, chaque nom reparcourt la hiérarchie (≈ 95 Mo).
-        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 10 ** 9):
-            self.assertGreater(self._cost(src)[1], 50_000_000)
-        # Le résultat reste juste : chaque nom est ambigu, seul `z` est relayé sur D.
-        self.assertEqual(self._api(src)["D"], [("z", [])])
-        self.assertEqual(self._api(self._distinct_triples(40))["D"], [("z", [])])
-
-    def test_budget_is_shared_with_imported_namespaces(self):
-        # Revue #246 (64e tour) : chaque bloc d'espace de noms importé était extrait avec ses
-        # propres bornes ; quatre copies de la forme coûteuse coûtaient 1,2 s par cas.
-        one = self._distinct_triples(300)
-        src = ("".join("namespace n%d{\n%s}\n" % (b, one) for b in range(4))
-               + "".join("using namespace n%d;\n" % b for b in range(4)))
-        ex = supervisor.blank_code(src)
-        begin = time.perf_counter()
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            budget = {}
-            objects = supervisor.cpp_object_api(ex, budget)
-            supervisor.cpp_namespace_imports(
-                ex, supervisor.c_signatures(ex, cpp=True), objects, budget)
-        self.assertLess(time.perf_counter() - begin, 2)
-        self.assertIn("classes avec des bases", str(refused.exception))
-        # Un seul bloc importé reste noté : la borne vaut pour la soumission entière.
-        single = "namespace n0{\n%s}\nusing namespace n0;\n" % self._distinct_triples(40)
-        ex = supervisor.blank_code(single)
-        budget = {}
-        objects = supervisor.cpp_object_api(ex, budget)
-        _, found, _ = supervisor.cpp_namespace_imports(
-            ex, supervisor.c_signatures(ex, cpp=True), objects, budget)
-        self.assertEqual([("z", [])], [m[1:] for o in found if o[0] == "D" for m in o[2]])
-
-    def test_friend_and_elaborated_types_are_not_nested(self):
-        # `friend class A;` et `struct A* self;` ne déclarent pas de type membre : `B::A` reste
-        # le nom de classe injecté de la base, et `using B::A::f;` est relayé.
-        tail = "struct C : B { using B::A::f; int k() { return 4; } };\n"
-        base = "struct A { int f(int x) { return x; } };\n"
-        for body in ("friend class A;", "struct A* self;", "class A* p; friend struct A;"):
-            src = base + "struct B : A { %s };\n" % body + tail
-            self.assertIn(("f", ["int"]), [tuple(m) for m in self._api(src)["C"]], body)
-        # Une vraie classe membre masque toujours le nom injecté.
-        src = base + "struct B : A { struct A { int f() { return 1; } }; };\n" + tail
-        self.assertNotIn(("f", ["int"]), [tuple(m) for m in self._api(src)["C"]])
-
-    def test_single_declarer_sets_escape_the_bound(self):
-        # Seuls les jeux à PLUSIEURS déclarants sont comptés : un nom hérité d'une seule classe
-        # et un `using A::f;` d'une base unique restent relayés, même la borne épuisée.
-        src = ("struct A { int f(int x) { return x; } int g() { return 2; } };\n"
-               "struct B : A {};\n"
-               "struct C : B { using A::f; int k() { return 4; } };\n")
-        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 0):
-            relayed = [tuple(m) for m in self._api(src)["C"]]
-        self.assertIn(("f", ["int"]), relayed)
-        self.assertIn(("g", []), relayed)
 
     @staticmethod
     def _chain(prefix, count):
         # `count` classes à base, en chaîne : X0, X1 : X0, …
         return "struct %s0 { int a() { return 1; } };\n" % prefix + "".join(
             "struct %s%d : %s%d {};\n" % (prefix, i, prefix, i - 1) for i in range(1, count + 1))
-
-    def test_extraction_shares_one_budget(self):
-        # Revue #246 (65e tour) : 40 classes à base au premier niveau et 40 dans un espace de
-        # noms importé dépassent ensemble MAX_BASED_CLASSES, chacun seul non.
-        top, inner = self._chain("T", 40), self._chain("N", 40)
-        ex = supervisor.blank_code(top + "namespace geo {\n" + inner + "}\nusing namespace geo;\n")
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.c_extract_api(ex, True)
-        self.assertIn("80 classes avec des bases", str(refused.exception))
-        for alone in (top, "namespace geo {\n" + inner + "}\nusing namespace geo;\n"):
-            supervisor.c_extract_api(supervisor.blank_code(alone), True)
-        # Deux blocs importés partagent aussi le budget sans appelant qui le fournit.
-        two = ("namespace a {\n" + self._chain("A", 40) + "}\nnamespace b {\n"
-               + self._chain("B", 40) + "}\nusing namespace a;\nusing namespace b;\n")
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cpp_namespace_imports(supervisor.blank_code(two))
-        # Les jeux de déclarants se cumulent d'une extraction à l'autre.
-        pair = ("struct P { int f() { return 1; } };\nstruct Q { int f() { return 2; } };\n"
-                "struct R : P, Q { int k() { return 3; } };\n")
-        src = pair + "namespace geo {\n" + pair + "}\nusing namespace geo;\n"
-        with unittest.mock.patch.object(supervisor, "MAX_DECLARER_SETS", 1):
-            supervisor.c_extract_api(supervisor.blank_code(pair), True)
-            seen = []
-            real = supervisor.cpp_subobjects
-            def spy(klass, declarers, all_bases, state):
-                result = real(klass, declarers, all_bases, state)
-                seen.append(state["budget"].get("sets", 0))
-                return result
-            with unittest.mock.patch.object(supervisor, "cpp_subobjects", spy):
-                supervisor.c_extract_api(supervisor.blank_code(src), True)
-        self.assertGreaterEqual(max(seen), 2)
-
-    def test_nested_namespace_rereads_are_bounded(self):
-        # 120 espaces de noms imbriqués, tous importés : le corps de chacun contient les autres,
-        # et le même texte était réanalysé 120 fois (4 s par cas).
-        names = ["n%d" % i for i in range(120)]
-        body = "".join("int f%d(int x) { return x; }\n" % i for i in range(2000))
-        src = ("".join("namespace %s{" % n for n in names) + "\n" + body + "}" * 120 + "\n"
-               + "".join("using namespace %s;\n" % "::".join(names[:i]) for i in range(1, 121)))
-        begin = time.perf_counter()
-        with self.assertRaises(supervisor.SubmissionRefused) as refused:
-            supervisor.c_extract_api(supervisor.blank_code(src), True)
-        self.assertLess(time.perf_counter() - begin, 2)
-        self.assertIn("Espaces de noms imbriqués", str(refused.exception))
-        # Trois niveaux importés restent notés.
-        three = ("namespace a { namespace b { namespace c {\n" + body + "} } }\n"
-                 "using namespace a;\nusing namespace a::b;\nusing namespace a::b::c;\n")
-        methods, _, scopes = supervisor.c_extract_api(supervisor.blank_code(three), True)
-        self.assertEqual(2000, len(methods))
-        self.assertEqual("a::b::c", scopes[("f0", ("int",))])
-
-class CoverageCppRound67Test(unittest.TestCase):
-    """Revue #246, 67e tour (C++) : surcharge `= delete` non relayée, budget des méthodes
-    héritées et des constructeurs repris partagé par toute la soumission."""
-
-    @staticmethod
-    def _block(k):
-        return ("namespace n%d {\nstruct B {\n" % k
-                + "".join("    int f%d(int x) { return x; }\n" % i for i in range(5))
-                + "};\nstruct D0 : B { };\nstruct D1 : B { };\n}\nusing namespace n%d;\n" % k)
-
-    @staticmethod
-    def _ctor_block(k):
-        return ("namespace m%d {\nstruct B {\n    B(int x) {}\n    B(int x, int y) {}\n"
-                "    int g() { return 1; }\n};\nstruct D : B {\n    using B::B;\n};\n}\n"
-                "using namespace m%d;\n" % (k, k))
-
-    def test_deleted_overload_is_not_relayed(self):
-        # Relayée, `->ajoute(moodit_a0)` avec un double : « use of deleted function » dans le
-        # serveur, tous les cas d'une réponse juste à 0. Son nom masque toujours la base.
-        src = ("struct Entier {\n    int v;\n    Entier(int v) : v(v) {}\n"
-               "    int ajoute(int x) const { return v + x; }\n"
-               "    int ajoute(double) const = delete;\n};\n"
-               "struct Base {\n    int f(int x) { return x; }\n};\n"
-               "struct D : Base {\n    int f(double) = delete;\n    int g(int x) { return x; }\n};\n")
-        _methods, objects, _scopes = supervisor.c_extract_api(supervisor.blank_code(src), True)
-        api = {name: [(m[1], m[2]) for m in methods] for name, _ctors, methods in objects}
-        self.assertEqual([("ajoute", ["int"])], api["Entier"])
-        self.assertEqual([("g", ["int"])], api["D"])
-
-    def test_inherited_methods_budget_is_shared_by_namespace_blocks(self):
-        # Remis à zéro par bloc importé : six blocs relayaient 52 800 méthodes (26 Mo de
-        # serveur) sous un plafond de 10 000. Un bloc (10 héritées) passe ; deux (20) non.
-        with unittest.mock.patch.object(supervisor, "MAX_INHERITED_METHODS", 15):
-            _m, objects, _s = supervisor.c_extract_api(supervisor.blank_code(self._block(0)), True)
-            self.assertEqual({"B": 5, "D0": 5, "D1": 5}, {o[0]: len(o[2]) for o in objects})
-            with self.assertRaises(supervisor.SubmissionRefused) as refused:
-                supervisor.c_extract_api(
-                    supervisor.blank_code(self._block(0) + self._block(1)), True)
-            self.assertIn("15 méthodes héritées", str(refused.exception))
-
-    def test_inherited_constructors_budget_is_shared_by_namespace_blocks(self):
-        with unittest.mock.patch.object(supervisor, "MAX_INHERITED_METHODS", 3):
-            _m, objects, _s = supervisor.c_extract_api(
-                supervisor.blank_code(self._ctor_block(0)), True)
-            self.assertEqual([[], ["int"], ["int", "int"]],
-                             sorted(dict((o[0], o[1]) for o in objects)["D"]))
-            with self.assertRaises(supervisor.SubmissionRefused) as refused:
-                supervisor.c_extract_api(
-                    supervisor.blank_code(self._ctor_block(0) + self._ctor_block(1)), True)
-            self.assertIn("constructeurs repris", str(refused.exception))
 
 
 class Review24Test(unittest.TestCase):
@@ -3737,16 +2279,6 @@ class Review24Test(unittest.TestCase):
         self.assertEqual(supervisor.rust_struct_fields(bare).get("Rectangle"),
                          [("largeur", "i32"), ("hauteur", "i32")])
 
-    def test_go_field_tag_loses_nothing(self):
-        # PRECONDITION seulement, comme ci-dessus : l'appel (run_go_rpc) est garde par
-        # go_tagged_field_graded_correctly dans RpcGradingIntegrationTest.
-        label = self.BT + "json:" + self.Q + "l" + self.Q + self.BT
-        src = self.NL.join(["type Rectangle struct {",
-                            self.TAB + "Largeur int " + label,
-                            self.TAB + "Hauteur int",
-                            "}", ""])
-        field_list = supervisor.go_capture_fields(supervisor.blank_code(src, backticks=True))
-        self.assertEqual(field_list.get("Rectangle"), [("Largeur", "int"), ("Hauteur", "int")])
 
     def test_rust_server_import_aliased(self):
         server = supervisor.rust_server_source(
@@ -3754,18 +2286,6 @@ class Review24Test(unittest.TestCase):
         self.assertIn("Write as MooditWrite", server)
         self.assertNotIn("use std::io::{BufRead, Write};", server)
 
-    def test_java_top_level_class_outside_the_shell(self):
-        stub = supervisor.java_stub_source("Solution", [], objects=[
-            ("Rectangle", [["int", "int"]], [("int", "aire", [])]),
-            ("Solution.Carre", [["int"]], [("int", "aire", [])])])
-        solution_end = stub.index(self.NL + "}" + self.NL)
-        # Premier niveau : classe du fichier, accessible comme « new Rectangle(...) ».
-        self.assertIn(self.NL + "final class Rectangle extends MooditObjet {", stub)
-        self.assertNotIn("public static final class Rectangle", stub)
-        self.assertGreater(stub.index("final class Rectangle"), solution_end)
-        # Imbriquee : reste dans sa coquille, « new Solution.Carre(...) » marche toujours.
-        self.assertIn("public static final class Carre extends MooditObjet", stub)
-        self.assertLess(stub.index("class Carre"), solution_end)
 
     def test_zombie_with_live_threads_is_a_survivor(self):
         # Le fil PRINCIPAL sorti affiche le processus en Z alors que ses autres fils tournent :
@@ -3789,51 +2309,6 @@ class Review25Test(unittest.TestCase):
 
     NL = chr(10)
 
-    def test_c_qualifiers_and_const(self):
-        for src in ("static int doubler(int n) { return n * 2; }",
-                    "inline int doubler(int n) { return n * 2; }",
-                    "int doubler(const int n) { return n * 2; }"):
-            self.assertEqual(supervisor.c_signatures(src), [("int", "doubler", ["int"])], src)
-        # La forme nue marche toujours, et un pointeur reste ecarte.
-        self.assertEqual(supervisor.c_signatures("int doubler(int n) { return n * 2; }"),
-                         [("int", "doubler", ["int"])])
-        self.assertEqual(supervisor.c_signatures("int somme(int *t, int n) { return 0; }"), [])
-
-    def test_cpp_object_reads_params_like_free_functions(self):
-        # Le chemin OBJET avait sa propre copie du lecteur, qui prenait `int *t` pour `int` :
-        # le meme code etait ecarte en fonction libre et mal bouchonne en constructeur.
-        src = self.NL.join(["class R {", "public:",
-                            "    R(int *t) { }",
-                            "    R(const int l, int h) { }",
-                            "    int aire() { return 0; }",
-                            "};", ""])
-        (klass, ctors, method_list), = supervisor.cpp_object_api(src)
-        self.assertEqual(klass, "R")
-        self.assertEqual(ctors, [["int", "int"]])
-
-    def test_cpp_default_argument_keeps_the_signature(self):
-        # `int b = 0` etait lu comme quatre morceaux : la fonction n'etait pas bouchonnee, et un
-        # constructeur a valeurs par defaut faisait disparaitre la classe entiere (le
-        # constructeur implicite n'est plus fourni des qu'un constructeur est declare). Une
-        # reponse juste etait notee 0, sans que le « Tester » du prof le revele.
-        # Revue #246 : chaque arité RÉDUITE aussi — `somme(4)` ne compilait pas dans le noteur.
-        self.assertEqual(
-            supervisor.c_signatures("int somme(int a, int b = 0) { return a + b; }\n", cpp=True),
-            [("int", "somme", ["int", "int"]), ("int", "somme", ["int"])])
-        self.assertEqual(
-            supervisor.c_signatures("double mi(const double x=1.5) { return x / 2; }\n", cpp=True),
-            [("double", "mi", ["double"]), ("double", "mi", [])])
-        src = self.NL.join(["class Rect {", "public:",
-                            "    Rect(int w = 1, int h = 1) { }",
-                            "    int aire(int facteur = 1) { return 0; }",
-                            "};", ""])
-        (klass, ctors, method_list), = supervisor.cpp_object_api(src)
-        self.assertEqual(klass, "Rect")
-        self.assertEqual(ctors, [["int", "int"], ["int"], []])
-        self.assertEqual(method_list, [("int", "aire", ["int"]), ("int", "aire", [])])
-        # Un type non transportable reste ecarte, valeur par defaut ou non.
-        self.assertEqual(
-            supervisor.c_signatures("int f(long double x = 0) { return 0; }\n", cpp=True), [])
 
     def test_environment_error_is_not_a_bug(self):
         # OSError (disque, lien, processus) : l'etudiant peut la provoquer -> une note, pas un
@@ -4095,21 +2570,6 @@ class Review28Test(unittest.TestCase):
         (_, ctors2, _), = supervisor.rust_object_api(src.replace("-> Self", "-> Rect"))
         self.assertEqual(ctors2, [("new", ["i64", "i64"])])
 
-    def test_c_overloads_told_apart_by_signature(self):
-        src = self.NL.join(["class Rect {", "public:", "    Rect() { }",
-                            "    Rect(int l, int h) { }", "    int aire() { return 0; }",
-                            "};", ""])
-        obj_list = supervisor.cpp_object_api(src)
-        stub = supervisor.cpp_object_stub(obj_list)
-        _, branches = supervisor.cpp_object_dispatch(obj_list)
-        # Chaque surcharge porte SA cle, des deux cotes du fil.
-        for dedup_key in ("Rect()", "Rect(int,int)"):
-            self.assertIn("|new|" + dedup_key, stub)
-            self.assertIn('moodit_egal(moodit_nom, "%s")' % dedup_key, branches)
-        server = supervisor.c_server_source([("int", "f", ["int"]), ("int", "f", ["double"])],
-                                             "", cpp=True)
-        self.assertIn('moodit_egal(moodit_nom, "f(int)")', server)
-        self.assertIn('moodit_egal(moodit_nom, "f(double)")', server)
 
     def test_c_stub_not_static(self):
         grader_dir = supervisor.c_grader_source([("int", "abs", ["int"])], "return abs(-1) == 1;", "1")
@@ -4117,82 +2577,6 @@ class Review28Test(unittest.TestCase):
         self.assertIn("#define abs moodit_f_abs", grader_dir)
         self.assertNotIn("static int moodit_f_abs", grader_dir)
 
-    def test_cpp_explicit_et_virtual(self):
-        src = self.NL.join(["class Rect {", "public:", "    explicit Rect(int c) { }",
-                            "    virtual int aire() { return 0; }", "};", ""])
-        self.assertEqual(supervisor.cpp_object_api(src), [("Rect", [["int"]], [("int", "aire", [])])])
-
-    def test_cpp_members_on_a_single_line(self):
-        # Constructeur et méthode sur UNE ligne : la méthode n'était pas extraite (0 sur une
-        # réponse juste). Les sections d'accès en ligne restent respectées.
-        src = self.NL.join(["class Rect {", "    int w, h;", "public:",
-                            "    Rect(int w, int h):w(w),h(h) {} int aire() { return w*h; }",
-                            "private: int g() { return 0; } public: double k() { return 1; }",
-                            "};", ""])
-        self.assertEqual(supervisor.cpp_object_api(supervisor.blank_code(src)),
-                         [("Rect", [["int", "int"]], [("int", "aire", []), ("double", "k", [])])])
-
-    def test_member_pieces_rebuild_the_body(self):
-        body = " int a; int f() { return 1; } int g();\n  Rect(int x) {}\n"
-        src = "class R {" + body + "};"
-        depths = supervisor.code_depths(src)
-        pieces = supervisor._member_pieces(body, len("class R {"), depths, 1)
-        self.assertEqual("".join(pieces), body)
-        self.assertEqual([p.strip() for p in pieces if p.strip()],
-                         ["int a;", "int f() { return 1; }", "int g();", "Rect(int x) {}"])
-
-    def test_full_extraction_is_linear(self):
-        # block_end recalculait les profondeurs a chaque classe, et rust_capture_fields etait
-        # relu a chaque impl : 400 classes C++ prenaient 44 s par cas, hors de tout budget.
-        n = 1500
-        NL = self.NL
-        cpp = NL.join("class C%d {%spublic:%s    C%d(int a) { }%s    int f(int x) { return x; }%s};"
-                      % (i, NL, NL, i, NL, NL) for i in range(n))
-        rust = NL.join("pub struct S%d { pub a: i64 }%simpl S%d {%s    pub fn new(a: i64) -> Self "
-                       "{ S%d { a } }%s    pub fn f(&self, x: i64) -> i64 { x }%s}"
-                       % (i, NL, i, NL, i, NL, NL) for i in range(n))
-        # C# : inventaire de n classes à constructeur, méthode et interface commune.
-        cs = "T\t1\tinterface\ta\t\tI\t-\t\t-\t\t-\nM\t1\t2\ta\tG\t\tint\tint\t-\n" + "".join(
-            "T\t%d\tclass\t\tQ\tC%d\t-\t\t-\t@1\t-\nC\t%d\t%d\tint\nM\t%d\t%d\t\tF\t\tint\tint\t-\n"
-            % (10 + i, i, 10 + i, 5000 + i, 10 + i, 9000 + i) for i in range(n))
-        begin = time.perf_counter()
-        supervisor.cpp_object_api(supervisor.blank_code(cpp))
-        ext = supervisor.blank_code(rust, rust=True)
-        supervisor.rust_object_api(ext)
-        supervisor.rust_capture_fields(ext)
-        supervisor.cs_grader_source("return true;", "N", supervisor.cs_api_model(cs))
-        self.assertLess(time.perf_counter() - begin, 10.0)
-
-    def test_cpp_headers_without_body_do_not_share_one_brace(self):
-        # Des milliers d'en-tetes sans corps devant UN gros corps : chacun prenait la meme
-        # accolade, et le corps etait redecoupe pour chacun (92 s par cas pour 100 Ko, 147 s
-        # avec des declarations anticipees). Seul le DERNIER en-tete possede ce corps.
-        NL = self.NL
-        body = "{" + NL + "public:" + NL + ("    int m(int a);" + NL) * 3000 + "};" + NL
-        for head in ("class A" + NL, "struct A;" + NL):
-            src = head * 6000 + "class Reel" + NL + body
-            self.assertLessEqual(len(src), 200_000)
-            begin = time.perf_counter()
-            api = supervisor.cpp_object_api(supervisor.blank_code(src))
-            self.assertLess(time.perf_counter() - begin, 5.0)
-            self.assertEqual([name for name, _, _ in api], ["Reel"])
-
-    def test_cpp_forward_declaration_does_not_take_the_next_body(self):
-        # `class B;` recevait le corps de la classe suivante : un bouchon B, qui ne compilait pas.
-        src = self.NL.join(["class B;", "class A {", "public:", "    A(int x) { }",
-                            "    int f() { return 1; }", "};", ""])
-        self.assertEqual(supervisor.cpp_object_api(supervisor.blank_code(src)),
-                         [("A", [["int"]], [("int", "f", [])])])
-        # Accolade sur la ligne suivante, heritage et `final` : toujours le corps de l'en-tete.
-        # Un `struct` / `class` dans la CLAUSE DE BASE n'est pas un autre en-tete.
-        for head in ("class A" + self.NL + "{", "class A final : public Base {",
-                     "struct A : Base<int> {", "class A : public Base<struct Tag> {",
-                     "class A : public Base<class T>, public Autre {"):
-            # Constructeur DECLARE : une classe derivee n'a pas de constructeur implicite proxifie.
-            src = self.NL.join([head, "public:", "    A(int x) { }",
-                                "    int f() { return 1; }", "};"])
-            api = supervisor.cpp_object_api(supervisor.blank_code(src))
-            self.assertEqual([name for name, _, _ in api], ["A"], head)
 
     def test_rust_extraction_chains_are_linear(self):
         # Les CHAINES completes, pas seulement les motifs : `;pub(` et `;#[` repetes sur une
@@ -4203,30 +2587,6 @@ class Review28Test(unittest.TestCase):
             supervisor.rust_without_main(src)
             self.assertLess(time.perf_counter() - begin, 3.0)
 
-    def test_attribute_lines_and_trait_headers_are_linear(self):
-        # Revue #246 : la répétition des attributs franchissait les fins de ligne, et chaque ligne
-        # d'attribut faisait relire tout le reste — 80 s (C++) et 130 s (Rust) par cas pour
-        # 100 Ko, hors de tout délai ; `trait a` sans accolade, 3,5 s.
-        cpp = "[[a]]\n" * 16_000 + "int f(int x) { return x; }\n"
-        rust = "#[a]\n" * 19_000 + "pub struct S { pub a: i64 }\nfn f(x: i64) -> i64 { x }\n"
-        begin = time.perf_counter()
-        self.assertEqual(supervisor.c_signatures(supervisor.blank_code(cpp), cpp=True),
-                         [("int", "f", ["int"])])
-        ext = supervisor.blank_code(rust, rust=True)
-        supervisor.rust_signatures(ext)
-        supervisor.rust_object_api(ext)
-        supervisor.rust_capture_fields(ext)
-        supervisor.rust_object_api(supervisor.blank_code("trait a\n" * 12_000, rust=True))
-        self.assertLess(time.perf_counter() - begin, 3.0)
-        # Un attribut seul sur sa ligne, ou plusieurs devant la signature : toujours reconnus.
-        self.assertEqual(supervisor.c_signatures(supervisor.blank_code(
-            "[[nodiscard]]\nint f(int x) { return x; }\n"
-            "[[nodiscard]] [[maybe_unused]] int g(int x) { return x; }\n"), cpp=True),
-            [("int", "f", ["int"]), ("int", "g", ["int"])])
-        self.assertEqual(supervisor.rust_object_api(supervisor.blank_code(
-            "#[derive(Debug)]\n#[allow(dead_code)]\npub struct R { pub a: i64 }\n"
-            "impl R { pub fn new(a: i64) -> Self { R { a } } pub fn g(&self) -> i64 { self.a } }\n",
-            rust=True)), [("R", [("new", ["i64"])], [("i64", "g", [])])])
 
     def test_harness_mentions_blanks_the_harness_once(self):
         # Revue #246 : le harnais était reblanchi pour CHAQUE nom soumis (3,8 s par cas pour
@@ -4281,23 +2641,173 @@ class Review31Test(unittest.TestCase):
                             "impl R {", "    pub fn aire(&self) -> i64 { self.l }", "}", ""])
         self.assertEqual(supervisor.rust_object_api(src), [("R", [("new", ["i64"])], [("i64", "aire", [])])])
 
-    def test_cpp_nested_class(self):
-        src = self.NL.join(["class A {", "public:", "  class B {", "  public:", "    B(int x) { }",
-                            "    int g() { return 1; }", "  };", "  A(int x) { }",
-                            "  int f() { return 1; }", "};", ""])
-        # B ne s'ecrit que A::B : ni proxifiee, ni ses membres pris pour ceux de A.
-        self.assertEqual(supervisor.cpp_object_api(src), [("A", [["int"]], [("int", "f", [])])])
 
     def test_c_grader_provides_math_and_bool_and_renames_stubs(self):
         grader_dir = supervisor.c_grader_source([("int", "arrondi", ["int"]), ("double", "f", ["double"]),
                                              ("double", "f", ["int"])],
-                                            "return fabs(f(1.0) - 2.5) < 1e-9 && true;", "1",
-                                            cpp=True)
+                                            "return fabs(f(1.0) - 2.5) < 1e-9 && true;", "1")
         self.assertTrue(grader_dir.startswith("#include <math.h>" + self.NL + "#include <stdbool.h>"))
         self.assertIn("int moodit_f_arrondi(int a0) {", grader_dir)
         # Un seul #define par nom, meme surcharge ; place AVANT le harnais.
         self.assertEqual(grader_dir.count("#define f moodit_f_f"), 1)
         self.assertLess(grader_dir.index("#define arrondi moodit_f_arrondi"), grader_dir.index("moodit_harnais(void)"))
+
+
+class CppClangModelTest(unittest.TestCase):
+    """#116 : C et C++ — l'API vient de clang (cpp_api.py), pas d'une lecture du texte. Le
+    superviseur VALIDE l'inventaire (CppModel) avant d'en générer le noteur et le serveur."""
+
+    def test_real_inventory_gives_types_functions_and_std_exceptions(self):
+        model = cpp_model()
+        names = {t["name"] for t in model.types.values()}
+        self.assertEqual({"Rect", "Carre"}, names)
+        self.assertEqual(["f", "what"], [f["name"] for f in model.functions])
+        rect = next(t for t in model.types.values() if t["name"] == "Rect")
+        carre = next(t for t in model.types.values() if t["name"] == "Carre")
+        self.assertTrue(rect["polymorphic"])
+        self.assertEqual([["t", rect["usr"], []]], carre["pubbases"])
+        self.assertIn("out_of_range", model.std_exceptions)
+        self.assertTrue(supervisor.cpp_model_has_api(model))
+        entries, params = supervisor.cpp_model_size(model)
+        self.assertGreater(entries, 0)
+        self.assertGreater(params, 0)
+
+    def test_hostile_inventory_entries_are_dropped_not_copied(self):
+        base = json.loads(json.dumps(CPP_INV))
+        rect = next(t for t in base["types"] if t["name"] == "Rect")
+        bad_types = [
+            dict(rect, usr="c:@S@A", name="A;system(1)"),
+            dict(rect, usr="c:@S@B", name="moodit_x"),
+            dict(rect, usr="c:@S@C", name="__C"),
+            dict(rect, usr="c:@S@D", name="D", ns="pas une liste"),
+            dict(rect, usr="c:@S@E", name="E", kind="union\n"),
+            dict(rect, usr="c:@S@F", name="F", outer="c:@S@absent"),
+            dict(rect, usr="c:@S@G", name="G", methods=["chaine", 3, None],
+                 fields=[["liste"], {"name": "ok", "type": "int"}, {"name": "x y", "type": "int"}]),
+            "pas un objet",
+        ]
+        base["types"] += bad_types
+        base["functions"] += [
+            {"name": "f2", "ret": ["t", "c:@S@inconnu", []], "params": [], "tparams": []},
+            {"name": "f3", "ret": "int", "params": [["void", False]], "tparams": []},
+            {"name": "f4", "ret": "int", "params": [], "tparams": [], "ns": ["a b"]},
+            {"name": "f5", "ret": "int", "params": [], "tparams": [], "variadic": True},
+            {"name": "operator<=>", "ret": "int", "params": [], "tparams": []},
+            {"name": "f6", "ret": "int", "params": [], "tparams": []},     # sans `ns` : admis
+            {"name": "main", "ret": "int", "params": [], "tparams": [], "ns": []},
+            # Types composés mal formés : listes là où un nom est attendu, jamais une exception.
+            {"name": "f7", "ret": ["t", ["liste"], []], "params": [], "tparams": []},
+            {"name": "f8", "ret": "int", "params": [[["v", True], False]], "tparams": []},
+            {"name": "f9", "ret": ["int"], "params": [], "tparams": [["value", "N", ["int"]]]},
+            {"name": "f10", "ret": "int", "params": [[["cref", ["ptr", ["tp", 0, 5]]], False]],
+             "tparams": [["type", "T"]]},
+        ]
+        base["usings"] += [["namespace", ["std;"]], ["autre", ["x"]], ["decl", "x"]]
+        base["std_exceptions"] += ["bad_alloc", "runtime_error;"]
+        model = cpp_model(base)
+        self.assertEqual({"Rect", "Carre", "G"}, {t["name"] for t in model.types.values()})
+        g = next(t for t in model.types.values() if t["name"] == "G")
+        self.assertEqual([], g["methods"])
+        self.assertEqual(["ok"], [f["name"] for f in g["fields"]])
+        self.assertEqual(["f", "what", "f6"], [f["name"] for f in model.functions])
+        self.assertEqual([], model.usings)
+        self.assertNotIn("bad_alloc", model.std_exceptions)
+        # Rien du texte écarté n'arrive dans les programmes générés.
+        sources = (supervisor.cpp_grader_source(model, "return true;", "N")
+                   + supervisor.cpp_server_source(model, ""))
+        for word in ("system(1)", "moodit_x::", "__C", "union\n", "x y", "<=>"):
+            self.assertNotIn(word, sources)
+        # Un inventaire illisible donne un modèle vide, sans exception.
+        for junk in (None, [], "x", {"types": "x", "functions": 3}):
+            self.assertFalse(supervisor.cpp_model_has_api(supervisor.CppModel(junk)))
+
+    def test_enclosing_chain_must_be_a_retained_plain_class(self):
+        base = json.loads(json.dumps(CPP_INV))
+        rect = next(t for t in base["types"] if t["name"] == "Rect")
+        loop_a = dict(rect, usr="c:@S@LA", name="LA", outer="c:@S@LB")
+        loop_b = dict(rect, usr="c:@S@LB", name="LB", outer="c:@S@LA")
+        inner = dict(rect, usr="c:@S@Rect@S@In", name="In", outer=rect["usr"])
+        base["types"] += [loop_a, loop_b, inner]
+        model = cpp_model(base)
+        self.assertNotIn("c:@S@LA", model.types)
+        self.assertNotIn("c:@S@LB", model.types)
+        self.assertEqual("::Rect::In", model.qual("c:@S@Rect@S@In"))
+
+    def test_unused_names_the_grader_headers_declare_are_dropped_not_refused(self):
+        # `class remove` d'aide que le harnais ne nomme pas : son bouchon heurtait remove() de
+        # <stdio.h> et le noteur ne compilait pas. Écartée du modèle, types imbriqués compris.
+        base = json.loads(json.dumps(CPP_INV))
+        rect = next(t for t in base["types"] if t["name"] == "Rect")
+        base["types"].append(dict(rect, usr="c:@S@Rect@S@In", name="In", outer=rect["usr"]))
+        kept = supervisor.CppModel(supervisor.cpp_without_top_level(base, {"Rect", "what"}))
+        self.assertEqual({"Carre"}, {t["name"] for t in kept.types.values()})
+        # Une dérivée reste, sans la base écartée (le harnais qui en appelle une méthode héritée
+        # ne compile pas : relecture, jamais un 0).
+        self.assertEqual([], next(iter(kept.types.values()))["pubbases"])
+        self.assertEqual(["f"], [f["name"] for f in kept.functions])
+        self.assertIn("c:@S@Rect@S@In", [t["usr"] for t in base["types"]])   # copie : intact
+        source = runner_source(supervisor.run_c_rpc)
+        self.assertIn("model = CppModel(cpp_without_top_level(inv, hidden))", source)
+        # Les deux sondes du cas partagent UNE échéance (C_PROBE_BUDGET_S de DockerEvaluator).
+        self.assertEqual(2, source.count("deadline=probe_deadline"))
+
+    def test_c_inventory_keeps_only_transportable_top_level_functions(self):
+        inv = {"functions": [
+            {"name": "f", "ret": "int", "params": [["int", False], ["long", False], ["double", False]]},
+            {"name": "g", "ret": "long", "params": []},
+            {"name": "h", "ret": "float", "params": []},
+            {"name": "k", "ret": "int", "params": [[["ptr", "int"], False]]},
+            {"name": "main", "ret": "int", "params": []},
+            {"name": "moodit_x", "ret": "int", "params": []},
+            {"name": "dans", "ret": "int", "params": [], "ns": ["n"]},
+            {"name": "f", "ret": "int", "params": [["int", False], ["long", False], ["double", False]]},
+            "pas un objet"]}
+        self.assertEqual([("int", "f", ["int", "long", "double"]), ("long", "g", [])],
+                         supervisor.c_api_functions(inv))
+        self.assertEqual([], supervisor.c_api_functions(None))
+
+    def test_inventory_output_is_read_capped_and_validated_as_json(self):
+        work = tempfile.mkdtemp()
+        try:
+            path = os.path.join(work, "api.json")
+            for content, expected in (('{"types": []}', {"types": []}), ("{tronqué", None), ("", None)):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                self.assertEqual(expected, supervisor.read_json_capped(path))
+            self.assertIsNone(supervisor.read_json_capped(os.path.join(work, "absent.json")))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(" " * (supervisor.JAVAP_CAP + 1))
+            self.assertIsNone(supervisor.read_json_capped(path))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        self.assertTrue(supervisor.cpp_inventory_aborted_message().startswith(supervisor.TOOL_ABORTED))
+
+    def test_runner_reads_the_api_with_clang_once_and_keeps_it_in_memory(self):
+        source = runner_source(supervisor.run_c_rpc)
+        self.assertIn('["python3", "-I", CPP_API, "--api", alone_src, ext]', source)
+        self.assertIn("preexec_student_compile)", source[source.index('"--api"'):][:400])
+        self.assertIn("preexec_compile)", source[source.index('"--discover"'):][:400])
+        self.assertIn("C_INVENTORIES[case_index] = inv", source)
+        self.assertIn("C_INVENTORIES.get(case_index)", inspect.getsource(supervisor.direct_check))
+        self.assertTrue(os.path.isfile(supervisor.CPP_API))
+
+    def test_generated_cpp_compiles_and_grades_with_the_real_compiler(self):
+        # Conteneur runner C ou hôte avec g++ : noteur et serveur générés compilent.
+        if not shutil.which("g++"):
+            self.skipTest("g++ absent : couvert par l'intégration (RpcGradingIntegrationTest)")
+        work = tempfile.mkdtemp()
+        try:
+            model = cpp_model()
+            for name, text in (("noteur.cpp", supervisor.cpp_grader_source(
+                    model, "Carre c; return c.aire(3) == 6 && f(2.5) == 2.5;", "N")),
+                               ("serveur.cpp", supervisor.cpp_server_source(model, CPP_SRC))):
+                with open(os.path.join(work, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+                done = subprocess.run(["g++", "-std=c++20", "-fsyntax-only", name], cwd=work,
+                                      capture_output=True, text=True, timeout=120)
+                self.assertEqual(0, done.returncode, done.stderr[-2000:])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 class ReservedNamesTest(unittest.TestCase):
@@ -4368,10 +2878,6 @@ class ReservedNamesTest(unittest.TestCase):
         self.assertEqual(found, ["__builtin_isnan"])
         self.assertEqual(len(calls), 1)    # une seule sonde, pour le nom ordinaire
 
-    def test_go_predeclared_names(self):
-        self.assertEqual(supervisor.go_reserved_names(["doubler", "max", "min", "len", "max"]),
-                         ["max", "min", "len"])
-        self.assertEqual(supervisor.go_reserved_names(["Max", "abs"]), [])
 
     def test_implementation_reserved_follows_each_language(self):
         # C : réservé seulement EN TÊTE (`__…`, `_Majuscule…`) ; C++ : aussi tout nom qui
@@ -4397,10 +2903,8 @@ class ReservedNamesTest(unittest.TestCase):
         self.assertNotIn("c_implementation_reserved([ident for _, ident, _ in method_list])", source)
         # Le cas reproduit : C, `int aide__calc(int x)` et `int doubler(int x)`, harnais
         # `return doubler(3) == 6;` — harness_names ne contient que `doubler`.
-        src = "int aide__calc(int x){return x*2;}\nint doubler(int x){return aide__calc(x);}\n"
-        methods = supervisor.c_signatures(supervisor.blank_code(src))
         harness = "return doubler(3) == 6;"
-        named = [m[1] for m in methods if supervisor.harness_mentions(harness, m[1])]
+        named = [n for n in ("aide__calc", "doubler") if supervisor.harness_mentions(harness, n)]
         self.assertEqual(["doubler"], named)
         self.assertIsNone(supervisor.c_implementation_refusal(named))
         # Nommé par le harnais : refus au bon motif, selon la règle du langage.
@@ -4464,16 +2968,11 @@ class ReservedNamesTest(unittest.TestCase):
         self.assertTrue(supervisor.reserved_name_message(["strings"], "p", neutral=True)
                         .startswith("Nom réservé : « strings » est déjà fourni au harnais par p."))
         # Appelants réels : types et constantes Go, données de la libc lues par nm.
-        go = supervisor.go_predeclared_message(supervisor.go_server_hidden(
-            "package main\n\ntype string struct{}\nconst true = 1\n"))
-        self.assertTrue(go.startswith("Noms réservés : « string », « true » sont déjà fournis au "
+        go = supervisor.go_refusal(supervisor.GoModel(
+            {"top_names": ["string", "error", "Somme"]}), "return Somme(1) == 1")
+        self.assertTrue(go.startswith("Noms réservés : « string », « error » sont déjà fournis au "
                                       "programme de correction par le langage Go"), go)
         self.assertNotIn("fonction", go)
-        # Seconde cause : identifiant prédéclaré que le harnais emploie (go_hidden_names).
-        harness_named = supervisor.go_predeclared_message(["max"])
-        self.assertTrue(harness_named.startswith("Nom réservé : « max » est déjà fourni au "
-                                                 "programme de correction par le langage Go"),
-                        harness_named)
         linked = supervisor.c_linked_symbols_message(supervisor.c_symbols_defined_in_binary(
             ["0000000000404040 B stdout\n"]))
         self.assertTrue(linked.startswith("Nom réservé : « stdout » est déjà fourni au programme "
@@ -4485,10 +2984,10 @@ class ReservedNamesTest(unittest.TestCase):
                                            "par un paquet Go importé pour le harnais."), package)
         # Et les run_*_rpc passent bien par ces fonctions d'aide (et plus par l'ancien appel
         # direct, au texte « fonction » adressé au harnais).
-        go_source = runner_source(supervisor.run_go_rpc)
+        go_source = inspect.getsource(supervisor.go_refusal)
         self.assertIn("go_predeclared_message(reserved)", go_source)
         self.assertIn("go_package_message(packages)", go_source)
-        self.assertNotIn("reserved_name_message(", go_source)
+        self.assertIn("go_refusal(model, harness)", runner_source(supervisor.run_go_rpc))
         c_source = runner_source(supervisor.run_c_rpc)
         self.assertIn("c_linked_symbols_message(linked)", c_source)
         self.assertNotIn("reserved_name_message(\n                    linked", c_source)
@@ -5806,15 +4305,6 @@ class Review246Test(unittest.TestCase):
         self.assertEqual(supervisor.rpc_name("f", ["int", "double"]), "f(int,double)")
         self.assertEqual(supervisor.rpc_name("f", []), "f()")
 
-    def test_java_stubs_send_the_full_signature(self):
-        stub = supervisor.java_stub_source(
-            "Solution", [("int", "moitie", ["int"]), ("double", "moitie", ["double"])],
-            objects=[("Solution.Rect", [["int"], ["double"]], [("int", "plus", ["int"])])])
-        self.assertIn('MooditRpc.integer("moitie(int)"', stub)
-        self.assertIn('MooditRpc.double_("moitie(double)"', stub)
-        self.assertIn('MooditRpc.nouvelle("Solution.Rect(int)"', stub)
-        self.assertIn('MooditRpc.nouvelle("Solution.Rect(double)"', stub)
-        self.assertIn('MooditRpc.minteger(__h, "plus(int)"', stub)
 
     def test_java_server_resolves_by_parameter_types(self):
         server = supervisor.java_server_source(["Solution"])
@@ -5894,27 +4384,6 @@ class Review246bTest(unittest.TestCase):
         _, shapes, _, _ = supervisor.java_api_model(javap, "Solution", "return new Long(1).get() == 1;")
         self.assertIn("Long", [s["name"] for s in shapes])
 
-    def test_java_grader_runtime_names_java_lang_types_in_full(self):
-        # Le bouchon de la classe principale est toujours écrit : une `class Exception {}`
-        # soumise en tête, sans classe publique, masquait java.lang.Exception pour le
-        # `catch (Exception e)` du runtime — « Le harnais ne compile pas » sur une réponse juste.
-        harness = "return new Rectangle(2, 3).aire() == 6 && Long.MAX_VALUE > 0;"
-        source = supervisor.java_grader_source(harness, "N")
-        self.assertIn("catch (java.lang.Exception e)", source)
-        self.assertIn("throws java.lang.Exception", source)
-        self.assertNotIn("java.lang.java.lang", source)
-        runtime = source.replace(supervisor.indent_java(harness), "")
-        bare = supervisor.blank_code(runtime)
-        for name in supervisor.JAVA_LANG_TYPES:
-            self.assertIsNone(re.search(r"(?<![\w.$@])%s(?![\w$])" % name, bare), name)
-        # Le harnais, lui, reste tel que le prof l'a écrit.
-        self.assertIn(supervisor.indent_java(harness), source)
-        # Les bouchons passent leurs arguments dans un java.lang.Object[] : une `class Object`
-        # soumise ne les détourne pas non plus.
-        stub = supervisor.java_stub_source("Object", [("int", "f", ["int"])],
-                                           [("Rectangle", [["int", "int"]], [("int", "aire", [])])])
-        self.assertNotIn("new Object[]", stub)
-        self.assertIn("new java.lang.Object[]{a0}", stub)
 
     def test_java_server_names_java_lang_types_in_full(self):
         # Le serveur est compilé dans le paquet du code soumis : une `class Long` (ou String,
@@ -6013,29 +4482,6 @@ class Review246bTest(unittest.TestCase):
         self.assertEqual(supervisor.rust_mut_receivers(source), {"B"})
         self.assertEqual(supervisor.rust_impl_blocks(None), [])
 
-    def test_apostrophe_in_a_directive_does_not_blank_the_rest(self):
-        # L'apostrophe d'une directive ouvrait un littéral de caractère jamais fermé : tout le
-        # reste du fichier était blanchi, « aucune méthode exploitable » sur une réponse juste.
-        cs = ("public class Solution {\n"
-              "    #region Méthodes d'aide\n"
-              "    public static int Doubler(int n) { return n * 2; }\n"
-              "    #endregion\n"
-              "}\n")
-        cleaned = supervisor.cs_strip_comments(cs)
-        self.assertNotIn("aide", cleaned)
-        self.assertEqual(cleaned.count("\n"), cs.count("\n"))
-        self.assertIn("public static int Doubler(int n) { return n * 2; }", cleaned)
-        # Un `#` qui n'ouvre pas la ligne n'est pas une directive.
-        self.assertIn("int b = 2;", supervisor.cs_strip_comments('var s = "#"; int b = 2;\n'))
-        # C et C++ : même défaut, le littéral de caractère s'arrête à la fin de sa ligne.
-        c = ("#pragma message(\"l'entrée\")\n"
-             "#error l'entrée manque\n"
-             "int doubler(int n) { return n * 2; }\n")
-        bare = supervisor.blank_code(c)
-        self.assertEqual(bare.count("\n"), c.count("\n"))
-        self.assertEqual([n for _, n, _ in supervisor.c_signatures(bare)], ["doubler"])
-        # Un vrai littéral de caractère reste blanchi.
-        self.assertNotIn("{", supervisor.blank_code("char c = '{'; char d = '\\'';"))
 
     def test_python_grader_runs_isolated_from_its_directory(self):
         # Sans -I, sys.path[0] = /box/src, inscriptible par le code soumis : un module déposé
@@ -6092,17 +4538,6 @@ class Review246cTest(unittest.TestCase):
             shutil.rmtree(directory, ignore_errors=True)
         # Sites d'appel : cf. IsolationInvariantsTest.test_grader_dirs_are_never_built_in_the_student_work_dir.
 
-    def test_cpp_digit_separator_keeps_following_functions(self):
-        src = self.NL.join([
-            "const long LIMITE = 1'000;",
-            "long carre(long x) { return x * x; }",
-            "long moitie(long x) { return x / 2; }", ""])
-        names = [ident for _, ident, _ in supervisor.c_signatures(supervisor.blank_code(src), cpp=True)]
-        self.assertEqual(names, ["carre", "moitie"])
-        self.assertIn("0xFF'FF", supervisor.blank_code("int m = 0xFF'FF;"))
-        # Les vrais littéraux de caractère restent blanchis, préfixes compris.
-        for literal in ("'{'", "L'{'", "u'{'", "'\\''"):
-            self.assertNotIn("{", supervisor.blank_code("char c = %s;" % literal), literal)
 
     def test_rust_method_consuming_self_is_not_proxied(self):
         src = self.NL.join([
@@ -6118,28 +4553,6 @@ class Review246cTest(unittest.TestCase):
         self.assertEqual(typ, "Rect")
         self.assertEqual([m[1] for m in methods], ["aire", "agrandir"])
 
-    def test_go_generated_imports_do_not_collide_with_submitted_names(self):
-        methods = [("string", "hex", ["int"]), ("int", "json", []), ("int", "bufio", [])]
-        harness = 'return strings.Contains(hex(255), "f") && fmt.Sprint(1) == "1"'
-        grader = supervisor.go_grader_source(methods, harness, "N")
-        server = supervisor.go_server_source(methods)
-        for alias in ("moodit_hex \"encoding/hex\"", "moodit_json \"encoding/json\"",
-                      "moodit_bufio \"bufio\"", "moodit_os \"os\"", "moodit_rand \"crypto/rand\""):
-            self.assertIn(alias, grader)
-        self.assertIn("moodit_hex.EncodeToString", grader)
-        # Le harnais du prof n'est jamais réécrit, et garde fmt, math et strings par leur nom.
-        self.assertIn(harness, grader)
-        for plain in ('    "fmt"\n', '    "math"\n', '    "strings"\n'):
-            self.assertIn(plain, grader)
-        for alias in ("moodit_json", "moodit_fmt", "moodit_os", "moodit_strings", "moodit_bufio"):
-            self.assertIn('    %s "' % alias, server)
-        # Aucune référence nue à un paquet aliasé dans le code généré.
-        for code, names in ((grader.replace(harness, ""), ("hex", "json", "bufio", "os", "rand")),
-                            (server, ("json", "fmt", "os", "strings", "bufio"))):
-            for name in names:
-                self.assertIsNone(re.search(r"(?<![\w.])%s\." % name, code), name)
-        self.assertEqual(supervisor.go_harness_package_names(["strings", "f", "math", "hex"]),
-                         ["strings", "math"])
 
     def test_null_strings_travel_as_null(self):
         java_server = supervisor.java_server_source(["Solution"])
@@ -6293,83 +4706,6 @@ class Review246eTest(unittest.TestCase):
                   "func (r *Rectangle) agrandir(k int) int { r.largeur *= k; return r.largeur }\n"
                   "func (r Rectangle) perimetre() int { return 2 * (r.largeur + r.hauteur) }\n")
 
-    def test_go_pointer_receiver_keeps_field_capture(self):
-        # Question 15 de la démo : le harnais construit par littéral, et l'étudiant a choisi
-        # un récepteur pointeur. « Aucune fonction exploitable » sur une réponse juste.
-        fields = supervisor.go_capture_fields(self.GO_POINTER)
-        obj_list = supervisor.go_object_api(self.GO_POINTER)
-        self.assertEqual([t for t, _, _ in obj_list], ["Rectangle"])
-        pointers = supervisor.go_pointer_methods(self.GO_POINTER)
-        self.assertEqual(pointers, {("Rectangle", "aire"), ("Rectangle", "agrandir")})
-        stub = supervisor.go_object_stub(obj_list, fields, pointers)
-        # Récepteur pointeur conservé, et champs RECOPIÉS après l'appel.
-        self.assertIn("func (o *Rectangle) agrandir(a0 int) int {", stub)
-        self.assertIn('mooditMethode(moodit_h, "Rectangle.#champs"', stub)
-        self.assertIn("o.largeur = int(mooditEntier(mooditIndex(moodit_c, 0)))", stub)
-        self.assertIn("o.hauteur = int(mooditEntier(mooditIndex(moodit_c, 1)))", stub)
-        # Le récepteur valeur garde sa forme : `Rectangle{…}.perimetre()` doit compiler.
-        self.assertIn("func (o Rectangle) perimetre() int {", stub)
-        _, method_branch = supervisor.go_object_dispatch(obj_list, fields)
-        self.assertIn('case "Rectangle.#champs":', method_branch)
-        self.assertIn("mooditValeur = []interface{}{moodit_lu.largeur, moodit_lu.hauteur}", method_branch)
-        # Sans l'information de récepteur, aucune relecture (comportement d'avant).
-        self.assertNotIn("#champs", supervisor.go_object_stub(obj_list, fields))
-
-    def test_go_struct_without_field_is_proxied(self):
-        source = ("package main\n\ntype Calculatrice struct{}\n\n"
-                  "func NewCalculatrice() Calculatrice { return Calculatrice{} }\n"
-                  "func (c *Calculatrice) additionner(a, b int) int { return a + b }\n")
-        fields = supervisor.go_capture_fields(source)
-        self.assertEqual(fields, {"Calculatrice": []})
-        obj_list = supervisor.go_object_api(source)
-        self.assertEqual([t for t, _, _ in obj_list], ["Calculatrice"])
-        stub = supervisor.go_object_stub(obj_list, fields, supervisor.go_pointer_methods(source))
-        # Rien à relire : ni variable inutilisée (refus du compilateur), ni relecture de champs.
-        self.assertIn('_ = mooditChamps("NewCalculatrice"', stub)
-        self.assertNotIn("champs :=", stub)
-        self.assertNotIn("#champs", stub)
-        self.assertIn("func (o *Calculatrice) additionner(a0 int, a1 int) int {", stub)
-        new_branch, method_branch = supervisor.go_object_dispatch(obj_list, fields)
-        self.assertIn("_ = moodit_cree", new_branch)
-        self.assertNotIn("#champs", method_branch)
-        # Un champ non transportable n'écarte plus la structure, il est seulement omis du miroir
-        # (CoverageGoTest) ; sauf si une méthode à récepteur pointeur pourrait l'écrire.
-        self.assertEqual(supervisor.go_capture_fields(
-            "type T struct {\n\tm map[string]int\n}\n"), {"T": []})
-        self.assertEqual(supervisor.go_capture_fields(
-            "type T struct {\n\tm map[string]int\n}\n"
-            "func (t *T) f() int { return len(t.m) }\n"), {})
-
-    def test_go_reserved_name_refused_only_when_the_harness_uses_it(self):
-        # `func max` d'aide, que le harnais n'appelle pas : omise du noteur, pas refusée.
-        self.assertEqual(supervisor.go_hidden_names(["max", "plusGrand"],
-                                                    "return plusGrand(2, 3) == 3"),
-                         ([], [], ["max"]))
-        # Le harnais emploie `max` : il ne pourrait plus désigner l'intégrée.
-        self.assertEqual(supervisor.go_hidden_names(["max"], "return max(2, 3) == 3"),
-                         (["max"], [], []))
-        # Le serveur généré a besoin de `len` : refusé même si le harnais ne le nomme pas.
-        self.assertEqual(supervisor.go_hidden_names(["len"], "return f() == 1"),
-                         (["len"], [], []))
-        self.assertEqual(supervisor.go_hidden_names(["math", "strings"],
-                                                    "return math.Abs(f() - 1) < 1e-9"),
-                         ([], ["math"], ["strings"]))
-        methods = [("int", "max", ["int", "int"]), ("int", "f", [])]
-        objects = [("T", [("new", [], False), ("NewT", [], False)], [("int", "m", [])]),
-                   ("clear", [], [("int", "m", [])])]
-        self.assertEqual(supervisor.go_without_hidden(methods, objects, ["max", "new", "clear"]),
-                         ([("int", "f", [])],
-                          [("T", [("NewT", [], False)], [("int", "m", [])])]))
-
-    def test_go_server_predeclared_list_matches_the_generated_server(self):
-        # Tout identifiant prédéclaré dont le serveur généré se sert doit rester refusé.
-        obj_list = [("T", [("NewT", ["int"], True)], [("bool", "m", ["string", "float64"])])]
-        server = supervisor.go_server_source([("int64", "f", ["int"])], obj_list,
-                                             {"T": [("x", "int")]})
-        # Hors chaînes et étiquettes (`json:"error"`, "new") : ce ne sont pas des identifiants.
-        code = supervisor.blank_code(server, backticks=True)
-        used = set(re.findall(r"\w+", code)) & supervisor.GO_PREDECLARED
-        self.assertEqual(used - supervisor.GO_SERVER_PREDECLARED, set())
 
     def test_harness_mentions_whole_words_only(self):
         self.assertTrue(supervisor.harness_mentions("return max(1, 2) == 2", "max"))
@@ -6406,79 +4742,6 @@ class Review246eTest(unittest.TestCase):
         self.assertEqual(len(found), 3000)
         self.assertEqual(len(calls), supervisor.C_PROBE_MAX + 2)
 
-    def test_cpp_abstract_and_template_classes_are_not_proxied(self):
-        src = self.NL.join([
-            "class Forme {",
-            "public:",
-            "    Forme(double l, double h) : l(l), h(h) {}",
-            "    virtual double aire() const = 0;",
-            "protected:",
-            "    double l, h;",
-            "};",
-            "class Rectangle : public Forme {",
-            "public:",
-            "    Rectangle(double l, double h) : Forme(l, h) {}",
-            "    double aire() const override { return l * h; }",
-            "};",
-            "template <typename T>",
-            "class Boite {",
-            "public:",
-            "    Boite(int n) {}",
-            "    int taille() { return 1; }",
-            "};", ""])
-        obj_list = supervisor.cpp_object_api(supervisor.blank_code(src))
-        self.assertEqual(obj_list, [("Rectangle", [["double", "double"]],
-                                     [("double", "aire", [])])])
-        stacks, _ = supervisor.cpp_object_dispatch(obj_list)
-        self.assertNotIn("Forme", stacks)
-        self.assertNotIn("Boite", stacks)
-
-    def test_cpp_class_without_declared_constructor_gets_the_default_one(self):
-        src = self.NL.join([
-            "class Calculatrice {",
-            "public:",
-            "    int additionner(int a, int b) { return a + b; }",
-            "};",
-            "class Fermee {",
-            "    Fermee() {}",                       # constructeur PRIVÉ : pas de défaut implicite
-            "public:",
-            "    int f() { return 1; }",
-            "};",
-            "class Base {",
-            "public:",
-            "    Base(int n) {}",
-            "    int g() { return 1; }",
-            "};",
-            "class Derivee : public Base {",         # dérivée : `Derivee()` peut ne pas compiler
-            "public:",
-            "    int h() { return 2; }",
-            "};", ""])
-        obj_list = supervisor.cpp_object_api(supervisor.blank_code(src))
-        # La DÉRIVÉE reçoit aussi le constructeur par défaut : le serveur le construit par
-        # moodit_cree, qui le refuse à l'exécution s'il ne compile pas (ici, Base(int) seul),
-        # au lieu de casser le programme de l'étudiant.
-        self.assertEqual(obj_list, [
-            ("Calculatrice", [[]], [("int", "additionner", ["int", "int"])]),
-            ("Base", [["int"]], [("int", "g", [])]),
-            ("Derivee", [[]], [("int", "h", []), ("int", "g", [])])])
-        stub = supervisor.cpp_object_stub(obj_list)
-        self.assertIn("    Calculatrice() {", stub)
-        # Pas de copie de la poignée : elle partageait l'objet de l'étudiant (faux « réussi »).
-        self.assertIn("    Calculatrice(const Calculatrice&) = delete;", stub)
-        self.assertIn("    Calculatrice& operator=(const Calculatrice&) = delete;", stub)
-        # Méthodes `const` (objet `const` du harnais), construction par défaut sans `()`.
-        self.assertIn("    int additionner(int a0, int a1) const {", stub)
-        # Sonde : une structure des en-têtes (`struct timeval`) est vue aussi.
-        self.assertIn("struct timeval { int moodit_x; };",
-                      supervisor.c_probe_source(["timeval"], cpp=True, classes={"timeval"}))
-        # Une FONCTION de ce nom (renommée par #define) n'est pas sondée comme structure.
-        self.assertNotIn("struct timeval", supervisor.c_probe_source(["timeval"], cpp=True))
-        self.assertIn("struct timeval", supervisor.c_probe_source(["timeval"], classes={"timeval"}))
-        stacks, branches = supervisor.cpp_object_dispatch(obj_list)
-        self.assertIn("::Calculatrice *moodit_o = moodit_cree< ::Calculatrice >();", branches)
-        self.assertIn("__is_constructible(moodit_K, moodit_A&...)", stacks)
-        self.assertIn("if constexpr (sizeof...(moodit_A) == 0) { return new moodit_K; }", stacks)
-        self.assertNotIn("new ::", branches)
 
     # ── Rust ─────────────────────────────────────────────────────────────────────────────
     def test_rust_unit_struct_is_proxied(self):
@@ -6499,115 +4762,6 @@ class Review246eTest(unittest.TestCase):
                           supervisor.rust_object_dispatch(obj_list, fields)[1])
         self.assertEqual(supervisor.rust_struct_fields("struct P(i32);\n"), {})
 
-    # ── Java / C# ────────────────────────────────────────────────────────────────────────
-    def test_java_secondary_class_keeps_its_own_statics(self):
-        statics = [("int", "carre", ["int"]), ("int", "sommeCarres", ["int", "int"])]
-        source = supervisor.java_stub_source(
-            "Aide", statics, [("Solution", [[]], [])],
-            class_statics={"Solution": [("int", "sommeCarres", ["int", "int"])]})
-        solution = source.split("final class Solution extends MooditObjet {", 1)[1]
-        self.assertIn("public static int sommeCarres(int a0, int a1) {", solution)
-        # La classe voyage avec le nom : le serveur cherche dans CETTE classe, et non d'abord
-        # dans la principale, qui peut avoir une statique homonyme.
-        self.assertIn('MooditRpc.integer("Solution#%s"' % supervisor.rpc_name("sommeCarres", ["int", "int"]),
-                      solution)
-        server = supervisor.java_server_source(["Aide", "Solution"])
-        self.assertIn("int diese = appel.indexOf('#');", server)
-        # Classe imbriquée : même règle, dans sa coquille.
-        nested = supervisor.java_stub_source(
-            "Solution", [], [("Solution.Outil", [[]], [])],
-            class_statics={"Solution.Outil": [("int", "f", [])]})
-        self.assertIn("        public static int f() {", nested)
-
-    def test_java_nested_stub_lives_in_its_own_enclosing_class(self):
-        # Revue #246 : tout bouchon imbriqué allait dans la classe principale. `Solution.Node`
-        # et `Tree.Node` y faisaient deux `class Node` (« already defined »), et
-        # `new Tree.Node(3)` y était introuvable : 0 sur une réponse juste.
-        objects = [("Solution.Node", [["int"]], [("int", "cle", [])]),
-                   ("Tree", [[]], [("int", "taille", [])]),
-                   ("Tree.Node", [["int"]], [("int", "cle", [])]),
-                   ("Graphe.Arete", [["int"]], [("int", "poids", [])]),
-                   ("Solution.A.Feuille", [[]], [("int", "v", [])])]
-        stub = supervisor.java_stub_source("Solution", [], objects)
-        solution, rest = stub.split(self.NL + "}" + self.NL, 1)
-        self.assertEqual(solution.count("class Node extends MooditObjet {"), 1)
-        tree = rest.split("final class Tree extends MooditObjet {", 1)[1].split(
-            self.NL + "    }" + self.NL + "final", 1)[0]
-        self.assertIn("public static final class Node extends MooditObjet {", tree)
-        self.assertIn('"%s"' % supervisor.rpc_name("Tree.Node", ["int"]), tree)
-        # Englobante sans bouchon : coquille fermée, sans constructeur public.
-        self.assertIn("final class Graphe {" + self.NL + "        private Graphe() {}", rest)
-        self.assertIn("    public static final class A {" + self.NL + "        private A() {}"
-                      + self.NL + "        public static final class Feuille extends MooditObjet {",
-                      solution)
-        if shutil.which("javac"):
-            harness = self.NL.join([
-                "class H {",
-                "    static boolean t() {",
-                "        return new Tree.Node(3).cle() + new Solution.Node(1).cle()",
-                "            + new Graphe.Arete(2).poids() + new Solution.A.Feuille().v()",
-                "            + new Tree().taille() > 0;",
-                "    }",
-                "}", ""])
-            rpc = self.NL.join([
-                "final class MooditRpc {",
-                "    static final class Poignee { final int h; Poignee(int h) { this.h = h; } }",
-                "    static int nouvelle(String n, Object[] a) { return 0; }",
-                "    static int minteger(int h, String n, Object[] a) { return 1; }",
-                "}",
-                "abstract class MooditObjet {",
-                "    final int __h;",
-                "    protected MooditObjet(MooditRpc.Poignee p) { __h = p.h; }",
-                "}", ""])
-            with tempfile.TemporaryDirectory() as tmp:
-                for name, text in (("Solution.java", stub), ("H.java", harness),
-                                   ("MooditRpc.java", rpc)):
-                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
-                        fh.write(text)
-                done = subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp,
-                                       "Solution.java", "H.java", "MooditRpc.java"],
-                                      cwd=tmp, capture_output=True, text=True)
-                self.assertEqual(done.returncode, 0, done.stderr)
-
-    def test_java_statics_of_a_class_without_transportable_object_keep_their_name(self):
-        # Revue #246 : `class Graphe { Graphe(int[][] a) … static int compte(int n) }` n'a pas
-        # d'objet transportable ; ses statiques, aplaties dans la principale seulement, étaient
-        # introuvables par `Graphe.compte(2)` (« cannot find symbol », 0 sur une réponse juste).
-        statics = {"Graphe": [("int", "compte", ["int"])],
-                   "Forme": [("int", "unite", ["int"])],
-                   "Solution.Util": [("int", "sq", ["int"])]}
-        stub = supervisor.java_stub_source(
-            "Solution", [("int", "compte", ["int"]), ("int", "unite", ["int"]),
-                         ("int", "sq", ["int"])], [], class_statics=statics)
-        self.assertIn("final class Graphe {" + self.NL + "        private Graphe() {}", stub)
-        self.assertIn('MooditRpc.integer("Graphe#%s"' % supervisor.rpc_name("compte", ["int"]), stub)
-        self.assertNotIn("public Graphe(", stub)
-        self.assertIn('"Solution.Util#%s"' % supervisor.rpc_name("sq", ["int"]), stub)
-        if shutil.which("javac"):
-            harness = self.NL.join([
-                "class H {",
-                "    static boolean t() {",
-                "        return Graphe.compte(2) + Forme.unite(1) + Solution.Util.sq(3)",
-                "            + Solution.compte(1) > 0;",
-                "    }",
-                "}", ""])
-            rpc = self.NL.join([
-                "final class MooditRpc {",
-                "    static final class Poignee { final int h; Poignee(int h) { this.h = h; } }",
-                "    static int integer(String n, Object[] a) { return 1; }",
-                "}",
-                "abstract class MooditObjet {",
-                "    protected MooditObjet(MooditRpc.Poignee p) {}",
-                "}", ""])
-            with tempfile.TemporaryDirectory() as tmp:
-                for name, text in (("Solution.java", stub), ("H.java", harness),
-                                   ("MooditRpc.java", rpc)):
-                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
-                        fh.write(text)
-                done = subprocess.run(["javac", "-encoding", "UTF-8", "-d", tmp,
-                                       "Solution.java", "H.java", "MooditRpc.java"],
-                                      cwd=tmp, capture_output=True, text=True)
-                self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_java_moodit_classes_are_left_out_at_every_level(self):
         # Revue #246 : seule la classe de premier niveau `Moodit*` était écartée ; une imbriquée
@@ -6711,41 +4865,20 @@ class Review246eTest(unittest.TestCase):
         self.assertTrue(supervisor.harness_catches(go, "go"))
         self.assertFalse(supervisor.harness_catches("q := `recover`\nreturn Fact(5) == 120", "go"))
         # Branchés dans les runners (le drapeau n'a d'effet que posé là).
-        go_src = inspect.getsource(supervisor.go_rpc_attempt)
+        go_src = runner_source(supervisor.run_go_rpc)
         self.assertIn('harness_catches(harness, "go")', go_src)
-        self.assertIn("go_compares_handles(grader_objects, field_list, harness)", go_src)
         java_src = inspect.getsource(supervisor.run_java_rpc)
         self.assertIn('harness_catches(harness, "java")', java_src)
         # L'égalité Java n'en a plus besoin : equals est relayé au code soumis (MooditObjet).
         self.assertNotIn("java_equality_classes", java_src)
 
-    def test_go_handle_comparison_flags_cross_checking(self):
-        objects = [("Pile", [("NouvellePile", [], True)], [("int", "Taille", [])])]
-        self.assertTrue(supervisor.go_compares_handles(objects, {}, "return a != b"))
-        self.assertTrue(supervisor.go_compares_handles(objects, {}, "return reflect.DeepEqual(a, b)"))
-        self.assertFalse(supervisor.go_compares_handles(objects, {}, "return a.Taille() > 0"))
-        # Copie par DÉRÉFÉRENCEMENT d'un constructeur à pointeur : partage, contre-vérifié.
-        self.assertTrue(supervisor.go_compares_handles(objects, {}, "f := *e; f.Ajouter(3); return e.Taille() > 0"))
-        # Affichage par défaut (`fmt.Sprint(q)`) : il montre la poignée, contre-vérifié.
-        self.assertTrue(supervisor.go_compares_handles(
-            objects, {}, 'q.Empiler(1); return strings.Contains(fmt.Sprint(q), "1")'))
-        # Constructeur qui rend une VALEUR : `q := p` partage l'objet, contre-vérifié.
-        valued = [("Pile", [("NouvellePile", [], False)], [("int", "Taille", [])])]
-        self.assertTrue(supervisor.go_compares_handles(valued, {}, "q := p; return q.Taille() > 0"))
-        # Type CAPTURÉ (champs recopiés) : comparé par valeur des deux côtés, pas de drapeau.
-        self.assertFalse(supervisor.go_compares_handles(objects, {"Pile": [("n", "int")]}, "a != b"))
-        # Chaîne BRUTE qui contient un guillemet : la comparaison qui suit compte toujours.
-        self.assertTrue(supervisor.go_compares_handles(objects, {}, 'q := `"`\nreturn a != b'))
-        # Comparaison dans une chaîne ou un commentaire : ignorée.
-        self.assertFalse(supervisor.go_compares_handles(objects, {}, 'note := "a != b" // ==\nreturn note > ""'))
 
     def test_harness_is_inserted_verbatim_in_every_compiled_program(self):
         # Une chaîne sur PLUSIEURS lignes garde sa valeur (indentée, `a<saut>b` devenait
         # `a<saut>    b` : 0 sans relecture sur une réponse juste) ; U+2028 et \x0c restent dans
         # leur chaîne (splitlines() y coupait).
         go = 'attendu := `a\nb`\nreturn Joindre("a", "b") == attendu + "\u2028\x0c"'
-        self.assertIn(go, supervisor.go_grader_source([("string", "Joindre", ["string", "string"])],
-                                                      go, "N", [], {}, set()))
+        self.assertIn(go, supervisor.go_grader_text(supervisor.GoModel(GO_INV), go, "N"))
         self.assertIn(go, supervisor.direct_go_source(go))
         rust = 'let attendu = "a\nb";\nf() == attendu'
         self.assertIn(rust, supervisor.direct_rust_source("fn f() -> String { String::new() }", rust))
@@ -6756,7 +4889,7 @@ class Review246eTest(unittest.TestCase):
         java = 'String a = "x\u2028y";\nreturn a.length() == 3;'
         self.assertIn(java, supervisor.java_grader_source(java, "N"))
         self.assertIn(java, supervisor.direct_java_source(java))
-        self.assertIn(cpp, supervisor.c_grader_source([("int", "f", [])], cpp, "N", cpp=True))
+        self.assertIn(cpp, supervisor.cpp_grader_source(cpp_model(), cpp, "N"))
         self.assertIn(rust, supervisor.rust_grader_source([("String", "f", [])], rust, "N"))
         self.assertIn(cs, supervisor.direct_cs_source("class S {}", cs))
 
@@ -6770,36 +4903,12 @@ class Review246eTest(unittest.TestCase):
         # Hexe du noteur, Hexe et EnHex (état d'une structure) du serveur.
         self.assertEqual(3, cs.count('((int) c).ToString("x4")'))
         self.assertNotIn("Encoding.UTF8.GetBytes(s)", cs)
-        server = supervisor.go_server_source([("string", "Inverse", ["string"])], [], {})
-        grader = supervisor.go_grader_source([("string", "Inverse", ["string"])], "return true", "N", [], {}, set())
-        self.assertIn("mooditReponse.Value = mooditVersFil(mooditValeur)", server)
-        self.assertIn("Inverse(mooditTexte(mooditDemande.Args[0]))", server)
-        self.assertIn('moodit_fmt.Sprintf("H%x", s)', server)
-        self.assertIn("req.Args, _ = mooditVersFil(req.Args).([]interface{})", grader)
-        self.assertIn("return mooditTexte(v)", grader)
+        with open(supervisor.GO_RT, encoding="utf-8") as f:
+            runtime = f.read()
+        self.assertIn('e.ecris("s" + hex.EncodeToString([]byte(v.String())) + ";")', runtime)
+        self.assertIn("b, err := hex.DecodeString(corps)\n\t\tif err != nil {\n\t\t\td.echec(\"chaîne\")",
+                      runtime)
 
-    def test_go_embedded_type_on_one_line_with_a_semicolon(self):
-        source = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"
-                  "type Carre struct { Rectangle; nom string }\nfunc NewCarre(c int) *Carre { return &Carre{} }\n")
-        self.assertEqual({"Carre": ["Rectangle"]}, supervisor.go_embedded_types(source))
-
-    def test_java_main_class_statics_travel_with_their_class(self):
-        # Statique de la principale (propre ou héritée de `Base`) : nommée `Solution#util(int)`,
-        # le serveur la cherche dans Solution puis ses mères — par le nom à plat, une
-        # `Aide.util` homonyme y répondait (faux réussi). Celle d'une autre classe reste à plat.
-        source = supervisor.java_stub_source(
-            "Solution", [("int", "util", ["int"]), ("int", "autre", [])],
-            self_statics={("util", ("int",))})
-        self.assertIn('"Solution#util(int)"', source)
-        self.assertIn('"autre()"', source)
-
-    def test_java_flattened_static_does_not_duplicate_an_instance_method(self):
-        source = supervisor.java_stub_source(
-            "Solution", [("int", "calcul", ["int"]), ("int", "autre", [])],
-            self_ctors=[[]], self_instance=[("int", "calcul", ["int"])])
-        self.assertEqual(len(re.findall(r"int calcul\(int a0\)", source)), 1)
-        self.assertIn("public int calcul(int a0) {", source)
-        self.assertIn("public static int autre() {", source)
 
     def test_java_server_calls_statics_only_and_relays_the_cause(self):
         server = supervisor.java_server_source(["Solution"])
@@ -6831,51 +4940,26 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
         self.assertNotIn("let id = ", branches)
         self.assertNotIn("let args = ", branches)
 
-    def test_go_server_declares_only_prefixed_locals_where_it_calls(self):
-        server = supervisor.go_server_source([("int", "valeur", ["int"])])
-        self.assertIn("mooditValeur = valeur(int(mooditEntier(mooditDemande.Args[0])))", server)
-        body = server.split("func mooditServe() {", 1)[1].split("\nfunc main() {", 1)[0]
-        # Tout ce qui est en portée à l'appel porte le préfixe ; restent `r` (dans le defer) et
-        # `brut` / `errRep`, déclarées après la fermeture qui appelle le code soumis.
-        declared = set(re.findall(r"\bvar (\w+)", body))
-        for group in re.findall(r"([\w, ]+?) :=", body):
-            declared.update(n.strip() for n in group.split(",") if n.strip() != "if")
-        declared = {n.split()[-1] for n in declared}
-        self.assertEqual({n for n in declared if not n.startswith("moodit")},
-                         {"r", "brut", "errRep"})
-
-    def test_go_object_dispatch_uses_the_prefixed_locals(self):
-        new_branch, method_branch = supervisor.go_object_dispatch(
-            [("Compteur", [("NewCompteur", ["int"], True)], [("int", "valeur", [])])])
-        both = new_branch + method_branch
-        self.assertIn("mooditValeur = mooditObjets[mooditDemande.Handle].(*Compteur).valeur()",
-                      both)
-        self.assertIsNone(re.search(r"(?<!\w)(req|valeur) ?[.=]", both.replace(".valeur()", "")))
 
     def test_c_server_locals_and_parameters_are_prefixed(self):
-        for cpp in (False, True):
-            server = supervisor.c_server_source([("int", "id", ["int"]), ("int", "nom", ["int"])],
-                                                 "", cpp=cpp)
-            self.assertIn("moodit_traite(const char *moodit_id, const char *moodit_op,", server)
-            self.assertIn("int moodit_a0 = moodit_lit_int(moodit_jeton());", server)
-            # En C++, l'appel est qualifié : `using namespace std;` rendait ambiguë une fonction
-            # soumise au nom d'un type de la bibliothèque (`divides`, `modulus`, `plus`…).
-            scope = "::" if cpp else ""
-            self.assertIn('moodit_id, (int) %sid(moodit_a0));' % scope, server)
-            self.assertIn('moodit_id, (int) %snom(moodit_a0));' % scope, server)
-            traite = server.split("static void moodit_traite(", 1)[1].split("\nint main(void)")[0]
-            self.assertIsNone(re.search(r"(?<![\w\"|])(id|op|nom|a0)(?![\w(\"])", traite))
+        server = supervisor.c_server_source([("int", "id", ["int"]), ("int", "nom", ["int"])], "")
+        self.assertIn("moodit_traite(const char *moodit_id, const char *moodit_op,", server)
+        self.assertIn("int moodit_a0 = moodit_lit_int(moodit_jeton());", server)
+        self.assertIn('moodit_id, (int) id(moodit_a0));', server)
+        self.assertIn('moodit_id, (int) nom(moodit_a0));', server)
+        traite = server.split("static void moodit_traite(", 1)[1].split("\nint main(void)")[0]
+        self.assertIsNone(re.search(r"(?<![\w\"|])(id|op|nom|a0)(?![\w(\"])", traite))
+        # C++ : l'appel est QUALIFIÉ (`using namespace std;` rendait ambiguë une fonction soumise
+        # au nom d'un type de la bibliothèque : `divides`, `plus`…), locales préfixées aussi.
+        inv = {"functions": [{"name": n, "ret": "int", "params": [["int", False]], "tparams": [],
+                              "variadic": False, "ns": [], "defined": True} for n in ("id", "nom", "K", "Z")],
+               "types": [], "usings": [], "std_exceptions": []}
+        cpp = supervisor.cpp_server_source(cpp_model(inv), "")
+        for name in ("id", "nom", "K", "Z"):
+            self.assertIn("::%s(" % name, cpp)
+        code = re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*', " ", cpp.split("#undef main", 1)[1])
+        self.assertIsNone(re.search(r"(?<![\w:])(id|op|nom|a0|K|Z|T|t|p)(?![\w])", code))
 
-    def test_c_multiword_parameter_type_is_not_read_as_its_first_word(self):
-        # `long double x` passait pour un `long` : le bouchon tronquait l'argument, et une
-        # réponse juste était notée fausse. Hors des types transportables : pas de bouchon.
-        for cpp in (False, True):
-            self.assertEqual(supervisor.c_signatures(
-                "double racine(long double x) { return 0; }\n", cpp=cpp), [])
-            self.assertEqual(supervisor.c_signatures(
-                "long somme(long long a, long b) { return 0; }\n", cpp=cpp), [])
-            self.assertEqual(supervisor.c_signatures(
-                "int f(const int n, long m) { return 0; }\n", cpp=cpp), [("int", "f", ["int", "long"])])
 
     def test_rust_functions_are_read_wherever_they_start_on_the_line(self):
         # `impl R { fn get(&self) -> i32 { self.v } }` sur une ligne : la méthode n'était pas
@@ -6919,33 +5003,6 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
         self.assertIn("crate::Rect::new(a0)", body)
         self.assertIsNone(re.search(r"(?<!crate::)\bRect\b(?!\")", body.replace("|Rect", "")))
 
-    def test_go_package_names_cover_every_kind_of_declaration(self):
-        src = ("package main\n\nvar string = 3\nconst (\n\ttrue = 1\n\tautre, len = 2, 3\n)\n"
-               "type nil struct{}\nfunc int(xs []int) int { return 0 }\n"
-               "func (r nil) panic() int { return 0 }\nvar (\n\tx int\n)\n")
-        self.assertEqual(supervisor.go_package_names(src),
-                         ["string", "nil", "int", "true", "autre", "len", "x"])
-        # Une MÉTHODE n'est pas un nom de paquet : `panic` ne masque rien.
-        self.assertEqual(supervisor.go_server_hidden(src), ["string", "nil", "int", "true", "len"])
-        self.assertEqual(supervisor.go_server_hidden("package main\n\nvar max = 3\n"), [])
-
-    def test_go_package_names_skip_group_continuation_lines(self):
-        """Suite de littéral, appel sur plusieurs lignes, champ de structure groupée : pas des
-        noms de paquet (`false`, `len` y passaient pour masquer le serveur → relecture)."""
-        src = supervisor.blank_code(
-            "package main\n\nvar (\n\tpremiers = []bool{\n\t\tfalse, false, true,\n\t}\n"
-            "\tn = max(1,\n\t\tlen(\"a(b\"))\n\tm int\n)\n"
-            "type (\n\tPile struct {\n\t\tlen int\n\t}\n\tFile int\n)\n", backticks=True)
-        self.assertEqual(supervisor.go_package_names(src), ["premiers", "n", "m", "Pile", "File"])
-        self.assertEqual(supervisor.go_server_hidden(src), [])
-        # Suite d'une expression binaire, sans parenthèse ouverte.
-        src3 = ("package main\n\nvar (\n\tratio = float64(3) /\n\t\tfloat64(4)\n"
-                "\tvalide = len(\"ab\") > 0 &&\n\t\tlen(\"cd\") > 0\n\tsuite int\n)\n")
-        self.assertEqual(supervisor.go_package_names(src3), ["ratio", "valide", "suite"])
-        self.assertEqual(supervisor.go_server_hidden(src3), [])
-        # Un vrai nom de paquet groupé après la suite est toujours vu.
-        src2 = "package main\n\nconst (\n\ta = f(\n\t\t1)\n\ttrue = 2\n)\n"
-        self.assertEqual(supervisor.go_server_hidden(src2), ["true"])
 
     def test_c_server_includes_no_header_and_names_only_its_own_identifiers(self):
         # Compilé APRÈS le code soumis, dans la même unité : tout en-tête y déclarait des
@@ -6955,18 +5012,18 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
             sizeof new ifdef endif __asm__ __SIZE_TYPE__ __cplusplus define undef main C
             template class constexpr __is_constructible
             __moodit_student_main""".split())
-        cases = (
-            (False, [("int", "f", ["int", "long", "double"])], ()),
-            (True, [("double", "f", ["double"])], [("Rect", [["int"]], [("int", "aire", ["int"])])]),
-        )
-        for cpp, methods, obj_list in cases:
-            server = supervisor.c_server_source(methods, "", cpp=cpp, obj_list=obj_list)
+        # C++ : seulement des mots #undef après le code soumis (CPP_SERVER_KEYWORDS), les
+        # exceptions de la bibliothèque qu'il déclare et ses propres noms.
+        cpp_words = set(supervisor.CPP_SERVER_KEYWORDS) | set(CPP_INV["std_exceptions"])
+        cases = ((supervisor.c_server_source([("int", "f", ["int", "long", "double"])], ""), set()),
+                 (supervisor.cpp_server_source(cpp_model(), ""), cpp_words | {"Carre", "what", "l"}))
+        for server, extra in cases:
             self.assertNotIn("#include", server)
             # Hors chaînes, littéraux de caractère et commentaires.
-            code = re.sub(r'"(?:[^"\\]|\\.)*"' + r"|'(?:[^'\\]|\\.)*'" + r"|/\*.*?\*/", " ",
+            code = re.sub(r'"(?:[^"\\]|\\.)*"' + r"|'(?:[^'\\]|\\.)*'" + r"|/\*.*?\*/|//[^\n]*", " ",
                           server, flags=re.S)
-            foreign = {w for w in re.findall(r"[A-Za-z_]\w*", code)
-                       if not w.startswith("moodit_") and w not in keywords
+            foreign = {w for w in re.findall(r"(?<!\w)[A-Za-z_]\w*", code)
+                       if not w.startswith("moodit_") and w not in keywords | extra
                        and w not in ("f", "Rect", "aire")}
             self.assertEqual(foreign, set(), "noms hors du serveur : %s" % sorted(foreign))
 
@@ -7041,13 +5098,6 @@ class ServerLocalsDoNotShadowSubmittedFunctionsTest(unittest.TestCase):
                 0, False, os.path.join(d, "absent")), [])
             self.assertEqual(supervisor.c_binary_linked_symbols(0, False, d), [])
 
-    def test_cpp_object_dispatch_locals_are_prefixed(self):
-        _, branches = supervisor.cpp_object_dispatch([("Rect", [["int"]], [("int", "aire", [])])])
-        self.assertIn("int moodit_h = moodit_lit_int(moodit_jeton());", branches)
-        self.assertIn("moodit_objets_Rect[moodit_h]->aire()", branches)
-        self.assertIn("moodit_cree< ::Rect >(moodit_a0)", branches)
-        self.assertIsNone(re.search(r"(?<![\w\"|])(id|op|nom|h|a0)(?![\w(\"])", branches))
-
 
 class SqliteExecTest(unittest.TestCase):
     """Revue #246 : le programme SQL porte les sentinelles au nonce, et le code soumis tourne
@@ -7067,105 +5117,6 @@ class Review246ExtractionTest(unittest.TestCase):
 
     NL = chr(10)
 
-    def test_extraction_stays_linear_on_hostile_sources(self):
-        # Chaque entree tenait le superviseur de 12 s a plus de 5 min PAR CAS, avant toute
-        # compilation et hors de tout delai (conteneur tue au mur, 502, tentative supprimee).
-        # Lineaire, chacune repond en une fraction de seconde ; le seuil laisse une marge large.
-        NL = self.NL
-        cases = [
-            ("template C++", lambda s: supervisor.cpp_object_api(s),
-             "template<" * 3000 + NL + ("class K : B" + NL) * 6000),
-            ("template C++ ferme", lambda s: supervisor.cpp_object_api(s),
-             "template<T>" * 4000 + NL + ("class K : B" + NL) * 4000),
-            ("classes C++ vides", lambda s: (supervisor.cpp_object_api(s),
-                                             supervisor.c_signatures(s, cpp=True)),
-             "".join("class K%d {};%sint f%d(int a) { return a; }%s" % (i, NL, i, NL)
-                     for i in range(4000))),
-            ("espaces de noms C++", lambda s: supervisor.c_signatures(s, cpp=True),
-             ("namespace a {" + NL) * 8000),
-            ("groupes Go jamais fermes", supervisor.go_package_names, ("var (" + NL) * 16000),
-            ("groupes Go fermes", supervisor.go_package_names,
-             ("var (" + NL + "a = 1" + NL + ")" + NL) * 8000),
-            # C# : inventaire du serveur (réflexion) lu en une passe, même énorme et hostile.
-            ("inventaire C# de 200 000 lignes", supervisor.cs_api_model,
-             "".join("T\t%d\tclass\t\t\tC%d\t%d\t\t@%d\t@%d\t-\n" % (i, i, i + 1, i + 1, i + 1)
-                     for i in range(100000)) + "M\t1\t2\t\tF\t\t" + "?" * 100000 + "int\t\t-\n"),
-            # Chaque apostrophe remontait jusqu'au debut de son jeton : quatre minutes a 100 Ko.
-            ("separateurs de chiffres en chaine", supervisor.blank_code,
-             "int x = 1" + "'a" * 50000 + ";"),
-            # Chaque `impl` ouvert couvre tout le reste du fichier : redecoupe et relu a chaque
-            # bloc, 20 Ko prenaient plus d'une minute. 100 Ko, le plafond d'une soumission.
-            ("impl Rust jamais fermes",
-             lambda s: (supervisor.rust_object_api(s), supervisor.rust_capture_fields(s)),
-             "struct A;" + NL + ("impl A {" + NL) * 11000),
-            ("impl Rust imbriques avec methodes",
-             lambda s: (supervisor.rust_object_api(s), supervisor.rust_capture_fields(s)),
-             "struct A;" + NL + ("impl A {" + NL + "fn f(&mut self) -> i32 {" + NL) * 3000),
-        ]
-        slow = []
-        for label, analysis, src_text in cases:
-            begin = time.perf_counter()
-            analysis(src_text)
-            if time.perf_counter() - begin > 5.0:
-                slow.append(label)
-        self.assertEqual(slow, [])
-
-    def test_cpp_template_head_only_right_before_the_class(self):
-        NL = self.NL
-        plain = NL.join(["class R {", "public:", "    R(int a) { }",
-                         "    int f() { return 1; }", "};", ""])
-        self.assertEqual([c[0] for c in supervisor.cpp_object_api(plain)], ["R"])
-        # Sur la ligne precedente, sur plusieurs lignes, ou apres une directive sans `;`.
-        for head in ("template <typename T>" + NL,
-                     "template <typename T," + NL + "          typename U>" + NL + NL,
-                     "#include <vector>" + NL + "template<class T> "+ NL):
-            self.assertEqual(supervisor.cpp_object_api(head + plain), [], head)
-        # Un template TERMINE avant la classe (fonction, alias) ne la concerne pas, ni un `>`
-        # sans `template` depuis la derniere instruction.
-        for before in ("template <typename T> T ident(T x) { return x; }" + NL,
-                       "template <typename T> using V = T;" + NL,
-                       "#include <vector>" + NL):
-            self.assertEqual([c[0] for c in supervisor.cpp_object_api(before + plain)],
-                             ["R"], before)
-
-    def test_cpp_named_namespace_members_are_not_proxied(self):
-        NL = self.NL
-        src = NL.join(["namespace util {", "int carre(int x) { return x * x; }",
-                       "class Aide {", "public:", "    Aide() { }",
-                       "    int f() { return 1; }", "};", "}",
-                       "namespace a::b {", "int profond(int x) { return x; }", "}",
-                       "namespace {", "int cache(int x) { return x; }", "}",
-                       "using namespace std;",
-                       "int somme_carres(int a, int b) { return util::carre(a) + util::carre(b); }",
-                       "class Rect {", "public:", "    Rect(int c) { }",
-                       "    int aire() { return 1; }", "};", ""])
-        # `::carre` et `::Aide` n'existent pas : le serveur genere ne compilait plus, sur une
-        # reponse juste. L'espace ANONYME, lui, reste atteint par `::cache`.
-        self.assertEqual([m[1] for m in supervisor.c_signatures(src, cpp=True)],
-                         ["cache", "somme_carres"])
-        self.assertEqual([c[0] for c in supervisor.cpp_object_api(src)], ["Rect"])
-        server = supervisor.c_server_source(supervisor.c_signatures(src, cpp=True), "", cpp=True)
-        self.assertNotIn("carre(moodit_a0)", server.replace("somme_carres(", ""))
-        # En C, `namespace` n'est pas un mot du langage : rien n'est ecarte.
-        self.assertEqual([m[1] for m in supervisor.c_signatures(src, cpp=False)],
-                         ["carre", "f", "profond", "cache", "somme_carres", "aire"])
-
-    def test_covered_is_strict_and_handles_nesting(self):
-        cover = supervisor.span_cover([(10, 50), (20, 30), (60, 70)])
-        self.assertEqual([p for p in (5, 10, 11, 25, 40, 50, 55, 60, 65, 70, 80)
-                          if supervisor.covered(cover, p)], [11, 25, 40, 65])
-        self.assertFalse(supervisor.covered(supervisor.span_cover([]), 3))
-
-    def test_go_group_bodies(self):
-        NL = self.NL
-        src = NL.join(["var (", "    a = 1", "    b, c int", ")", "const (", "", "    Pi = 3", ")",
-                       "type (", "    T int", ")", "func f() {", "    var (", "        x = 1",
-                       "    )", "}", ""])
-        self.assertEqual(supervisor.go_package_names(src),
-                         ["f", "a", "b", "c", "Pi", "T"])
-        # Groupe jamais ferme : rien n'en sort, et rien ne leve.
-        self.assertEqual(supervisor.go_group_bodies("var (" + NL + "a = 1" + NL), [])
-        self.assertEqual(supervisor.go_group_bodies(None), [])
 
     @unittest.skipUnless(os.path.exists("/proc/self/oom_score_adj"), "Linux ; couvert en CI")
     def test_student_process_is_the_oom_victim(self):
@@ -7345,53 +5296,6 @@ class OomAndLockIsolationTest(unittest.TestCase):
             _, status = os.waitpid(pid, 0)
             self.assertEqual(os.waitstatus_to_exitcode(status), 0)
 
-    def test_cpp_raw_strings_are_blanked_to_their_true_end(self):
-        # `R"(")"` : le guillemet de la chaîne brute ouvrait une chaîne ordinaire jamais fermée,
-        # la suite était blanchie et `doubler` disparaissait (réponse juste notée 0).
-        sources = {
-            "vide": 'std::string g() { return R"(")"; }\n',
-            "délimiteur nommé": 'const char *g() { return R"x(a)" "b" } c)x"; }\n',
-            "guillemets impairs": 'const char *g() { return R"(" "" ")"; }\n',
-            "u8R": 'const char *g() { return (const char *) u8R"(")"; }\n',
-            "LR": 'const wchar_t *g() { return LR"(")"; }\n',
-            "uR": 'const char16_t *g() { return uR"d(")d"; }\n',
-            "UR": 'const char32_t *g() { return UR"(")"; }\n',
-        }
-        tail = "int doubler(int n) { return 2 * n; }\n"
-        for label, head in sources.items():
-            with self.subTest(label=label):
-                extraction = supervisor.blank_code(head + tail)
-                self.assertEqual([("int", "doubler", ["int"])],
-                                 supervisor.c_signatures(extraction, cpp=True))
-                # Une ligne par ligne, et l'intérieur de la chaîne blanchi.
-                self.assertEqual((head + tail).count("\n"), extraction.count("\n"))
-                depths = supervisor.code_depths(head + tail)
-                self.assertEqual(0, depths[-1])
-        # Pas une chaîne brute au milieu d'un identifiant (`xR"(…)"` : identifiant puis chaîne).
-        self.assertIsNone(supervisor.cpp_raw_string_end('xR"(a)"', 1))
-        self.assertEqual(len('R"(a)"'), supervisor.cpp_raw_string_end('R"(a)" + 1', 0))
-        self.assertEqual(len('R"ab(x)" )ab"'), supervisor.cpp_raw_string_end('R"ab(x)" )ab";', 0))
-        # Non terminée : jusqu'à la fin du texte (blanchie, lignes gardées).
-        unterminated = 'R"(abc\ndef'
-        self.assertEqual(len(unterminated), supervisor.cpp_raw_string_end(unterminated, 0))
-        # Les accolades DANS la chaîne brute ne comptent pas (délimiteur nommé).
-        src = 'void f() { auto s = R"x({ } })x"; }\nint g() { return 1; }\n'
-        depths = supervisor.code_depths(src)
-        self.assertEqual(0, depths[src.index("int g")])
-        # g++ les accepte (machine qui a g++ : le conteneur runner).
-        if shutil.which("g++"):
-            work = tempfile.mkdtemp()
-            try:
-                for label, head in sources.items():
-                    with self.subTest(gpp=label):
-                        path = os.path.join(work, "s.cpp")
-                        with open(path, "w", encoding="utf-8") as f:
-                            f.write("#include <string>\n" + head + tail)
-                        built = subprocess.run(["g++", "-std=c++20", "-fsyntax-only", path],
-                                               capture_output=True, text=True, timeout=120)
-                        self.assertEqual(0, built.returncode, built.stderr[-500:])
-            finally:
-                shutil.rmtree(work, ignore_errors=True)
 
     def test_code_depths_is_linear(self):
         # Chaque `r` tentait une chaîne brute sur une COPIE du reste du texte : quadratique, 6 s
@@ -7425,7 +5329,6 @@ class OomAndLockIsolationTest(unittest.TestCase):
         self.assertGreaterEqual(low, 1 << 24)          # au-dessus des sous-UID usuels
         self.assertLess(high - 1 + 1, 1 << 31)          # dernier UID étudiant + 1 (noteur)
         self.assertGreater(high - low, 10 ** 9)         # collision entre conteneurs ~ 10⁻⁸
-
 
 
 class StudentBuildMemoTest(unittest.TestCase):
@@ -7665,7 +5568,6 @@ class StudentBuildMemoTest(unittest.TestCase):
         # Garde de structure (le cas d'intégration le prouve langage par langage) : un runner
         # qui lancerait la compilation étudiante directement par run_proc échapperait au rejeu.
         # En C/C++, preexec_student_compile ne sert plus qu'à nm, sur le binaire déjà compilé.
-        import inspect
         for runner in (supervisor.run_java_rpc, supervisor.run_csharp_rpc, supervisor.run_rust_rpc,
                        supervisor.run_c_rpc, supervisor.run_go_rpc):
             with self.subTest(runner=runner.__name__):
@@ -7673,6 +5575,10 @@ class StudentBuildMemoTest(unittest.TestCase):
                 self.assertIn("compile_student(", source)
                 if runner is supervisor.run_csharp_rpc:
                     # Une seule fois hors compilation : l'inventaire `--api` du serveur compilé.
+                    self.assertEqual(1, source.count("preexec_student_compile"))
+                    self.assertLess(source.index('"--api"'), source.index("preexec_student_compile"))
+                elif runner is supervisor.run_go_rpc:
+                    # Une seule fois hors compilation : l'inventaire go/types `--api` (go_api).
                     self.assertEqual(1, source.count("preexec_student_compile"))
                     self.assertLess(source.index('"--api"'), source.index("preexec_student_compile"))
                 elif runner is not supervisor.run_c_rpc:
@@ -7778,11 +5684,26 @@ class SubmittedCodeStageTest(unittest.TestCase):
                                       "exec_env(")
 
 
+# Code C++ soumis et son inventaire RÉEL, tel que cpp_api.py --api le rend dans l'image C
+# (libclang 19) : les générateurs C++ (cpp_grader_source, cpp_server_source) sont testés dessus.
+CPP_SRC = """#include <string>
+#include <stdexcept>
+struct Rect { int l; Rect(int l) : l(l) {} int aire(int k) const { return l * k; } virtual ~Rect() {} };
+struct Carre : Rect { Carre() : Rect(2) {} };
+double f(double x) { return x; }
+int what() { return 1; }
+"""
+CPP_INV = json.loads('{"errors": [], "types": [{"usr": "c:@S@Rect", "name": "Rect", "ns": [], "outer": null, "kind": "struct", "tparams": [], "bases": [], "ctors": [{"params": [["int", false]], "copy": false, "move": false, "explicit": false}], "methods": [{"name": "aire", "ret": "int", "params": [["int", false]], "tparams": [], "variadic": false, "static": false, "const": true, "virtual": false, "conversion": false, "explicit": false}], "fields": [{"name": "l", "type": "int", "const": false}], "abstract": false, "final": false, "polymorphic": true, "deleted": [], "has_user_ctor": true}, {"usr": "c:@S@Carre", "name": "Carre", "ns": [], "outer": null, "kind": "struct", "tparams": [], "bases": [[["t", "c:@S@Rect", []], "public", false]], "ctors": [{"params": [], "copy": false, "move": false, "explicit": false}], "methods": [], "fields": [], "abstract": false, "final": false, "polymorphic": false, "deleted": [], "has_user_ctor": true}], "functions": [{"name": "f", "ret": "double", "params": [["double", false]], "tparams": [], "variadic": false, "ns": [], "defined": true}, {"name": "what", "ret": "int", "params": [], "tparams": [], "variadic": false, "ns": [], "defined": true}], "usings": [], "std_exceptions": ["domain_error", "invalid_argument", "length_error", "logic_error", "out_of_range", "overflow_error", "range_error", "runtime_error", "underflow_error"], "top_names": ["Rect", "Carre", "f", "what"], "top_types": ["Rect", "Carre"]}')
+
+
+def cpp_model(inventory=None):
+    return supervisor.CppModel(json.loads(json.dumps(inventory or CPP_INV)))
+
+
 def runner_source(runner):
     """Source d'un runner compilé, AVEC celle de sa tentative par source d'API (c_rpc_attempt…) :
     depuis #116 (API de l'énoncé), le corps de la notation vit dans cette tentative."""
-    attempts = {"run_c_rpc": "c_rpc_attempt", "run_go_rpc": "go_rpc_attempt",
-                "run_rust_rpc": "rust_rpc_attempt"}
+    attempts = {"run_c_rpc": "c_rpc_pair", "run_rust_rpc": "rust_rpc_attempt"}
     source = inspect.getsource(runner)
     name = attempts.get(getattr(runner, "__name__", ""))
     return source + ("\n" + inspect.getsource(getattr(supervisor, name)) if name else "")
@@ -7822,40 +5743,6 @@ class ExtractionBoundsTest(unittest.TestCase):
     expansions sont bornées et refusées avec un message (SubmissionRefused), jamais un faux
     verdict."""
 
-    def test_cpp_declared_name_search_is_linear(self):
-        # Non ancrée, la recherche du nom déclaré repartait de chaque caractère d'un long mot
-        # sans `(` : 115 s par cas pour 99 000 caractères.
-        def prepare(size):
-            src = "struct S {\n int " + "a" * size + ";\n int m() { return 0; } };\n"
-            return (supervisor.blank_code(src),)
-        ratio = growth_ratio(supervisor.cpp_object_api, prepare, 5_000, 45_000)
-        self.assertLess(ratio, 4, "recherche du nom déclaré quadratique (rapport %.1f)" % ratio)
-        # Même résultat que la recherche non ancrée : le mot de tête, `~` compris.
-        found = supervisor.CPP_DECLARED_NAME.search
-        self.assertEqual("aire", found("int aire(int a)").group(1))
-        self.assertEqual("~Forme", found("virtual ~Forme()").group(1))
-        self.assertEqual("~Foo", found("a~Foo(").group(1))
-        self.assertEqual("g", found("int ab cd g (").group(1))
-        self.assertIsNone(found("int " + "a" * 1000))
-        api = supervisor.cpp_object_api(supervisor.blank_code(
-            "struct S {\n int " + "a" * 5_000 + ";\n int m() { return 0; } };\n"))
-        self.assertEqual([("S", [[]], [("int", "m", [])])], api)
-
-    def test_member_pieces_is_linear(self):
-        # Une ligne qui n'est qu'une tête de déclaration ne coupe pas : le morceau en cours était
-        # relu à chaque fin de ligne (une seconde par cas pour 49 000 lignes `a`).
-        def prepare(lines):
-            body = "a\n" * lines
-            return body, 0, supervisor.code_depths(body), 0
-        # 16 × 20 000 lignes. Sous 16 boucles CPU (conteneur runner, 8 cœurs) : ancien code 16,3
-        # (il ne donnait que 3,9 à 9 × 10 000 lignes, sous le seuil) ; code actuel 0,95 à 2,35.
-        ratio = growth_ratio(supervisor._member_pieces, prepare, 20_000, 320_000)
-        self.assertLess(ratio, 4, "_member_pieces quadratique (rapport %.1f)" % ratio)
-        body = "a\n" * 1_000
-        self.assertEqual([body], supervisor._member_pieces(body, 0, supervisor.code_depths(body), 0))
-        body = "int\n aire() { return 1; }\n#define X\nint b;\n"
-        self.assertEqual(["int\n aire() { return 1; }", "\n", "#define X\n", "int b;", "\n"],
-                         supervisor._member_pieces(body, 0, supervisor.code_depths(body), 0))
 
     def test_cs_strip_comments_is_linear(self):
         # Chaque `#` relisait sa ligne depuis le début pour savoir s'il ouvre une directive :
@@ -7875,118 +5762,10 @@ class ExtractionBoundsTest(unittest.TestCase):
         self.assertEqual("  \n   #x\n" + " " * 7 + "\nint w;",
                          supervisor.cs_strip_comments("/*\n*/ #x\n  #if A\nint w;"))
 
-    def test_default_parameters_are_bounded(self):
-        bound = supervisor.MAX_DEFAULT_PARAMS
-        entry = ("int", "f", ["int"] * (bound + 2), bound)
-        self.assertEqual(bound + 1, len(supervisor.with_default_arities([entry])))
-        refused = ("int", "f", ["int"] * (bound + 2), bound + 1)
-        with self.assertRaises(supervisor.SubmissionRefused) as raised:
-            supervisor.with_default_arities([refused])
-        self.assertIn("« f »", str(raised.exception))
-        self.assertIn(str(bound), str(raised.exception))
-        defaults = ", ".join("int a%d = 0" % i for i in range(bound + 1))
-        cpp = "int f(int x, %s) { return x; }\n" % defaults
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.c_signatures(supervisor.blank_code(cpp), cpp=True)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cpp_object_api(supervisor.blank_code(
-                "struct R { R(%s) {} int m() { return 0; } };\n" % defaults))
-        # C# : les paramètres par défaut sont lus par réflexion, et chaque arité réduite compte
-        # dans la borne de l'API finale (cs_model_size, check_relayed_params).
-        # 4 000 paramètres par défaut : refusés d'emblée, sans construire les arités réduites.
-        many = ", ".join("int a%d=0" % i for i in range(4_000))
-        started = time.perf_counter()
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.c_signatures(supervisor.blank_code("int f(%s) { return 0; }" % many), cpp=True)
-        self.assertLess(time.perf_counter() - started, 5.0)
-
-    def test_inheritance_is_bounded(self):
-        depth = supervisor.MAX_ANCESTORS
-        def chain(length):
-            apis = {"A%d" % k: ([[]], [("int", "m%d" % k, [])]) for k in range(length)}
-            parents = {"A%d" % k: "A%d" % (k - 1) for k in range(1, length)}
-            return apis, parents
-        merged = supervisor.inherit_instance_methods(*chain(depth + 1))
-        self.assertEqual(depth + 1, len(merged["A%d" % depth]))
-        with self.assertRaises(supervisor.SubmissionRefused) as raised:
-            supervisor.inherit_instance_methods(*chain(depth + 2))
-        self.assertIn("« A%d »" % (depth + 1), str(raised.exception))
-        # Large plutôt que profond : une base et beaucoup de dérivées.
-        width = supervisor.MAX_INHERITED_METHODS // 100 + 1
-        apis = {"B": ([[]], [("int", "m%d" % k, []) for k in range(100)])}
-        apis.update({"D%d" % k: ([[]], []) for k in range(width)})
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.inherit_instance_methods(apis, {"D%d" % k: "B" for k in range(width)})
-        # Par langage, sur une chaîne de 2 000 classes (près de 100 Ko) : refus rapide.
-        cpp = "struct A0 { int m0() { return 0; } };\n" + "".join(
-            "struct A%d : A%d { int m%d() { return 0; } };\n" % (k, k - 1, k) for k in range(1, 2_000))
-        go = "package main\ntype A0 struct{}\nfunc (a A0) M0() int { return 0 }\n" + "".join(
-            "type A%d struct{ A%d }\nfunc (a A%d) M%d() int { return 0 }\n" % (k, k - 1, k, k)
-            for k in range(1, 2_000))
-        rust = "trait T {\n" + "".join("fn d%d(&self) -> i32 { 0 }\n" % k for k in range(2_000)) + "}\n" + "".join(
-            "struct U%d;\nimpl T for U%d {}\n" % (k, k) for k in range(2_000))
-        for extract in (lambda: supervisor.cpp_object_api(supervisor.blank_code(cpp)),
-                        lambda: supervisor.go_object_api(supervisor.blank_code(go, backticks=True)),
-                        lambda: supervisor.rust_object_api(supervisor.blank_code(rust, rust=True))):
-            started = time.perf_counter()
-            with self.assertRaises(supervisor.SubmissionRefused):
-                extract()
-            self.assertLess(time.perf_counter() - started, 5.0)
-
-    def test_cpp_inherited_constructors_linear_and_bounded(self):
-        # Dérivées AVANT leur base dans le texte : la boucle « jusqu'à stabilité » faisait un
-        # tour de toutes les classes par niveau (quadratique).
-        def chain(length):
-            apis = {"A%d" % k: ([], []) for k in range(length - 1, 0, -1)}
-            apis["A0"] = ([["int"]], [])
-            bases = {"A%d" % k: "A%d" % (k - 1) for k in range(1, length)}
-            return apis, bases, set(bases)
-        ratio = growth_ratio(supervisor.cpp_inherit_constructors, chain, 1_000, 9_000)
-        self.assertLess(ratio, 4, "constructeurs repris quadratiques (rapport %.1f)" % ratio)
-        apis, bases, inheriting = chain(50)
-        supervisor.cpp_inherit_constructors(apis, bases, inheriting)
-        self.assertEqual([["int"]], apis["A49"][0])
-        # Ordre : la liste propre de la classe, puis celles de sa base.
-        apis = {"C": ([["long"]], []), "B": ([["double"], []], []), "A": ([["int"]], [])}
-        supervisor.cpp_inherit_constructors(apis, {"C": "B", "B": "A"}, {"C", "B"})
-        self.assertEqual([["long"], ["double"], ["int"]], apis["C"][0])
-        self.assertEqual([["double"], [], ["int"]], apis["B"][0])
-        api = supervisor.cpp_object_api(supervisor.blank_code(
-            "struct C : B { using B::B; int m() { return 0; } };\n"
-            "struct B : A { using A::A; };\n"
-            "struct A { A(int a) {} };\n"))
-        # (Sans constructeur déclaré, C garde aussi son constructeur par défaut implicite.)
-        self.assertEqual([("C", [[], ["int"]], [("int", "m", [])])], api)
-        # Une base à 200 constructeurs reprise par 60 dérivées : 12 000 > la borne.
-        base = "struct B {\n%s int m() { return 0; } };\n" % "".join(
-            "B(%s) {}\n" % ", ".join(["int"] * k) for k in range(1, 201))
-        derived = "".join("struct D%d : B { using B::B; };\n" % k for k in range(60))
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.cpp_object_api(supervisor.blank_code(base + derived))
-
-    def test_cpp_object_api_compiles_no_pattern_per_class(self):
-        # Une expression construite sur le nom de CHAQUE classe était recompilée à chaque
-        # classe (le cache de `re` en garde 512) : une seconde par cas pour 3 300 classes.
-        patterns = []
-        real_match = re.match
-        def spy(pattern, *args, **kwargs):
-            patterns.append(getattr(pattern, "pattern", pattern))
-            return real_match(pattern, *args, **kwargs)
-        src = "".join("struct Classe%d { Classe%d(int a) {} int m() { return a; } };\n" % (k, k)
-                      for k in range(20))
-        with unittest.mock.patch.object(supervisor.re, "match", spy):
-            api = supervisor.cpp_object_api(supervisor.blank_code(src))
-        self.assertEqual(20, len(api))
-        self.assertEqual([["int"]], api[0][1])
-        self.assertEqual([], [p for p in patterns if "Classe" in p])
 
     def test_field_copies_are_bounded(self):
         # Chaque méthode et chaque constructeur relayés recopient tous les champs : 7 000 champs
         # et 1 200 méthodes dépassaient 1,7 Go en Go, 3,7 Go en Rust.
-        def go(fields, methods):
-            return ("package main\ntype S struct {\n%s}\n%s" % (
-                "".join("\tf%d int\n" % k for k in range(fields)),
-                "".join("func (o S) M%d() int { return 0 }\n" % k for k in range(methods))))
         def rust(fields, methods):
             return "struct S { %s }\nimpl S {\n%s}\n" % (
                 " ".join("f%d: i32," % k for k in range(fields)),
@@ -7994,24 +5773,12 @@ class ExtractionBoundsTest(unittest.TestCase):
         bound = supervisor.MAX_FIELD_COPIES
         fields = 100
         fits = bound // fields - 1           # méthodes + 1 (le littéral) : juste sous la borne
-        self.assertEqual(1, len(supervisor.go_object_api(supervisor.blank_code(go(fields, fits - 1)))))
         self.assertEqual(1, len(supervisor.rust_object_api(supervisor.blank_code(rust(fields, fits - 1), rust=True))))
-        with self.assertRaises(supervisor.SubmissionRefused) as raised:
-            supervisor.go_object_api(supervisor.blank_code(go(fields, fits + 1)))
-        self.assertIn("« S »", str(raised.exception))
         with self.assertRaises(supervisor.SubmissionRefused):
             supervisor.rust_object_api(supervisor.blank_code(rust(fields, fits + 1), rust=True))
         # Un type à poignée (sans capture de champs) ne recopie rien.
         supervisor.check_field_copies([("S", [], [("int", "m", [])] * 1_000)], {})
 
-    def test_c_segment_bounded_in_characters(self):
-        # Le budget en octets laissait un segment ASCII jusqu'à quatre fois plus long que le
-        # code soumis s'il était rempli de caractères de quatre octets.
-        pre = '# 1 "pp.c"\n' + "int a;\n" * 100
-        self.assertIsNotNone(supervisor.c_student_segment(pre, "pp.c", budget=10_000))
-        self.assertIsNone(supervisor.c_student_segment(pre, "pp.c", budget=10_000, char_budget=100))
-        self.assertEqual(("int a;\n" * 100).rstrip("\n"), supervisor.c_student_segment(
-            pre, "pp.c", budget=10_000, char_budget=700))
 
     # --- Paramètres RELAYÉS : les bornes d'héritage comptent des méthodes, pas leurs paramètres.
     # Une méthode de 4 000 paramètres héritée par 2 500 classes faisait un serveur C++ de 768 M
@@ -8041,25 +5808,6 @@ class ExtractionBoundsTest(unittest.TestCase):
                                             extra=supervisor.MAX_RELAYED_PARAMS - 1)
         self.assertIn(str(supervisor.MAX_RELAYED_PARAMS), str(raised.exception))
 
-    def test_relayed_params_bounded_cpp_inherited_method(self):
-        params = ", ".join("int a%d" % i for i in range(4_000))
-        src = "struct B { int f(%s) { return 0; } };\n" % params + "".join(
-            "struct D%d : B {};\n" % k for k in range(30))
-        ex = supervisor.blank_code(src)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.check_relayed_params(supervisor.c_signatures(ex, cpp=True),
-                                            supervisor.cpp_object_api(ex))
-        self.assert_runner_checks_before(supervisor.run_c_rpc, "c_server_source(", "c_grader_source(")
-
-    def test_relayed_params_bounded_cpp_inherited_constructors(self):
-        params = ", ".join("int a%d" % i for i in range(4_000))
-        src = "struct B { B(%s) {} int m() { return 0; } };\n" % params + "".join(
-            "struct D%d : B { using B::B; };\n" % k for k in range(30))
-        ex = supervisor.blank_code(src)
-        api = supervisor.cpp_object_api(ex)
-        self.assertGreater(supervisor.relayed_params((), api), supervisor.MAX_RELAYED_PARAMS)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.check_relayed_params(supervisor.c_signatures(ex, cpp=True), api)
 
     def test_relayed_params_bounded_rust_trait_default(self):
         params = ", ".join("a%d: i32" % i for i in range(4_000))
@@ -8080,17 +5828,6 @@ class ExtractionBoundsTest(unittest.TestCase):
             self.assertEqual(600, len(supervisor.rust_object_api(ex)))
         self.assertEqual(1, parse.call_count)
 
-    def test_relayed_params_bounded_go_promoted_method(self):
-        params = ", ".join("a%d" % i for i in range(7_000)) + " int"
-        src = ("package main\ntype B struct{}\nfunc (b B) M(%s) int { return 0 }\n" % params
-               + "".join("type D%d struct{ B }\nfunc NewD%d() D%d { return D%d{} }\n" % (k, k, k, k)
-                         for k in range(20)))
-        ex = supervisor.blank_code(src, backticks=True)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.check_relayed_params(supervisor.go_signatures(ex),
-                                            supervisor.go_object_api(ex))
-        self.assert_runner_checks_before(supervisor.run_go_rpc, "go_server_source(",
-                                         "go_grader_source(")
 
     def test_relayed_params_bounded_csharp_and_java(self):
         # C# : constructeurs, arités réduites comprises (3 + 2 + 1 paramètres, trois entrées), et
@@ -8105,64 +5842,11 @@ class ExtractionBoundsTest(unittest.TestCase):
         self.assert_runner_checks_before(supervisor.run_java_rpc, "java_stub_file(",
                                          "java_grader_source(")
 
-    def test_relayed_entries_bounded(self):
-        # La compilation du NOTEUR expirée ou tuée est « interrompue », sans note : elle ne doit
-        # pas être provocable. Or le noteur grossit avec le NOMBRE d'entrées, pas seulement avec
-        # les paramètres : 2 731 méthodes Go sans paramètre (5 champs) faisaient un noteur de
-        # 495 Mo à la compilation (1 CPU, 1 Go). Borne : MAX_RELAYED_ENTRIES.
-        bound = supervisor.MAX_RELAYED_ENTRIES
-        self.assertLessEqual(bound, 1_000)
-        self.assertEqual(5, supervisor.relayed_entries(
-            [("int", "f", [])], [("R", [[], ["int"]], [("int", "m", [])]),
-                                 ("G", [("NewG", [], False)], [])]))
-        supervisor.check_relayed_params([("int", "f%d" % k, []) for k in range(bound)])
-        with self.assertRaises(supervisor.SubmissionRefused) as raised:
-            supervisor.check_relayed_params([("int", "f", [])], extra_entries=bound)
-        self.assertIn(str(bound), str(raised.exception))
-        # Par langage, sans paramètre : seul le nombre d'entrées dépasse.
-        cpp = "struct R {\n" + "".join("int m%d(){return 0;}\n" % k for k in range(bound + 1)) + "};\n"
-        ex = supervisor.blank_code(cpp)
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.check_relayed_params(supervisor.c_signatures(ex, cpp=True),
-                                            supervisor.cpp_object_api(ex))
-        dump = "T\t1\tclass\t\t\tR\t-\t\t-\t\t-\n" + "".join(
-            "M\t1\t%d\t\tM%d\t\tint\t\t-\n" % (100 + k, k) for k in range(bound + 1))
-        self.assertEqual((bound + 1, 0), supervisor.cs_model_size(supervisor.cs_api_model(dump)))
-        self.assertIn("extra_entries=entries", runner_source(supervisor.run_csharp_rpc))
-        self.assertIn("extra_entries=", inspect.getsource(supervisor.run_java_rpc))
 
     def test_field_copies_bound_keeps_go_grader_small(self):
         # 13 600 copies de champs (2 731 méthodes à récepteur pointeur, 5 champs) : noteur Go de
         # 495 Mo à la compilation. 20 000 copies admises rendaient l'OOM du conteneur possible.
         self.assertLessEqual(supervisor.MAX_FIELD_COPIES, 5_000)
-
-    def test_go_embedded_types_are_deduplicated(self):
-        # 19 000 lignes `B` dans une structure embarquée par 3 000 types : 57 millions de
-        # parents parcourus, 3,5 s par cas.
-        self.assertEqual({"H": ["B", "C"]}, supervisor.go_embedded_types(
-            "type H struct {\n\tB\n\t*C\n\tB\n}\n"))
-        merged = supervisor.inherit_instance_methods(
-            {"B": ((), [("int", "m", [])]), "H": ((), [])}, {"H": ["B", "B", "B"]})
-        self.assertEqual([("int", "m", [])], merged["H"])
-        def prepare(lines):
-            src = ("package main\ntype B struct{}\nfunc (b B) M() int { return 0 }\n"
-                   "type H struct {\n" + "\tB\n" * lines + "}\n"
-                   + "".join("type T%d struct{ H }\n" % k for k in range(lines // 6)))
-            return (supervisor.blank_code(src, backticks=True),)
-        # 16 × 2 000 lignes. Sous 16 boucles CPU : ancien code 11,1 ; code actuel 0,58 à 2,10.
-        ratio = growth_ratio(supervisor.go_object_api, prepare, 2_000, 32_000)
-        self.assertLess(ratio, 4, "types embarqués en double reparcourus (rapport %.1f)" % ratio)
-        # Et inherit_instance_methods ne relit plus des parents répétés à chaque visite, quel
-        # que soit le langage qui les lui donne.
-        def repeated(count):
-            apis = {"B": ((), [("int", "m", [])]), "H": ((), [])}
-            apis.update({"T%d" % k: ((), []) for k in range(count // 6)})
-            parents = {"H": ["B"] * count}
-            parents.update({"T%d" % k: "H" for k in range(count // 6)})
-            return apis, parents
-        # Sous 16 boucles CPU : ancien code 9,9 ; code actuel 0,73 à 1,56.
-        ratio = growth_ratio(supervisor.inherit_instance_methods, repeated, 5_000, 45_000)
-        self.assertLess(ratio, 4, "parents répétés reparcourus (rapport %.1f)" % ratio)
 
 
 class PlatformInterruptionTest(unittest.TestCase):
@@ -8421,28 +6105,6 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertLessEqual(3 * len(timeouts), budget + 3)      # la dernière dépasse, puis arrêt
         self.assertLess(len(timeouts), supervisor.C_PROBE_MAX + 2)
 
-    def test_preprocessor_runs_once_per_job(self):
-        # `gcc -E -fdirectives-only` du code soumis : une fois par job (C_PREPROCESSED), comme le
-        # budgète DockerEvaluator.toolsPerJobMs — pas une fois par cas.
-        runs = []
-        def fake_run(cmd, *args, **kwargs):
-            runs.append(cmd)
-            return 1, False                       # préprocesseur en échec : segment None
-        source = "#ifdef DEBUG\nint f(void) { return 1; }\n#endif\nint g(void) { return 2; }\n"
-        supervisor.C_PREPROCESSED.clear()
-        try:
-            with unittest.mock.patch.object(supervisor, "run_proc", fake_run), \
-                    unittest.mock.patch.object(supervisor, "lock_src_dir", lambda d: None), \
-                    unittest.mock.patch.object(supervisor, "student_build_dir",
-                                               lambda d: self.directory), \
-                    unittest.mock.patch.object(supervisor, "set_owner_mode", lambda *a: None):
-                for case in range(3):
-                    self.assertIsNone(supervisor.c_directives_only_source(
-                        source, "gcc", "-std=gnu17", os.path.join(self.directory, str(case)), "c"))
-        finally:
-            supervisor.C_PREPROCESSED.clear()
-        self.assertEqual(1, len(runs))
-        self.assertIn("-fdirectives-only", runs[0])
 
     def test_auxiliary_tools_do_not_make_the_case_inconclusive(self):
         # `nm` ou le préprocesseur expirés/tués : run_proc posait expired/killed_by_signal sur
@@ -8468,22 +6130,23 @@ class PlatformInterruptionTest(unittest.TestCase):
             self.assertTrue(state.expired)
         finally:
             supervisor.EXIT_STATE = saved
-        # nm et le préprocesseur passent par run_aux_proc ; les compilations, javap, le serveur
-        # RPC Java et les sondes, non (leur expiration a déjà un sens pour le cas).
+        # nm passe par run_aux_proc ; les compilations, javap, clang, le serveur RPC Java et les
+        # sondes, non (leur expiration a déjà un sens pour le cas).
         c_rpc = runner_source(supervisor.run_c_rpc)
         self.assertIn('run_aux_proc(["nm", "--defined-only"', c_rpc)
-        self.assertIn("run_aux_proc(", inspect.getsource(supervisor.c_directives_only_source))
+        self.assertNotIn("run_aux_proc([\"python3\"", c_rpc)
         self.assertNotIn("run_aux_proc(", inspect.getsource(supervisor.c_reserved_names))
         self.assertNotIn("run_aux_proc(", inspect.getsource(supervisor.run_java_rpc))
 
     def test_grader_relays_harness_exception_or_panic(self):
         # Exception C++ ou panique Rust du HARNAIS (le code du prof) : sans relais préfixé
         # `[MOODIT] harnais: `, rpc_verdict présentait le stderr de l'étudiant comme la cause.
-        cpp = supervisor.c_grader_source([("int", "what", [])], "return what() == 1;", "N", cpp=True)
+        cpp = supervisor.cpp_grader_source(cpp_model(), "return what() == 1;", "N")
         self.assertIn("#include <exception>", cpp)
         self.assertIn("moodit_protege(moodit_harnais)", cpp)
-        # Avant les #define des bouchons : une fonction soumise `what` ne renomme pas e.what().
-        self.assertLess(cpp.index("moodit_e.what()"), cpp.index("#define what moodit_f_what"))
+        # Bouchons C++ déclarés, jamais renommés par #define : une fonction soumise `what` ne
+        # renomme pas e.what() du garde-fou.
+        self.assertNotIn("#define what", cpp)
         self.assertNotIn("moodit_protege", supervisor.c_grader_source([], "return 1;", "N"))
         rust = supervisor.rust_grader_source([], "true", "N")
         self.assertLess(rust.index("::std::panic::set_hook("), rust.index("catch_unwind(moodit_harnais)"))
@@ -8497,10 +6160,10 @@ class PlatformInterruptionTest(unittest.TestCase):
                 body = ("struct E : std::exception {\n"
                         "    const char *what() const noexcept override { return \"boum\\nfaux\"; }\n"
                         "};\nthrow E();")
-                checks.append(("g++", "noteur.cpp", supervisor.c_grader_source([], body, "NONCE42", cpp=True),
+                checks.append(("g++", "noteur.cpp", supervisor.cpp_grader_source(cpp_model(), body, "NONCE42"),
                                ["g++", "-std=c++20", "-O1", "-fno-builtin", "noteur.cpp", "-o", "noteur", "-lm"],
                                "[MOODIT] harnais: boum faux"))
-                checks.append(("g++ inconnu", "noteur.cpp", supervisor.c_grader_source([], "throw 42;", "NONCE42", cpp=True),
+                checks.append(("g++ inconnu", "noteur.cpp", supervisor.cpp_grader_source(cpp_model(), "throw 42;", "NONCE42"),
                                ["g++", "-std=c++20", "-O1", "noteur.cpp", "-o", "noteur", "-lm"],
                                "[MOODIT] harnais: exception (type inconnu)"))
             if shutil.which("rustc"):
@@ -8543,15 +6206,14 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertIn('return texte.substring(0, fin) + "%s";' % mark, java)
         self.assertIn('"appel refuse par le code soumis : " + borne(reponse)', java)
         self.assertIn('System.err.println("[MOODIT] harnais: " + MooditRpc.borne(', java)
-        go = supervisor.go_grader_source([("int64", "f", [])], "true", "N")
-        self.assertIn("if len(moodit_brut) > %s {" % cap, go)
-        # Coupe sur un début de caractère UTF-8 : un octet de continuation orphelin devenait
-        # U+FFFD (3 octets) au passage par []rune, et la ligne dépassait la borne.
-        self.assertIn("moodit_fin := %s" % cap, go)
-        self.assertIn("for moodit_fin > 0 && moodit_brut[moodit_fin]&0xC0 == 0x80 {", go)
-        self.assertIn('moodit_brut = moodit_brut[:moodit_fin] + "%s"' % mark, go)
-        self.assertIn("moodit_msg := []rune(moodit_brut)", go)
-        self.assertLess(go.index("moodit_brut := fmt.Sprint(r)"), go.index('"[MOODIT] harnais:"'))
+        with open(supervisor.GO_RT, encoding="utf-8") as f:
+            go = f.read()
+        self.assertIn("if len(brut) > %s {" % cap, go)
+        # Coupe sur un début de caractère UTF-8 (jamais d'octet de continuation orphelin).
+        self.assertIn("fin := %s" % cap, go)
+        self.assertIn("for fin > 0 && brut[fin]&0xC0 == 0x80 {", go)
+        self.assertIn('brut = brut[:fin] + "%s"' % mark, go)
+        self.assertLess(go.index("brut := fmt.Sprint(r)"), go.index('"[MOODIT] harnais:"'))
         rust = supervisor.rust_grader_source([], "true", "N")
         self.assertIn("if moodit_msg.len() > %s {" % cap, rust)
         self.assertIn("let mut moodit_fin = %s;" % cap, rust)
@@ -8560,7 +6222,7 @@ class PlatformInterruptionTest(unittest.TestCase):
         self.assertIn("moodit_msg.truncate(moodit_fin);", rust)
         self.assertIn('moodit_msg.push_str("%s");' % mark, rust)
         self.assertLess(rust.index("moodit_msg.truncate("), rust.index('"[MOODIT] harnais: {}"'))
-        cpp = supervisor.c_grader_source([], "return 1;", "N", cpp=True)
+        cpp = supervisor.cpp_grader_source(cpp_model(), "return 1;", "N")
         self.assertIn("while (moodit_fin <= %s && moodit_t[moodit_fin]) {" % cap, cpp)
         self.assertIn("moodit_fin = %s;" % cap, cpp)
         self.assertIn("while (moodit_fin > 0 && (((unsigned char) moodit_t[moodit_fin]) & 0xC0) == 0x80) {",
@@ -8583,11 +6245,11 @@ class PlatformInterruptionTest(unittest.TestCase):
             checks = []
             if shutil.which("g++"):
                 def cpp_fill(fill):
-                    return supervisor.c_grader_source(
-                        [], "static char m[10002];\n" + fill +
+                    return supervisor.cpp_grader_source(
+                        cpp_model(), "static char m[10002];\n" + fill +
                             "struct E : std::exception {\n"
                             "    const char *what() const noexcept override { return m; }\n"
-                            "};\nthrow E();", "NONCE42", cpp=True)
+                            "};\nthrow E();", "NONCE42")
                 cpp_build = [["g++", "-std=c++20", "-O1", "noteur.cpp", "-o", "noteur", "-lm"]]
                 checks.append(("g++ ascii", "noteur.cpp", cpp_fill(
                     "for (int i = 0; i < 10000; i++) { m[i] = 'x'; }\n"), cpp_build, ["noteur"], "octets"))
@@ -8601,12 +6263,6 @@ class PlatformInterruptionTest(unittest.TestCase):
                 checks.append(("rustc utf8", "noteur.rs", supervisor.rust_grader_source(
                     [], 'assert_eq!("éx".repeat(4000), String::new());\ntrue', "NONCE42"),
                     [["rustc", "--edition", "2021", "noteur.rs", "-o", "noteur"]], ["noteur"], "octets"))
-            if shutil.which("go"):
-                go_build = [["go", "build", "-o", "noteur", "noteur.go"]]
-                checks.append(("go ascii", "noteur.go", supervisor.go_grader_source(
-                    [], 'panic(strings.Repeat("x", 10000))', "NONCE42"), go_build, ["noteur"], "octets"))
-                checks.append(("go utf8", "noteur.go", supervisor.go_grader_source(
-                    [], 'panic("x" + strings.Repeat("é", 5000))', "NONCE42"), go_build, ["noteur"], "octets"))
             if shutil.which("javac") and shutil.which("java"):
                 # La fabrique des bouchons est générée avec eux (java_stub_file) : ici, vide.
                 checks.append(("java hors BMP", "MooditGrader.java", supervisor.java_grader_source(
@@ -8674,12 +6330,13 @@ class PlatformInterruptionTest(unittest.TestCase):
             with self.subTest(cpp=cpp):
                 header = supervisor.c_grader_header(cpp)
                 self.assertTrue(supervisor.c_probe_source(["f"], cpp=cpp).startswith(header))
-                self.assertTrue(supervisor.c_grader_source([], "return 1;", "N", cpp=cpp)
-                                .startswith(header))
+                grader = (supervisor.cpp_grader_source(cpp_model(), "return 1;", "N") if cpp
+                          else supervisor.c_grader_source([], "return 1;", "N"))
+                self.assertTrue(grader.startswith(header))
                 # L'ENSEMBLE des #include, et pas seulement le préfixe : un en-tête ajouté
                 # ailleurs dans le noteur (gabarit, CPP_GRADER_GUARD) échapperait à la sonde.
                 self.assertEqual(
-                    includes(supervisor.c_grader_source([], "return 1;", "N", cpp=cpp)),
+                    includes(grader),
                     includes(supervisor.c_probe_source(["f"], cpp=cpp)))
                 # Et le message de refus nomme ces mêmes en-têtes.
                 self.assertEqual(
@@ -8696,15 +6353,15 @@ class PlatformInterruptionTest(unittest.TestCase):
         # Compilation réelle : cf. test_c_reserved_names_with_the_real_compilers (`offsetof`).
 
     def test_c_tools_have_short_dedicated_timeouts(self):
-        # Mirroir de DockerEvaluator.toolsPerCaseMs/toolsPerJobMs (et de core) : 20 s de sondes
-        # et 10 s de `nm` par cas, 10 s de préprocesseur par job — et non 90 s chacun.
-        self.assertEqual((20, 10, 10), (supervisor.C_PROBE_BUDGET_S, supervisor.NM_TIMEOUT_S,
-                                        supervisor.C_PREPROCESS_TIMEOUT_S))
+        # Mirroir de DockerEvaluator.toolsPerCaseMs (et de core) : 20 s de sondes, 10 s de `nm`
+        # et deux lectures clang de 5 s par cas — et non 90 s chacun.
+        self.assertEqual((20, 10, 5), (supervisor.C_PROBE_BUDGET_S, supervisor.NM_TIMEOUT_S,
+                                       supervisor.LIST_TIMEOUT_S))
         source = runner_source(supervisor.run_c_rpc)
+        self.assertEqual(2, source.count("LIST_TIMEOUT_S, "))
         nm_call = source[source.index('["nm", "--defined-only"'):]
         self.assertIn("NM_TIMEOUT_S", nm_call[:200])
         self.assertNotIn("COMPILE_TIMEOUT_S", nm_call[:200])
-
 
 
 class DirectCrossCheckTest(unittest.TestCase):
@@ -8791,41 +6448,6 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertLess(tail.rindex("MOODIT_DIRECT:"), tail.rindex("fflush(stdout);"))
         self.assertLess(tail.rindex("fflush(stdout);"), tail.rindex("_Exit(0);"))
 
-    def test_top_level_names_are_the_declared_ones(self):
-        top = supervisor.c_top_level_names
-        # Variables, fonctions, types : `int y1;` heurtait <math.h> (y1 de Bessel).
-        self.assertEqual(["y1", "distance"], top(
-            "int y1 = 0;\nint distance(int a, int b) { y1 = a; return a + b; }"))
-        # Initialiseurs, paramètres, corps, membres et énumérateurs ne déclarent rien au premier
-        # niveau ; pointeur de fonction ignoré (au pire une relecture).
-        self.assertEqual(["P", "p", "q", "ulong", "noms", "x", "z", "E"], top(
-            "struct P { int x; } p, *q;\ntypedef unsigned long ulong;\n"
-            "static const char *noms[] = {\"a\"};\nint x = y0 + 1, z;\nint (*cb)(int);\n"
-            "enum E { A, B };"))
-        # Directives, commentaires, chaînes : rien.
-        self.assertEqual(["f"], top('#define y1 2 \\\n  + 3\n#include <math.h>\n'
-                                    '/* int y0; */ // int j0;\nconst char *f(void) { return "int y1;"; }'))
-        # C++ : qualifiés, espaces de noms, `using`, gabarits, bases et opérateurs exclus ; main
-        # jamais.
-        self.assertEqual(["m", "plus", "Rect"], top(
-            "#include <vector>\nusing namespace std;\nnamespace outil { int y1; }\n"
-            "std::map<std::string, int> m;\ntemplate<typename T> T plus(T a) { return a; }\n"
-            "class Rect : public Base { int l; public: int aire() const; };\n"
-            "int Rect::aire() const { return l; }\n"
-            "std::ostream& operator<<(std::ostream& o, const Rect& r) { return o; }\n"
-            "int main() { return 0; }", cpp=True))
-        self.assertEqual([], top(None))
-        # Mots-clés GNU : jamais des noms (renommés, ils cassaient le programme direct).
-        self.assertEqual(["h", "compteur", "y1"], top(
-            "__attribute__((unused)) static int h(void) { return 0; }\n"
-            "typeof(int) compteur = 0;\n__asm__(\"nop\");\n_Pragma(\"once\") int y1;"))
-        # C++ : un `<` d'initialiseur n'ouvre pas de gabarit ; un `<` orphelin s'arrête au `;`.
-        self.assertEqual(["a", "b", "flag", "y1"], top(
-            "const int a = 1, b = 2; bool flag = a < b; int y1 = 0;", cpp=True))
-        self.assertEqual(["y1"], top("template <class T struct;\nint y1;", cpp=True)[-1:])
-        # Type de retour après `->` : un type, pas un nom déclaré.
-        self.assertEqual(["f", "g"], top("auto f(int x) -> size_t { return 0; }\n"
-                                         "auto A::h() -> FILE* { return 0; }\nint g;", cpp=True))
 
     def test_cut_direct_build_is_always_a_review(self):
         # Programme direct coupé par l'échéance : relecture, même quand le noteur a vu le code
@@ -8879,15 +6501,30 @@ class DirectCrossCheckTest(unittest.TestCase):
                 self.assertEqual(result, verdict)
                 self.assertEqual(expected, timeouts)
 
+    @staticmethod
+    def inventory(functions=(), top=(), types=()):
+        """Inventaire clang (cpp_api.py --api) réduit à ce que lit direct_renames."""
+        return {"functions": [{"name": n, "ns": []} for n in functions],
+                "top_names": list(top), "top_types": list(types)}
+
     def test_direct_renames_cover_declared_variables_and_types(self):
         with unittest.mock.patch.object(supervisor, "c_reserved_names",
                                         lambda names, *a: [n for n in names if n in ("y1", "pow")]):
             # (fonctions, tous) : la lecture large n'est essayée qu'après le repli d'avant.
             self.assertEqual((("pow",), ("pow", "y1")), supervisor.direct_renames(
-                "c", "int y1;\nint pow(int a, int b) { return a; }\nint fval(int x) { return x; }",
+                "c", self.inventory(["pow", "fval"], ["y1", "pow", "fval"]),
                 "return fval(3) == 3;", "/x", {}))
             self.assertEqual(((), ("y1",)), supervisor.direct_renames(
-                "c", "int y1;\nint fval(int x) { return x; }", "return fval(3) == 3;", "/x", {}))
+                "c", self.inventory(["fval"], ["y1", "fval"]), "return fval(3) == 3;", "/x", {}))
+            # Sans inventaire (code soumis qui ne compilait pas seul) : rien de renommé.
+            self.assertEqual(((), ()), supervisor.direct_renames("c", None, "return 1;", "/x", {}))
+        # Noms invalides ou d'un espace de noms écartés (l'inventaire est relu, jamais cru).
+        with unittest.mock.patch.object(supervisor, "c_reserved_names", lambda names, *a: list(names)):
+            got = supervisor.direct_renames("cpp", {
+                "functions": [{"name": "ok", "ns": []}, {"name": "x;y", "ns": []},
+                              {"name": "dedans", "ns": ["n"]}, "pasunobjet"],
+                "top_names": ["ok", "a b", 3], "top_types": "pas une liste"}, "return 1;", "/x", {})
+        self.assertEqual((("ok",), ("ok",)), got)
 
     def test_direct_renames_skip_names_the_harness_uses_and_other_languages(self):
         seen = []
@@ -8898,37 +6535,29 @@ class DirectCrossCheckTest(unittest.TestCase):
 
         with unittest.mock.patch.object(supervisor, "c_reserved_names", probe):
             got = supervisor.direct_renames(
-                "c", "int pow(int a, int b) { return a; }\nint cube(int x) { return pow(x, 3); }\n"
-                "int main(void) { return 0; }\n", "return cube(3) == 27;", "/x", {})
+                "c", self.inventory(["pow", "cube", "main"], ["pow", "cube", "main"]),
+                "return cube(3) == 27;", "/x", {})
             self.assertEqual((("pow",), ("pow",)), got)
             # cube est nommée par le harnais, main n'est jamais renommée.
             self.assertEqual([(("pow",), "gcc")], seen)
-            self.assertEqual(((), ()), supervisor.direct_renames("go", "func pow() {}", "return true", "/x", {}))
+            self.assertEqual(((), ()), supervisor.direct_renames("go", self.inventory(["pow"]),
+                                                                 "return true", "/x", {}))
         # Une STRUCTURE soumise est sondée comme type (`struct timeval` des en-têtes), en C aussi.
         types = []
         with unittest.mock.patch.object(
                 supervisor, "c_reserved_names",
                 lambda names, compiler, std, case_dir, env, classes=(): types.append(set(classes)) or []):
-            supervisor.direct_renames("c", "struct timeval { int s; };\nint f(int x) { return x; }",
+            supervisor.direct_renames("c", self.inventory(["f"], ["timeval", "f"], ["timeval"]),
                                       "return f(3) == 3;", "/x", {})
         self.assertEqual([{"timeval"}], types)
 
         def aborted(*args):
             raise supervisor.ToolAborted("sonde expirée")
 
-        def refused(*args, **kwargs):
-            raise supervisor.SubmissionRefused("trop de paramètres par défaut")
-
-        with unittest.mock.patch.object(supervisor, "c_signatures", refused):
-            # Lecture des signatures refusée : rien de renommé, et surtout rien de levé (une
-            # exception traversait le cas jusqu'à « erreur interne », sans verdict).
-            self.assertEqual(((), ()), supervisor.direct_renames(
-                "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
-
         with unittest.mock.patch.object(supervisor, "c_reserved_names", aborted):
             # Sonde interrompue : rien de renommé (au pire une relecture, jamais un 0).
             self.assertEqual(((), ()), supervisor.direct_renames(
-                "cpp", "int abs(int x) { return x; }", "return true;", "/x", {}))
+                "cpp", self.inventory(["abs"], ["abs"]), "return true;", "/x", {}))
 
     @unittest.skipUnless(hasattr(os, "lchown") and os.name == "posix" and os.geteuid() == 0,
                          "root POSIX requis (droits posés par descripteur)")
@@ -9197,99 +6826,6 @@ class DirectCrossCheckTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             supervisor.direct_plan("python", "/a", None, "", "")
 
-    def test_go_promotion_ambiguous_with_an_embedded_interface_is_not_relayed(self):
-        # `Moteur` (structure) et `Former` (interface) ont tous deux `Puissance()` : le sélecteur
-        # `(*Voiture).Puissance()` est ambigu en Go, le serveur ne compilait plus.
-        source = ("package main\ntype Former interface {\n\tPuissance() int\n}\n"
-                  "type Moteur struct {\n\tP int\n}\nfunc (m Moteur) Puissance() int { return m.P }\n"
-                  "type Voiture struct {\n\tMoteur\n\tFormer\n\tR int\n}\n"
-                  "func NewVoiture() *Voiture { return &Voiture{} }\n"
-                  "func (v *Voiture) Roues() int { return 4 }\n")
-        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(source)}
-        self.assertIn("Roues", api["Voiture"])
-        self.assertNotIn("Puissance", api["Voiture"])
-        variants = {
-            # Méthode NON transportable d'une structure embarquée : compte quand même.
-            "non transportable": ("type Turbo struct {\n\tT int\n}\nfunc (t Turbo) Puissance() []int { return nil }\n",
-                                  "Turbo"),
-            # Interface qui embarque une interface.
-            "interface embarquée": ("type Puissant interface {\n\tPuissance() int\n}\n"
-                                    "type Former2 interface {\n\tPuissant\n}\n", "Former2"),
-            # Interface déclarée dans un groupe `type ( … )`.
-            "groupe": ("type (\n\tFormer3 interface {\n\t\tPuissance() int\n\t}\n)\n", "Former3"),
-        }
-        for label, (extra, embedded) in variants.items():
-            with self.subTest(label):
-                variant = ("package main\n" + extra
-                           + "type Moteur struct {\n\tP int\n}\nfunc (m Moteur) Puissance() int { return m.P }\n"
-                           "type Voiture struct {\n\tMoteur\n\t" + embedded + "\n\tR int\n}\n"
-                           "func NewVoiture() *Voiture { return &Voiture{} }\n"
-                           "func (v *Voiture) Roues() int { return 4 }\n")
-                api = {t: [m[1] for m in methods]
-                       for t, _, methods in supervisor.go_object_api(variant)}
-                self.assertIn("Roues", api["Voiture"])
-                self.assertNotIn("Puissance", api["Voiture"])
-        # Une méthode NON transportable du type masque la méthode promue (règle de Go) : le
-        # serveur appellerait la sienne, tronquée vers l'int du bouchon.
-        carre = ("package main\ntype Rectangle struct {\n\tL int\n}\nfunc (r Rectangle) Aire() int { return r.L }\n"
-                 "type Carre struct {\n\tRectangle\n}\nfunc NewCarre() *Carre { return &Carre{} }\n"
-                 "func (c Carre) Aire() float32 { return 1.5 }\nfunc (c Carre) Cote() int { return 1 }\n")
-        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(carre)}
-        self.assertNotIn("Aire", api["Carre"])
-        # Formes que go_methods ne lit pas (plusieurs résultats, paramètre fonction) et champ
-        # du même nom : masquent aussi.
-        for own in ("func (c Carre) Aire() (int, error) { return 1, nil }\n",
-                    "func (c *Carre) Aire(f func(int) int) int { return 1 }\n"):
-            with self.subTest(own=own):
-                variant = carre.replace("func (c Carre) Aire() float32 { return 1.5 }\n", own)
-                api = {t: [m[1] for m in methods]
-                       for t, _, methods in supervisor.go_object_api(variant)}
-                self.assertNotIn("Aire", api["Carre"])
-        field = carre.replace("func (c Carre) Aire() float32 { return 1.5 }\n", "").replace(
-            "type Carre struct {\n\tRectangle\n}", "type Carre struct {\n\tRectangle\n\tAire int\n}")
-        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(field)}
-        self.assertNotIn("Aire", api.get("Carre", []))
-        same_line = field.replace("\tAire int\n", "\tX int; Aire int\n")
-        api = {t: [m[1] for m in methods] for t, _, methods in supervisor.go_object_api(same_line)}
-        self.assertNotIn("Aire", api.get("Carre", []))
-
-    def test_merged_go_fields_keep_api_layout_for_an_alias(self):
-        api = "package main\ntype Point struct {\n\tX int\n\tY int\n}\n"
-        student = ("package main\ntype Base struct{ X, Y int }\ntype Point = Base\n"
-                   "type C struct {\n\tN int\n\tsomme int\n}\n")
-        merged = supervisor.go_merged_capture_fields(api, student)
-        self.assertIn("Point", merged)
-        self.assertEqual([("N", "int"), ("somme", "int")], merged["C"])
-        self.assertEqual(supervisor.go_capture_fields(student),
-                         supervisor.go_merged_capture_fields(student, student))
-
-    def test_merged_go_fields_drop_the_api_capture_of_a_type_the_submission_redeclares(self):
-        # Le code soumis ajoute `hist []int` (non transportable) à un type à récepteur pointeur :
-        # go_capture_fields l'écarte, et la capture de l'énoncé ne doit pas revenir à sa place
-        # (l'objet, reconstruit sans `hist`, rendait faux sur une réponse juste).
-        api = ("package main\ntype Compteur struct {\n\tTotal int\n}\n"
-               "func NewCompteur() *Compteur { return &Compteur{} }\n"
-               "func (c *Compteur) Ajouter(n int) int { return 0 }\n")
-        student = ("package main\ntype Compteur struct {\n\tTotal int\n\thist []int\n}\n"
-                   "func NewCompteur() *Compteur { return &Compteur{} }\n"
-                   "func (c *Compteur) Ajouter(n int) int { c.hist = append(c.hist, n); return n }\n")
-        self.assertNotIn("Compteur", supervisor.go_capture_fields(student))
-        self.assertNotIn("Compteur", supervisor.go_merged_capture_fields(api, student))
-        # Corps qui contient `{` (idiome de l'ensemble) : même règle, et refus explicite si le
-        # harnais nomme le type sans constructeur relayé.
-        nested = ("package main\ntype Compteur struct {\n\tTotal int\n\tvus map[int]struct{}\n}\n"
-                  "func (c *Compteur) Ajouter(n int) int { return n }\n")
-        self.assertNotIn("Compteur", supervisor.go_merged_capture_fields(api, nested))
-        with self.assertRaises(supervisor.SubmissionRefused):
-            supervisor.check_go_uncapturable_types(supervisor.blank_code(nested),
-                                                   "c := Compteur{}; return c.Ajouter(1) == 1")
-        # Récepteurs VALEUR seulement : la capture de l'énoncé reste exacte (champ omis à zéro).
-        rect_api = "package main\ntype Rect struct {\n\tL int\n\tH int\n}\nfunc (r Rect) Aire() int { return r.L * r.H }\n"
-        rect = ("package main\ntype Rect struct {\n\tL int\n\tH int\n\tmeta struct{ nom string }\n}\n"
-                "func (r Rect) Aire() int { return r.L * r.H }\n")
-        self.assertEqual({"Rect": [("L", "int"), ("H", "int")]},
-                         supervisor.go_merged_capture_fields(rect_api, rect))
-
 
 class ApiFromStartCodeTest(unittest.TestCase):
     """#116 : API lue dans le code de départ ; seul un harnais qui a TOURNÉ (ou un code soumis
@@ -9424,7 +6960,19 @@ class ApiFromStartCodeTest(unittest.TestCase):
         self.assertLess(cs.index('"-target:library"'), cs.index('"-main:MooditSrv.MooditServer"'))
         self.assertLess(cs.index('"-main:MooditSrv.MooditServer"'), cs.index('"--api"'))
         self.assertIn("api_mismatch_message(stderr_text)", cs)
-        for runner in (supervisor.run_c_rpc, supervisor.run_go_rpc, supervisor.run_rust_rpc):
+        # C et C++ : seule tentative, API lue par clang (cpp_api.py) sur le code compilé seul.
+        c = runner_source(supervisor.run_c_rpc)
+        self.assertNotIn("run_with_api_sources(", c)
+        self.assertLess(c.index("compile_student("), c.index('"--api"'))
+        self.assertLess(c.index('"--api"'), c.index('"--discover"'))
+        self.assertIn("api_mismatch_message(stderr_text)", c)
+        # Go : seule tentative, API lue par go/types (go_api.go) sur le code compilé seul.
+        go = runner_source(supervisor.run_go_rpc)
+        self.assertNotIn("run_with_api_sources(", go)
+        self.assertLess(go.index("compile_student("), go.index('"--api"'))
+        self.assertLess(go.index('"--api"'), go.index('"--discover"'))
+        self.assertIn("api_mismatch_message(stderr_text)", go)
+        for runner in (supervisor.run_rust_rpc,):
             with self.subTest(runner=runner.__name__):
                 source = inspect.getsource(runner)
                 self.assertIn("seul.err", source)
@@ -9945,6 +7493,364 @@ class CsharpReflectionStubTest(unittest.TestCase):
             done = subprocess.run(["mcs", "-main:MooditGrader", "-out:" + os.path.join(tmp, "n.exe"), path],
                                   capture_output=True, text=True)
             self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+
+GO_SRC = '''package main
+
+import "strings"
+
+type Rect struct {
+	L, H int
+	nom  string
+}
+
+func (r Rect) Aire() int { return r.L * r.H }
+
+func (r *Rect) Agrandir(k int) { r.L *= k; r.H *= k }
+
+type Pile[T any] struct{ elems []T }
+
+func (p *Pile[T]) Empiler(v T) { p.elems = append(p.elems, v) }
+
+func (p *Pile[T]) Taille() int { return len(p.elems) }
+
+func Max[T int | float64](a, b T) T {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func Joindre(parts ...string) string { return strings.Join(parts, "-") }
+
+const Limite = 10
+
+var Compteur int
+
+func main() {}
+'''
+GO_INV = json.loads('{"errors": null, "types": [{"name": "Pile", "tparams": [{"name": "T", "constraint": "any"}], "kind": "struct", "underlying": "struct{elems []T}", "fields": [{"name": "elems", "type": "[]T", "embedded": false, "tag": ""}], "methods": [{"name": "Empiler", "tparams": null, "params": ["T"], "results": null, "variadic": false, "ptr": true, "recv_tparams": ["T"]}, {"name": "Taille", "tparams": null, "params": null, "results": ["int"], "variadic": false, "ptr": true, "recv_tparams": ["T"]}], "alias": false, "comparable": false}, {"name": "Rect", "tparams": null, "kind": "struct", "underlying": "struct{L int; H int; nom string}", "fields": [{"name": "L", "type": "int", "embedded": false, "tag": ""}, {"name": "H", "type": "int", "embedded": false, "tag": ""}, {"name": "nom", "type": "string", "embedded": false, "tag": ""}], "methods": [{"name": "Aire", "tparams": null, "params": null, "results": ["int"], "variadic": false, "ptr": false, "recv_tparams": null}, {"name": "Agrandir", "tparams": null, "params": ["int"], "results": null, "variadic": false, "ptr": true, "recv_tparams": null}], "alias": false, "comparable": true}], "functions": [{"name": "Joindre", "tparams": null, "params": ["string"], "results": ["string"], "variadic": true, "ptr": false, "recv_tparams": null}, {"name": "Max", "tparams": [{"name": "T", "constraint": "int | float64"}], "params": ["T", "T"], "results": ["T"], "variadic": false, "ptr": false, "recv_tparams": null}, {"name": "main", "tparams": null, "params": null, "results": null, "variadic": false, "ptr": false, "recv_tparams": null}], "values": [{"name": "Compteur", "type": "int", "value": "", "const": false}, {"name": "Limite", "type": "", "value": "10", "const": true}], "imports": null, "top_names": ["Compteur", "Joindre", "Limite", "Max", "Pile", "Rect", "main"]}')
+
+
+def go_pump(grader_bin, server_bin, timeout=60):
+    """Couple noteur ↔ serveur relié par deux tubes, comme finish_rpc_pair : (code, stderr)."""
+    g2s_r, g2s_w = os.pipe()
+    s2g_r, s2g_w = os.pipe()
+    server = subprocess.Popen([server_bin], stdin=g2s_r, stdout=s2g_w, stderr=subprocess.DEVNULL)
+    grader = subprocess.Popen([grader_bin], stdin=s2g_r, stdout=g2s_w, stderr=subprocess.PIPE)
+    for fd in (g2s_r, g2s_w, s2g_r, s2g_w):
+        os.close(fd)
+    try:
+        _, err = grader.communicate(timeout=timeout)
+    finally:
+        server.kill()
+        server.wait()
+    return grader.returncode, err.decode("utf-8", "replace")
+
+
+class GoTypesModelTest(unittest.TestCase):
+    """Chemin Go (#116) : inventaire go/types validé, miroirs et bouchons du noteur, table du
+    serveur, runtime moodit_rt (go_rt.go)."""
+
+    def model(self):
+        return supervisor.GoModel(GO_INV)
+
+    def test_type_strings_cannot_leave_a_type_position(self):
+        for ok in ("int", "[]map[string]*Rect", "struct{L int; H int; nom string}",
+                   "func(int) (string, error)", "chan<- int", "Pile[T]",
+                   'struct{N int "json:\\"n\\""}', "interface{Aire() int}", "int | float64",
+                   "~int", "moodit_p_time.Duration"):
+            with self.subTest(ok=ok):
+                self.assertTrue(supervisor.go_type_ok(ok))
+        for bad in ("", "int; func init() {}", "int\nfunc init() {}", "int = 3", "x:y", "a/b",
+                    "{}", "int)", "[int", '"x"', "int // c", "a<b", "a-b", "struct{x int",
+                    "x" * 5000, None, 3):
+            with self.subTest(bad=bad):
+                self.assertFalse(supervisor.go_type_ok(bad))
+
+    def test_constant_values_take_only_the_forms_go_api_writes(self):
+        for ok in ("10", "-3", "(1.0)", "(1.0 / 3.0)", "(0 == 0)", "(0 != 0)", "('\\x00' + 65)",
+                   '"a\\"b"'):
+            with self.subTest(ok=ok):
+                self.assertTrue(supervisor.go_const_ok(ok))
+        for bad in ("1; func init() {}", "x", "f()", '"a"+"b"', "", None):
+            with self.subTest(bad=bad):
+                self.assertFalse(supervisor.go_const_ok(bad))
+
+    def test_model_validates_and_drops_main(self):
+        model = self.model()
+        self.assertEqual(["Pile", "Rect"], [t["name"] for t in model.types])
+        self.assertEqual(["Joindre", "Max"], [f["name"] for f in model.functions])
+        self.assertEqual({"Pile"}, set(model.generic_types))
+        self.assertEqual({"Max"}, set(model.generic_functions))
+        self.assertTrue(model.has_api())
+        self.assertEqual(["Compteur", "Limite"], [v["name"] for v in model.values])
+        # Une entrée qui sortirait de sa position de type est écartée, jamais insérée.
+        hostile = json.loads(json.dumps(GO_INV))
+        hostile["types"][1]["underlying"] = "struct{}; func init() { panic(1) }"
+        hostile["functions"][0]["params"] = ["string) {}\nfunc init() {"]
+        hostile["values"][1]["value"] = "1; func init() {}"
+        model = supervisor.GoModel(hostile)
+        self.assertEqual(["Pile"], [t["name"] for t in model.types])
+        self.assertEqual(["Max"], [f["name"] for f in model.functions])
+        self.assertEqual(["Compteur"], [v["name"] for v in model.values])
+        self.assertEqual([], supervisor.GoModel("x").types)
+        self.assertFalse(supervisor.GoModel({}).has_api())
+
+    def test_grader_mirrors_the_submitted_declarations(self):
+        text = supervisor.go_grader_text(self.model(), "return Max(2, 3) == 3", "NONCE42")
+        self.assertIn("type Rect struct{L int; H int; nom string}", text)
+        self.assertIn("type Pile[T any] struct{elems []T}", text)
+        self.assertIn("const Limite = 10", text)
+        self.assertIn("var Compteur int", text)
+        self.assertIn('moodit_rt.Appel(moodit_rt.Nom[Rect]()+".Aire", []interface{}{&moodit_r}, '
+                      '[]interface{}{&moodit_s0})', text)
+        self.assertIn("func (moodit_r *Pile[T]) Empiler(moodit_a0 T)", text)
+        self.assertIn("func Joindre(moodit_a0 ...string) (moodit_s0 string)", text)
+        self.assertIn('moodit_rt.Appel("Max[" + moodit_rt.Nom[T]() + "]"', text)
+        self.assertIn("    moodit_rt.Vars(&Compteur)\n", text)
+        self.assertIn("    moodit_rt.Enregistre[Rect]()\n", text)
+        self.assertIn('moodit_rt.Note(moodit_harnais, "NONCE42")', text)
+        self.assertIn('moodit_rt "moodit_noteur/moodit_rt"', text)
+        # Le code soumis n'y est pas : seules ses déclarations, en miroir.
+        self.assertNotIn("r.L * r.H", text)
+        # Découverte : ni nonce ni runtime, mêmes déclarations.
+        found = supervisor.go_grader_text(self.model(), "return true", "0", discover=True)
+        self.assertNotIn("moodit_rt", found)
+        self.assertIn("type Rect struct{L int; H int; nom string}", found)
+        # Paquets du harnais : importés seulement s'il les nomme.
+        self.assertNotIn('"strings"', text)
+        self.assertIn('"strings"', supervisor.go_grader_text(
+            self.model(), 'return strings.Contains(Joindre("a"), "a")', "N"))
+
+    def test_server_is_a_table_of_entries(self):
+        model = self.model()
+        insts, finsts = supervisor.go_instantiations(
+            model, {"types": ["Pile[int]", "Inconnu[int]", "Pile[int]", "Pile[int]; x"],
+                    "functions": [{"name": "Max", "args": ["int"]},
+                                  {"name": "Max", "args": ["int", "int"]},
+                                  {"name": "Joindre", "args": ["int"]}]})
+        self.assertEqual(["Pile[int]"], insts)
+        self.assertEqual([["Max", ["int"]]], finsts)
+        text = supervisor.go_server_text(model, insts, finsts)
+        self.assertIn('moodit_rt.Methode[Rect]("Aire", Rect.Aire)', text)
+        self.assertIn('moodit_rt.Methode[*Rect]("Agrandir", (*Rect).Agrandir)', text)
+        self.assertIn('moodit_rt.Methode[*Pile[int]]("Empiler", (*Pile[int]).Empiler)', text)
+        self.assertIn('moodit_rt.Fonction("Joindre", Joindre)', text)
+        self.assertIn('moodit_rt.Fonction("Max[" + moodit_rt.Nom[int]() + "]", Max[int])', text)
+        self.assertIn("moodit_rt.Enregistre[Pile[int]]()", text)
+        self.assertIn("moodit_rt.Vars(&Compteur)", text)
+        self.assertNotIn("moodit_harnais", text)
+        self.assertEqual(supervisor.go_registered_types(model, insts), ["Rect", "Pile[int]"])
+
+    def test_refusals(self):
+        model = supervisor.GoModel(dict(GO_INV, top_names=["Rect", "strings"]))
+        self.assertIsNone(supervisor.go_refusal(model, "return true"))
+        self.assertIn("« strings »", supervisor.go_refusal(model, 'return strings.Contains("a", "a")'))
+        model = supervisor.GoModel(dict(GO_INV, top_names=["int"]))
+        self.assertIn("« int »", supervisor.go_refusal(model, "return true"))
+        model = supervisor.GoModel(dict(GO_INV, top_names=["MooditX"]))
+        self.assertIn("« MooditX »", supervisor.go_refusal(model, "return true"))
+        # Un identifiant prédéclaré NON type (`func max`) : refusé seulement si le harnais
+        # l'emploie (il compterait sur l'intégrée).
+        model = supervisor.GoModel(dict(GO_INV, top_names=["max"]))
+        self.assertIn("« max »", supervisor.go_refusal(model, "return max(1, 2) == 2"))
+        self.assertIsNone(supervisor.go_refusal(model, "// max\nreturn true"))
+
+    def test_inventory_errors_are_a_platform_failure(self):
+        source = inspect.getsource(supervisor.run_go_rpc)
+        self.assertIn('if not isinstance(inv, dict) or inv.get("errors"):', source)
+        self.assertTrue(supervisor.go_inventory_aborted_message().startswith(supervisor.TOOL_ABORTED))
+        # Fichier soumis écarté par `go build` (`import "C"`, `//go:build`) : erreur de l'étudiant.
+        self.assertIn('if "solution.go" in (inv.get("excluded") or []):', source)
+        self.assertTrue(supervisor.go_excluded_message().startswith(supervisor.STUDENT_BUILD_ERROR))
+        self.assertIn('import \"C\"', supervisor.go_excluded_message())
+
+    # Image Go seulement (go_api y est compilé) : le `go` de l'image C est gccgo, sans génériques.
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_pair_keeps_value_and_reference_semantics(self):
+        harness_ok = (
+            "r := Rect{L: 2, H: 3}\n"
+            "q := r\n"
+            "q.Agrandir(2)\n"
+            "if r.Aire() != 6 || q.Aire() != 24 { return false }\n"
+            "p := &Pile[int]{}\n"
+            "alias := p\n"
+            "for i := 0; i < 1000; i++ { alias.Empiler(i) }\n"
+            "Compteur = 5\n"
+            "return p.Taille() == 1000 && Max(2.5, 1.5) == 2.5 && Max(1, 4) == 4 && "
+            "Joindre(\"a\", \"b\") == \"a-b\" && Limite == 10 && Compteur == 5")
+        cases = (("vrai", harness_ok, 0, True), ("faux", "return Max(1, 2) == 1", 1, False),
+                 ("panique bornée", 'panic("x" + strings.Repeat("é", 5000))', 1, False))
+        for label, harness, code, nonce in cases:
+            with self.subTest(label=label):
+                self.run_pair(harness, code, nonce, label == "panique bornée")
+
+    def run_pair(self, harness, expected_code, nonce, bounded):
+        work = tempfile.mkdtemp()
+        try:
+            model = self.model()
+            found_dir = os.path.join(work, "dec")
+            os.makedirs(found_dir)
+            grader = os.path.join(work, "noteur")
+            server = os.path.join(work, "etu")
+            # Instanciations : celles du harnais, écrites ici (go_api n'est que dans l'image).
+            insts, finsts = ["Pile[int]"], [["Max", ["float64"]], ["Max", ["int"]]]
+            supervisor.go_write_module(server, "moodit_etu", [
+                ("solution.go", supervisor.go_student_without_main(GO_SRC)),
+                ("serveur.go", supervisor.go_server_text(model, insts, finsts))], private=False)
+            supervisor.go_write_module(grader, "moodit_noteur", [
+                ("noteur.go", supervisor.go_grader_text(model, harness, "NONCE42", insts))],
+                private=False)
+            env = dict(os.environ, CGO_ENABLED="0", GOFLAGS="-mod=mod")
+            for d in (server, grader):
+                built = subprocess.run(["go", "build", "-o", "bin", "."], cwd=d, env=env,
+                                       capture_output=True, text=True, timeout=300)
+                self.assertEqual(0, built.returncode, built.stderr[-1500:])
+            code, err = go_pump(os.path.join(grader, "bin"), os.path.join(server, "bin"))
+            self.assertEqual(expected_code, code, err[-1500:])
+            self.assertEqual(nonce, "NONCE42" in err, err[-500:])
+            if bounded:
+                line = [l for l in err.splitlines() if l.startswith("[MOODIT] harnais: ")]
+                self.assertEqual(1, len(line), err[:500])
+                self.assertTrue(line[0].endswith(supervisor.GRADER_RELAY_MARK))
+                self.assertLessEqual(len(line[0].encode("utf-8")), 18 + supervisor.GRADER_RELAY_CAP
+                                     + len(supervisor.GRADER_RELAY_MARK))
+                self.assertNotIn("\ufffd", line[0])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+CPP_RELAY_SRC = r"""#include <string>
+void echange(int &a, int &b) { int t = a; a = b; b = t; }
+void majuscule(std::string &s) { for (auto &c : s) { if (c >= 'a' && c <= 'z') { c = c - 32; } } }
+long somme(const int *t, int n) { long s = 0; for (int i = 0; i < n; i++) { s += t[i]; } return s; }
+void remplir(int *t, int n, int v) { for (int i = 0; i < n; i++) { t[i] = v + i; } }
+void sortie(double *x) { *x = 2.5; }
+struct A { int f() const { return 1; } };
+struct B : A { int f(int k) const { return k; } };
+struct C : private B { using A::f; using B::f; };
+struct V { virtual ~V() {} int v = 7; };
+struct G : virtual V {};
+struct D : virtual V {};
+struct L : G, D { int lit() const { return v; } };
+int main() { return 0; }
+"""
+
+CPP_RELAY_HARNESS = r"""int x = 1, y = 2;
+echange(x, y);
+std::string s = "abc";
+majuscule(s);
+int t[4] = {1, 2, 3, 4};
+int u[3] = {0, 0, 0};
+remplir(u, 3, 10);
+double d = 0;
+sortie(&d);
+C c;
+L l;
+V &vr = l;
+return x == 2 && y == 1 && s == "ABC" && somme(t, 4) == 10 && u[0] == 10 && u[2] == 12
+    && d == 2.5 && c.f() == 1 && c.f(5) == 5 && l.lit() == 7 && vr.v == 7;"""
+
+
+class CppRelayFormsTest(unittest.TestCase):
+    """C++ (#116) : scalaires par référence ou pointeur réécrits au retour (moodit::Ref,
+    moodit::Tab), hiérarchie reproduite telle quelle (accès, bases virtuelles, `using`)."""
+
+    def test_scalar_targets(self):
+        self.assertEqual(("ref", "int"), supervisor.cpp_scalar_target(["ref", "int"]))
+        self.assertEqual(("ref", "string"), supervisor.cpp_scalar_target(["ref", "string"]))
+        self.assertEqual(("ptr", "double"), supervisor.cpp_scalar_target(["ptr", "double"]))
+        self.assertEqual(("cptr", "int"), supervisor.cpp_scalar_target(["cptr", "int"]))
+        self.assertIsNone(supervisor.cpp_scalar_target(["ptr", "string"]))
+        self.assertIsNone(supervisor.cpp_scalar_target("int"))
+        self.assertIsNone(supervisor.cpp_scalar_target(["ref", ["t", "c:@S@Rect", []]]))
+
+    def test_std_usings_are_scoped_to_the_harness_body(self):
+        inv = json.loads(json.dumps(CPP_INV))
+        inv["usings"] = [["namespace", ["std"]], ["decl", ["std", "vector"]], ["namespace", ["autre"]]]
+        model = cpp_model(inv)
+        self.assertEqual([], model.usings)
+        self.assertEqual("using namespace std;\nusing ::std::vector;\nusing ::Rect;\nusing ::f;\n",
+                         supervisor.cpp_harness_usings(model, "string s; return f(1.0) > 0 && Rect(2).aire(1);"))
+        self.assertEqual("", supervisor.cpp_harness_usings(cpp_model(), "return f(1.0) > 0;"))
+        grader = supervisor.cpp_grader_source(model, "return f(1.0) > 0;", "N")
+        self.assertIn("static int moodit_harnais(void) {\nusing namespace std;\n", grader)
+        self.assertEqual(1, grader.count("using namespace std;"))
+
+    def test_aggregate_fields(self):
+        self.assertTrue(supervisor.cpp_aggregate_field_ok("int"))
+        self.assertFalse(supervisor.cpp_aggregate_field_ok("void"))
+        self.assertTrue(supervisor.cpp_aggregate_field_ok(["cstr"]))
+        self.assertFalse(supervisor.cpp_aggregate_field_ok(["ptr", "int"]))
+
+    def test_stub_parameters_capture_and_write_back(self):
+        model = cpp_model()
+        params = [[["ptr", "int"], False], [["cptr", "int"], False], [["ref", "int"], False],
+                  ["int", False]]
+        decl = supervisor.cpp_params_decl(model, params, 4, [])
+        self.assertEqual("::moodit::Tab<int> a0, ::moodit::Tab<const int> a1, int & a2, int a3",
+                         decl.replace("int &a2", "int & a2"))
+        self.assertEqual(", a0, a1, ::moodit::Ref<int>{&a2}, a3",
+                         supervisor.cpp_args_list(model, params, 4, []))
+        self.assertEqual('moodit_printf("\\n%s|wb|1|%ld|%lld\\n", moodit_id, i, (long long) (v));',
+                         supervisor.CppServer.wb_printf("int", 1, "i", "v"))
+        self.assertIn("%La", supervisor.CppServer.wb_printf("double", 0, "0L", "v"))
+        self.assertIn("%llu", supervisor.CppServer.wb_printf("unsigned int", 0, "0L", "v"))
+
+    def test_inexact_relays_are_cross_checked_only_when_named(self):
+        inv = json.loads(json.dumps(CPP_INV))
+        inv["functions"].append({"name": "sortie", "ret": "void", "params": [[["ptr", "double"], False]],
+                                 "tparams": [], "variadic": False, "ns": [], "defined": True})
+        inv["functions"].append({"name": "max_ref", "ret": ["ref", "int"],
+                                 "params": [[["ref", "int"], False]], "tparams": [],
+                                 "variadic": False, "ns": [], "defined": True})
+        inv["top_names"] += ["sortie", "max_ref"]
+        model = cpp_model(inv)
+        self.assertEqual(["max_ref", "sortie"],
+                         supervisor.cpp_inexact_relays(model, "double d; sortie(&d); return max_ref(x) > 0;"))
+        self.assertEqual([], supervisor.cpp_inexact_relays(model, "return f(1.0) == 1.0;"))
+        self.assertIn("cpp_inexact_relays(model, harness)", runner_source(supervisor.run_c_rpc))
+
+    @unittest.skipUnless(shutil.which("g++") and subprocess.run(
+        [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
+        "g++ ou libclang absent (image C seulement) : couple C++ non exécuté")
+    def test_real_pair_writes_back_and_mirrors_the_hierarchy(self):
+        work = tempfile.mkdtemp()
+        try:
+            src = os.path.join(work, "solution.cpp")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(CPP_RELAY_SRC)
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", src, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            model = supervisor.CppModel(json.loads(inv.stdout))
+            for harness, expected in ((CPP_RELAY_HARNESS, 0), ("int a = 1, b = 2;\necharge(a, b);\n"
+                                                                 "return a == 1;", None),
+                                      ("int a = 1, b = 2;\nechange(a, b);\nreturn a == 1;", 1)):
+                with self.subTest(harness=harness[:30]):
+                    grader = os.path.join(work, "noteur.cpp")
+                    server = os.path.join(work, "serveur.cpp")
+                    with open(grader, "w", encoding="utf-8") as f:
+                        f.write(supervisor.cpp_grader_source(model, harness, "NONCE42"))
+                    with open(server, "w", encoding="utf-8") as f:
+                        f.write(supervisor.cpp_server_source(model, CPP_RELAY_SRC))
+                    built = [subprocess.run(["g++", "-std=c++20", "-O0", name, "-o", name[:-4]],
+                                            capture_output=True, text=True, timeout=300)
+                             for name in (grader, server)]
+                    if expected is None:
+                        # Nom inconnu du code soumis : le noteur ne compile pas (à revoir).
+                        self.assertNotEqual(0, built[0].returncode)
+                        continue
+                    for b in built:
+                        self.assertEqual(0, b.returncode, b.stderr[-1500:])
+                    code, err = go_pump(grader[:-4], server[:-4])
+                    self.assertEqual(expected, code, err[-1500:])
+                    self.assertEqual(expected == 0, "NONCE42" in err, err[-500:])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

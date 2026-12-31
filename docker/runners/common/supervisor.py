@@ -89,11 +89,13 @@ STUDENT_GID = 1300
 STUDENT_UID_RANGE = (1 << 24, (1 << 31) - 2)
 READY_WAIT_S = 30
 COMPILE_TIMEOUT_S = 90
-LIST_TIMEOUT_S = 5              # inventaire javap (Java) : s'ajoute au pire cas, donc borné court
+# Inventaire de l'API (javap, réflexion C#, clang en C/C++ — deux lectures par cas : code soumis
+# puis instanciations du noteur) : s'ajoute au pire cas, donc borné court.
+LIST_TIMEOUT_S = 5
 # Outils C/C++ autour des deux compilations, bornés court eux aussi et budgétés par
 # DockerEvaluator (miroir dans core, ExecutionClient) : la sonde des noms réservés (`gcc
-# -fsyntax-only`, plusieurs sondes au plus dans ce délai TOTAL par cas), `nm` sur le binaire
-# soumis (par cas) et le préprocesseur seul (une fois par job, C_PREPROCESS_TIMEOUT_S).
+# -fsyntax-only`, plusieurs sondes au plus dans ce délai TOTAL par cas) et `nm` sur le binaire
+# soumis (par cas).
 C_PROBE_BUDGET_S = 20
 NM_TIMEOUT_S = 10
 JAVAP_CAP = 2 * 1024 * 1024     # sortie de javap relue en entier jusqu'à 2 Mio (cf. run_java_rpc)
@@ -565,11 +567,6 @@ def demote_student():
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
     resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
     install_student_filter()
-
-
-# Étiquette d'accès C++ en tête de ligne : espace avant le `:` admis (`public :`), jamais un
-# nom qualifié (`public::x`, d'où `(?!:)`). Cf. cpp_object_api.
-CPP_ACCESS_LABEL = re.compile(r"(public|private|protected)\s*:(?!:)")
 
 
 def canary_reserve_seconds(budget_s, timeout_s):
@@ -1046,7 +1043,6 @@ def purge_shared_dirs():
     # En UNE passe (un `rm` par lot, cf. remove_trees) : un `rm` par entrée faisait payer au cas
     # suivant un fork par dossier que le code soumis avait déposé.
     remove_trees(entries)
-
 
 
 def preexec_student_compile():
@@ -1739,10 +1735,10 @@ def run_proc(cmd, cwd, env, timeout_s, out_path, err_path, preexec, stdin_path=N
 def run_aux_proc(*args, **kwargs):
     """run_proc pour un outil AUXILIAIRE dont l'expiration ou la mort ne dit RIEN du cas, et que
     le cas sait déjà traiter : `nm` sur le binaire soumis (expiré : aucun refus, ce n'est qu'un
-    diagnostic) et le préprocesseur seul (expiré : retour au texte brut). run_proc pose
+    diagnostic). run_proc pose
     `expired`/`killed_by_signal` sur l'état DU CAS : sous forte charge, un `nm` expiré rendait
     tout le cas « non concluant » — un canari « fail » perdait sa force de preuve, ce qui
-    pouvait mener à « incoherents », une accusation à tort. Ces deux drapeaux sont donc rendus
+    pouvait mener à « incoherents », une accusation à tort. Ces drapeaux sont donc rendus
     tels qu'avant l'appel ; la perte d'une sortie (`lost`, disque saturé) reste comptée.
 
     Les autres outils du cas gardent run_proc : leur expiration ou leur mort a DÉJÀ un sens
@@ -3414,22 +3410,6 @@ def java_inherited_statics(own_statics, superclasses):
     return result
 
 
-def trailing_defaults(params):
-    """Nombre de paramètres FINAUX à valeur par défaut (`int acc = 0`). FONCTION PURE (testée)."""
-    count = 0
-    for param_group in reversed([p for p in (params or "").split(",") if p.strip()]):
-        if "=" not in param_group:
-            break
-        count += 1
-    return count
-
-
-# Paramètres à valeur par défaut admis par fonction (cf. with_default_arities) : un code réel en
-# porte rarement plus de trois ou quatre. Une fonction donne alors au plus neuf signatures
-# (l'arité complète et huit réduites) ; le TOTAL des paramètres relayés, lui, est borné par
-# MAX_RELAYED_PARAMS, sur l'API finale.
-MAX_DEFAULT_PARAMS = 8
-
 # Paramètres RELAYÉS en tout par l'API finale d'une soumission (cf. check_relayed_params) : le
 # code généré (bouchons du noteur, aiguillage du serveur) écrit au moins une ligne par paramètre.
 # 20 000 et non 100 000 : la compilation du NOTEUR expirée ou tuée est « interrompue », sans
@@ -3499,47 +3479,6 @@ def check_relayed_params(method_list=(), obj_list=(), extra=0, extra_entries=0):
             "(au plus %d), fonctions, méthodes et constructeurs comptés après héritage et "
             "valeurs par défaut. Réduisez le nombre de paramètres, de méthodes héritées ou de "
             "classes dérivées." % (total, MAX_RELAYED_PARAMS))
-
-
-def check_default_count(name, defaults):
-    """Refuse (SubmissionRefused) une signature à plus de MAX_DEFAULT_PARAMS paramètres par
-    défaut. FONCTION PURE (testée)."""
-    if defaults > MAX_DEFAULT_PARAMS:
-        raise SubmissionRefused(
-            "« %s » a %d paramètres à valeur par défaut : la notation en accepte au plus %d "
-            "par fonction, méthode ou constructeur. Réduisez-en le nombre (par exemple avec "
-            "des surcharges)." % (name, defaults, MAX_DEFAULT_PARAMS))
-
-
-def with_default_arities(entries):
-    """[(retour, nom, types, nb de défauts)] → [(retour, nom, types)], avec pour chaque entrée
-    ses arités RÉDUITES (`somme(int, int = 0)` donne aussi `somme(int)`). FONCTION PURE (testée).
-
-    Le bouchon n'avait que l'arité complète : `somme(4)`, `Rect a;` sur `Rect(int l = 1, …)`, ne
-    compilaient pas dans le noteur — 0 sur une réponse juste, message qui accusait le harnais.
-    Le serveur appelle avec moins d'arguments, et la valeur par défaut s'applique chez
-    l'étudiant (aucun texte soumis n'entre dans le noteur). Une arité réduite qui heurterait une
-    déclaration explicite, ou celle d'une autre entrée, n'est pas ajoutée : l'appel serait
-    ambigu pour le compilateur du serveur.
-
-    Au plus MAX_DEFAULT_PARAMS paramètres par défaut par entrée, sinon SubmissionRefused :
-    chaque arité réduite recopie les paramètres qui la précèdent, et N défauts en donnaient
-    ~N²/2 — 4 000 paramètres C++ faisaient un serveur de 609 Mo, construit dans le superviseur
-    avant toute compilation (502 sans verdict). Le contrôle précède toute construction."""
-    for _r, name, _types, defaults in entries:
-        check_default_count(name, defaults)
-    explicit = {(name, tuple(types)) for _r, name, types, _d in entries}
-    produced = collections.Counter(
-        (name, tuple(types[:len(types) - k]))
-        for _r, name, types, d in entries for k in range(1, d + 1))
-    result = []
-    for ret, name, types, defaults in entries:
-        result.append((ret, name, types))
-        for k in range(1, defaults + 1):
-            key = (name, tuple(types[:len(types) - k]))
-            if key not in explicit and produced[key] == 1:
-                result.append((ret, name, list(key[1])))
-    return result
 
 
 def dedupe_signatures(signatures):
@@ -3757,28 +3696,6 @@ def java_stub_file(class_name, method_list, shapes, self_statics=frozenset()):
         src_lines += render(root, 0)
     src_lines.append(java_factory_source(list(by_name.values())))
     return "\n".join(src_lines) + "\n"
-
-
-def java_stub_source(class_name, methods, objects=(), self_ctors=(), self_instance=(),
-                     class_statics=None, self_statics=frozenset()):
-    """Bouchon SANS hiérarchie, à partir de listes de signatures (forme d'avant les formes de
-    java_api_model, gardée pour les appels simples et les tests). FONCTION PURE (testée).
-
-    `objects` : (classe, constructeurs, méthodes) ; un constructeur vide `[]` donne celui par
-    défaut ; `class_statics` ({classe: [statiques]}) donne à chaque classe ses statiques."""
-    class_statics = class_statics or {}
-    shapes = []
-    if self_ctors and self_instance:
-        shapes.append({"name": class_name, "kind": "class", "ctors": list(self_ctors) or [[]],
-                       "methods": list(self_instance), "statics": ()})
-    names = {o[0] for o in objects}
-    for source_name, ctors, instance in objects:
-        shapes.append({"name": source_name, "kind": "class", "ctors": list(ctors) or [[]],
-                       "methods": list(instance), "statics": class_statics.get(source_name, ())})
-    for name, statics in class_statics.items():
-        if name != class_name and name not in names:
-            shapes.append({"name": name, "kind": "shell", "statics": statics})
-    return java_stub_file(class_name, methods, shapes, self_statics)
 
 
 # Types PUBLICS de premier niveau de java.lang, relevés dans le JDK 25.0.5 de l'image
@@ -4496,68 +4413,10 @@ def java_server_source(class_names, stubbed=()):
         "__STUBS__", ", ".join(chr(34) + n + chr(34) for n in stubbed))
 
 
-# ─────────────────────────── Go : bouchon et aiguillage TYPÉS ───────────────────────────
-# Go n'a pas de réflexion utilisable ici : les deux côtés sont générés à partir des signatures
-# lues dans la source de l'étudiant. Le code noté part dans un BINAIRE séparé (le harnais n'est
-# ni compilé avec lui, ni présent dans son système de fichiers).
-
-# Resultat unique : nu (`int`), entre parentheses (`(int)`) ou NOMME (`(r int)`) — les deux
-# dernieres formes etaient ignorees, « Aucune fonction exploitable », 0 sur une reponse juste.
-GO_RESULT = r"(?:\(\s*(?:\w+\s+)?([\w\[\]\*\.]+)\s*\)|([\w\[\]\*\.]+))?"
-GO_FUNC = re.compile(r"^func\s+(\w+)\s*\(([^()]*)\)\s*" + GO_RESULT + r"\s*\{", re.M)
-
-
-def go_funcs(source):
-    """(nom, parametres, retour) des fonctions de premier niveau, retour sans ses parentheses."""
-    return [(ident, params, paren or bare) for ident, params, paren, bare
-            in GO_FUNC.findall(source or "")]
-GO_TYPES = {"int": "int", "int64": "int64", "float64": "float64", "bool": "bool",
-            "string": "string"}
-
-
-# Identifiants PREDECLARES de Go (spécification, « Predeclared identifiers », Go 1.23) : une
-# declaration de paquet du meme nom les masque dans tout le paquet, harnais compris.
-GO_PREDECLARED = frozenset("""
-    any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32
-    int64 rune string uint uint8 uint16 uint32 uint64 uintptr true false iota nil append cap
-    clear close complex copy delete imag len make max min new panic print println real recover
-""".split())
-
-
-def go_reserved_names(names):
-    """Noms de fonctions soumises qui masqueraient un identifiant prédéclaré. PURE (testée)."""
-    return [n for n in dict.fromkeys(names) if n in GO_PREDECLARED]
-
-
-# Paquets importés par les programmes GÉNÉRÉS. En Go, un nom d'import et une déclaration de
-# paquet ne peuvent pas coexister : une `func hex(n int) string` soumise faisait refuser le
-# noteur (qui importe encoding/hex), une `func json…` le serveur — « le harnais ne compile pas »
-# sur une réponse juste. Ces imports passent donc sous un alias `moodit_…`, sauf ceux que le
-# harnais du PROF peut utiliser par leur nom (fmt, math, strings), réservés ci-dessous.
-GO_GRADER_ALIASED = ("bufio", "crypto/rand", "encoding/hex", "encoding/json", "os")
-GO_SERVER_ALIASED = ("bufio", "encoding/hex", "encoding/json", "fmt", "os", "strings")
+# ─────────────────────────── Go : paquets du harnais ───────────────────────────
+# Le harnais Go emploie ces paquets sous leur nom (noteur et programme direct les importent s'il
+# les nomme) ; le reste du chemin Go est plus bas (inventaire go/types, miroirs, moodit_rt).
 GO_HARNESS_PACKAGES = frozenset(("fmt", "math", "strings"))
-
-
-def go_alias_imports(template, packages):
-    """Gabarit Go dont les imports `packages` passent sous l'alias `moodit_<nom>`. PURE (testée).
-
-    Appliquée au GABARIT seul, avant l'insertion du harnais : le code du prof n'est jamais
-    réécrit."""
-    for path in packages:
-        name = path.rsplit("/", 1)[-1]
-        alias = "moodit_" + name
-        line = '    "%s"\n' % path
-        if line not in template:
-            raise ValueError("import absent du gabarit : " + path)
-        template = template.replace(line, '    %s "%s"\n' % (alias, path))
-        template = re.sub(r"(?<![\w.])%s\." % re.escape(name), alias + ".", template)
-    return template
-
-
-def go_harness_package_names(names):
-    """Noms soumis qui masqueraient un paquet que le harnais du prof utilise. PURE (testée)."""
-    return [n for n in dict.fromkeys(names) if n in GO_HARNESS_PACKAGES]
 
 
 def harness_mentions(harness_code, name):
@@ -4580,318 +4439,6 @@ def harness_mentions(harness_code, name):
 def _harness_words(harness_code):
     """Mots du CODE du harnais (commentaires et littéraux blanchis), pour harness_mentions."""
     return frozenset(re.findall(r"\w+", blank_code(harness_code, backticks=True)))
-
-
-# Identifiants prédéclarés dont le SERVEUR généré (compilé dans le paquet de l'étudiant) se
-# sert : une déclaration soumise du même nom l'empêcherait de compiler, harnais ou pas.
-GO_SERVER_PREDECLARED = frozenset("""
-    append bool false float64 int int64 len nil panic recover string true
-""".split())
-
-
-def go_hidden_names(names, harness_code):
-    """Noms soumis qui masquent un identifiant prédéclaré ou un paquet du harnais.
-    FONCTION PURE (testée). Rend (réservés à refuser, paquets à refuser, noms à omettre).
-
-    Refusé : le nom que le HARNAIS emploie (il ne pourrait plus désigner l'intégré) ou dont le
-    serveur généré a besoin. Omis du noteur, sans refus : le nom que le harnais n'emploie pas —
-    son bouchon ne servirait à rien et masquerait l'intégré dans le code généré du noteur."""
-    reserved = go_reserved_names(names)
-    packages = go_harness_package_names(names)
-    refused = [n for n in reserved
-               if n in GO_SERVER_PREDECLARED or harness_mentions(harness_code, n)]
-    refused_packages = [n for n in packages if harness_mentions(harness_code, n)]
-    hidden = [n for n in reserved + packages if n not in refused + refused_packages]
-    return refused, refused_packages, hidden
-
-
-GO_PACKAGE_DECL = re.compile(r"^(?:func|type|var|const)\s+(\w+)", re.M)
-GO_GROUP_OPEN = re.compile(r"^(?:var|const|type)\s*\(\s*\n", re.M)
-GO_GROUP_CLOSE = re.compile(r"^\)", re.M)
-GO_TYPE_GROUP_OPEN = re.compile(r"^type\s*\(\s*\n", re.M)
-# Spécification de type DANS un groupe `type (` : indentée (gofmt), sans le mot-clé `type`.
-# Ancré sur `^` (re.M) : sans ancre, `[ \t]*` repartait de chaque blanc d'une ligne
-# (quadratique pour qui le parcourt avec finditer, cf. test_source_analysis_is_linear).
-GO_GROUPED_TYPE_SPEC = re.compile(r"^[ \t]*([A-Za-z_]\w*[ \t]+(?:struct|interface)\b.*)", re.M)
-
-
-def go_type_view(source):
-    """Source où chaque structure d'un groupe `type ( … )` est AUSSI écrite au premier niveau.
-
-    FONCTION PURE (testée). `type ( Rect struct {…} )` est la forme que gofmt garde quand on
-    groupe ses types : GO_STRUCT et GO_STRUCT_BODY, ancrés sur `^type`, ne la voyaient pas, et
-    `Rect{L: 3, H: 4}.Aire()` était « undefined: Rect » dans le harnais (revue #246). Les
-    spécifications du groupe sont recopiées à la suite de la source avec leur mot-clé : seules
-    celles de profondeur 0 (un champ `pos struct {…}` d'une structure du groupe n'est pas un
-    type). Une passe par ligne, sans motif imbriqué : coût linéaire. Ne sert qu'à LIRE l'API ;
-    la source compilée reste celle de l'étudiant."""
-    src_text = source or ""
-    extra = []
-    for body in go_group_bodies(src_text, GO_TYPE_GROUP_OPEN):
-        depth = 0
-        for line in body.splitlines():
-            spec = GO_GROUPED_TYPE_SPEC.fullmatch(line) if depth == 0 else None
-            extra.append("type " + spec.group(1) if spec else line)
-            depth = max(0, depth + line.count("{") - line.count("}"))
-    if not extra:
-        return src_text
-    return src_text + "\n" + "\n".join(extra) + "\n"
-
-
-def go_group_bodies(source, opener=GO_GROUP_OPEN):
-    """Corps des déclarations groupées (`var (` … `)` en début de ligne). PURE (testée).
-
-    `opener` restreint au besoin le mot-clé (GO_TYPE_GROUP_OPEN : groupes `type (` seuls).
-
-    En DEUX recherches enchaînées, pas en un seul motif `ouverture(.*?)^\\)` : celui-ci
-    repartait de chaque ouverture jusqu'à la fin du texte quand aucune `)` ne la fermait —
-    100 Ko de `var (` prenaient 12 s par cas, hors de tout délai. Ici, la première ouverture
-    sans fermeture arrête tout : aucune des suivantes ne peut se fermer non plus."""
-    src_text = source or ""
-    bodies = []
-    position = 0
-    while True:
-        opened = opener.search(src_text, position)
-        if not opened:
-            break
-        closed = GO_GROUP_CLOSE.search(src_text, opened.end())
-        if not closed:
-            break
-        bodies.append(src_text[opened.end():closed.start()])
-        position = closed.end()
-    return bodies
-
-
-def go_package_names(source):
-    """TOUS les noms déclarés au niveau du paquet par le code soumis. FONCTION PURE (testée).
-
-    Fonctions de toute signature, types, variables et constantes, formes groupées comprises
-    (`var ( a = 1 ; b, c int )`). Une méthode (`func (r T) f()`) n'est pas un nom de paquet.
-
-    Dans un groupe, seules les lignes qui COMMENCENT à la profondeur 0 du groupe déclarent : la
-    suite d'un littéral (`premiers = []bool{` puis `false, true,`), d'un appel sur plusieurs
-    lignes ou le champ d'une structure groupée était lue comme un nom de paquet — `false`,
-    `len`, pris pour des noms masquant ceux du serveur, envoyaient une réponse juste en
-    relecture avec un faux message. Source attendue blanchie (blank_code) : les parenthèses
-    des chaînes ne comptent pas. Linéaire."""
-    names = list(GO_PACKAGE_DECL.findall(source or ""))
-    for body in go_group_bodies(source):
-        depth = 0
-        continued = False
-        for line in body.splitlines():
-            # Ligne qui SUIT un opérateur binaire, une virgule ou un point : Go n'insère pas de
-            # point-virgule après eux, c'est la suite de l'expression (`ratio = a /` puis
-            # `float64(4)`), pas une déclaration.
-            if depth <= 0 and not continued:
-                hit = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)", line)
-                if hit:
-                    names += [n.strip() for n in hit.group(1).split(",")]
-            for ch in line:
-                if ch in "({[":
-                    depth += 1
-                elif ch in ")}]":
-                    depth -= 1
-            tail = line.rstrip()
-            if tail:
-                continued = tail[-1] in "+-*/%&|^<>=!,."
-    return list(dict.fromkeys(names))
-
-
-def go_server_hidden(source):
-    """Noms de paquet soumis qui masquent un identifiant dont le SERVEUR généré a besoin.
-
-    FONCTION PURE (testée). Le serveur est compilé dans le paquet de l'étudiant : une
-    `var string = …`, une `const true = …` ou une `func int(xs []int) int` (signature non
-    transportable, donc absente des bouchons) l'empêchait de compiler — « Échec de compilation »
-    dans un fichier que l'étudiant n'a pas écrit."""
-    return [n for n in go_package_names(source) if n in GO_SERVER_PREDECLARED]
-
-
-def go_without_hidden(methods, obj_list, hidden):
-    """API du NOTEUR sans les noms à omettre (cf. go_hidden_names). FONCTION PURE (testée)."""
-    hidden = set(hidden)
-    kept_methods = [m for m in methods if m[1] not in hidden]
-    kept_objects = [(typ, [c for c in ctors if c[0] not in hidden], method_list)
-                    for typ, ctors, method_list in obj_list if typ not in hidden]
-    return kept_methods, kept_objects
-
-
-def go_signatures(source):
-    """Fonctions de premier niveau du code étudiant → [(retour, nom, [types])].
-
-    FONCTION PURE (testée). On accepte `func f(a int, b int) int` et la forme groupée
-    `func f(a, b int) int`. `main` est écartée, ainsi que toute signature dont un type n'est pas
-    marshalable : le harnais qui l'appellerait ne compilerait pas — message au prof, jamais un
-    faux verdict."""
-    hits = []
-    for ident, params, ret in go_funcs(source):
-        if ident == "main" or (ret or "") not in GO_TYPES:
-            continue
-        types = []
-        valid = True
-        for param_group in [p.strip() for p in params.split(",") if p.strip()]:
-            pieces = param_group.split()
-            if len(pieces) == 2:
-                types.append(pieces[1])
-            elif len(pieces) == 1:
-                types.append(None)          # type porté par le groupe suivant (a, b int)
-            else:
-                valid = False
-        # Propagation à rebours des types groupés : (a, b int) → [int, int]
-        last_item = None
-        for i in range(len(types) - 1, -1, -1):
-            if types[i] is None:
-                types[i] = last_item
-            else:
-                last_item = types[i]
-        if not valid or any(t not in GO_TYPES for t in types):
-            continue
-        hits.append((ret, ident, types))
-    return hits
-
-
-GO_STRUCT = re.compile(r"^type\s+(\w+)\s+struct\b", re.M)
-GO_METHOD = re.compile(
-    r"^func\s+\(\s*(?:\w+\s+)?(\*?)(\w+)\s*\)\s*(\w+)\s*\(([^()]*)\)\s*" + GO_RESULT + r"\s*\{", re.M)
-
-
-def go_methods(source):
-    """(etoile, recepteur, nom, parametres, retour) des methodes, retour sans parentheses."""
-    return [(star, receiver, ident, params, paren or bare) for star, receiver, ident, params, paren, bare
-            in GO_METHOD.findall(source or "")]
-
-
-def go_object_api(source):
-    """API OBJET Go → [(type, [(nom de constructeur, [types])], [(retour, méthode, [types])])].
-
-    FONCTION PURE (testée). Go n'a pas de constructeur, et DEUX formes sont proxifiées, parce que
-    les deux sont l'idiome : la fonction qui renvoie la structure (`NewRectangle(3, 4)`), et le
-    littéral à champs nommés (`Rectangle{largeur: 3, hauteur: 4}`), pris en charge par capture de
-    champs (cf. go_object_stub). Un type sans méthode marshalable n'est pas proxifié : le harnais
-    qui l'appelle ne compilera pas — message au prof, jamais un faux verdict."""
-    field_list = go_capture_fields(source)
-    structs = set(GO_STRUCT.findall(go_type_view(source)))
-    if not structs:
-        return []
-    by_type = {s: ([], []) for s in structs}
-    for ident, params, ret in go_funcs(source):
-        # `func NewRectangle(…) *Rectangle` est la forme la plus répandue : sans retirer l'étoile,
-        # ce constructeur n'était pas reconnu et la question n'était pas proxifiée.
-        if (ret or "").lstrip("*") not in structs or ident == "main":
-            continue
-        types = _go_param_types(params)
-        if types is not None:
-            target_file = (ret or "").lstrip("*")
-            by_type[target_file][0].append((ident, types, (ret or "").startswith("*")))
-    for _, receiver, ident, params, ret in go_methods(source):
-        if receiver not in structs:
-            continue
-        if (ret or "") not in GO_TYPES:
-            continue
-        types = _go_param_types(params)
-        if types is not None:
-            by_type[receiver][1].append((ret, ident, types))
-    # Méthodes PROMUES par composition (`type Carre struct { Rectangle }`) : l'héritage de Go.
-    # `NewCarre(3).Aire()` compile chez l'étudiant, mais le bouchon ne portait pas `Aire` — 0
-    # sur une réponse juste. Une méthode du type lui-même masque toute méthode promue du même
-    # nom (règle de Go), quels que soient ses paramètres.
-    parents = {t: [e for e in embedded if e in structs]
-               for t, embedded in go_embedded_types(source).items()}
-    # TOUTES les méthodes déclarées masquent, transportables ou non : une `Aire() float32` de
-    # `Carre` masque l'`Aire() int` promue de `Rectangle`, que le serveur n'appellerait jamais.
-    # En-tête SEUL (GO_METHOD_HEAD), quels que soient paramètres et résultats : `Aire() (int,
-    # error)` ou `Aire(f func(int) int) int`, que go_methods ne lit pas, masquent aussi. Un
-    # CHAMP nommé masque de même (`Aire int`).
-    hiding = {t: {m[1] for m in by_type[t][1]} for t in by_type}
-    for receiver, ident in GO_METHOD_HEAD.findall(blank_code(source, backticks=True)):
-        if receiver in structs:
-            hiding[receiver].add(ident)
-    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
-        if typ in hiding:
-            # go_field_lines : découpe aussi sur `;` (`X int; Aire int` sur une ligne).
-            for field_line in go_field_lines(body):
-                named = re.match(r"\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+\S", field_line)
-                if named:
-                    hiding[typ].update(re.findall(r"\w+", named.group(1)))
-    merged = inherit_instance_methods(by_type, parents, hiding)
-    # Ambiguïté comptée sur TOUS les types embarqués, interfaces et types nommés non structures
-    # compris (jamais relayés, mais leurs méthodes promues rendent le sélecteur ambigu : le
-    # serveur ne compilait plus, même quand le harnais n'emploie pas ce nom).
-    embedded_all = {t: list(e) for t, e in go_embedded_types(source).items() if t in structs}
-    names = {t: set(n) for t, n in hiding.items()}
-    view = go_type_view(source)
-    # Interface qui EMBARQUE une interface (`type Former interface { Puissant }`) : en Go, ses
-    # méthodes font partie de celles de l'interface, à la MÊME profondeur (pas un niveau de
-    # plus) — ensemble aplati, en au plus MAX_ANCESTORS passes (coût borné ; au-delà, un
-    # sélecteur ambigu non vu ne coûte qu'une relecture).
-    interfaces = {typ: (set(re.findall(r"^\s*(\w+)\s*\(", body, re.M)),
-                        re.findall(r"^\s*([A-Za-z_]\w*)\s*$", body, re.M))
-                  for typ, body in GO_INTERFACE_BODY.findall(view)}
-    for _ in range(min(len(interfaces), MAX_ANCESTORS)):
-        grew = False
-        for typ, (own, inner) in interfaces.items():
-            before = len(own)
-            for other in inner:
-                own |= interfaces.get(other, (set(), ()))[0]
-            grew = grew or len(own) != before
-        if not grew:
-            break
-    for typ, (own, _) in interfaces.items():
-        names.setdefault(typ, set()).update(own)
-    for _, receiver, ident, _, _ in go_methods(source):
-        if receiver not in structs:
-            names.setdefault(receiver, set()).add(ident)
-    ambiguous = go_ambiguous_promotions(names, embedded_all)
-    for t in by_type:
-        by_type[t][1][:] = [m for m in merged[t] if m[1] not in ambiguous.get(t, ())]
-    result = [(t, c, m) for t, (c, m) in sorted(by_type.items()) if m and (c or t in field_list)]
-    check_field_copies(result, field_list)
-    return result
-
-
-def go_ambiguous_promotions(own_names, parents):
-    """Méthodes AMBIGUËS de chaque type Go : promues à la même profondeur, la plus faible, par
-    plus d'un champ embarqué (`type Voiture struct { Moteur; Roues }`, les deux avec
-    `Puissance()`). FONCTION PURE (testée). → type → noms.
-
-    Go accepte un tel type et ne refuse le sélecteur qu'à l'usage : le code soumis compile, mais
-    le serveur généré, qui relaie chaque méthode (`(*Voiture).Puissance()`), ne compilait pas
-    (« ambiguous selector ») — une composition juste partait en relecture même quand le harnais
-    n'emploie pas ce nom. Ces noms ne sont pas relayés : le harnais qui les emploierait ne
-    compilerait pas non plus chez le prof.
-
-    `own_names` : type → noms de ses méthodes déclarées ; `parents` : type → types embarqués du
-    code soumis. Parcours par niveaux, un chemin compté par champ embarqué (deux chemins vers le
-    même type sont deux champs, donc ambigus), plafonné à 2 : linéaire en ancêtres × méthodes,
-    déjà bornés par inherit_instance_methods appelé avant."""
-    result = {}
-    for name in own_names:
-        decided = set(own_names.get(name, ()))
-        ambiguous = set()
-        seen = {name}
-        level = {}
-        for embedded in parents.get(name, []):
-            level[embedded] = min(2, level.get(embedded, 0) + 1)
-        while level:
-            counts = {}
-            for kind, paths in level.items():
-                for method in own_names.get(kind, ()):
-                    if method not in decided:
-                        counts[method] = min(2, counts.get(method, 0) + paths)
-            for method, count in counts.items():
-                decided.add(method)
-                if count > 1:
-                    ambiguous.add(method)
-            seen |= set(level)
-            following = {}
-            for kind, paths in level.items():
-                for embedded in parents.get(kind, []):
-                    if embedded not in seen:
-                        following[embedded] = min(2, following.get(embedded, 0) + paths)
-            level = following
-        if ambiguous:
-            result[name] = ambiguous
-    return result
 
 
 # Copies de champs admises dans le code généré (cf. check_field_copies) : une structure réelle
@@ -4927,372 +4474,6 @@ def check_field_copies(obj_list, field_list):
             % (total, MAX_FIELD_COPIES, worst_copies, worst))
 
 
-def go_embedded_types(source):
-    """Types EMBARQUÉS de chaque structure (champ anonyme `T` ou `*T`, étiquette admise).
-    FONCTION PURE (testée)."""
-    found = {}
-    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
-        # go_field_lines : découpe aussi sur `;` (`struct { Rectangle; nom string }`).
-        for src_line in go_field_lines(body):
-            bare_line = src_line.split("//")[0].strip()
-            field = re.fullmatch(r"\*?([A-Za-z_]\w*)(?:\s+`[^`]*`)?", bare_line)
-            if field:
-                found.setdefault(typ, {})[field.group(1)] = None
-    # Une fois chacun, dans l'ordre : 19 000 lignes `B` dans une structure, embarquée par 3 000
-    # types, faisaient parcourir 57 millions de parents (3,5 s par cas). Go refuse de toute façon
-    # le même type embarqué deux fois.
-    return {typ: list(names) for typ, names in found.items()}
-
-
-def _go_param_types(params):
-    """Types des paramètres d'une signature Go, ou None si l'un n'est pas marshalable. PURE."""
-    types = []
-    for param_group in [p.strip() for p in params.split(",") if p.strip()]:
-        pieces = param_group.split()
-        if len(pieces) == 2:
-            types.append(pieces[1])
-        elif len(pieces) == 1:
-            types.append(None)
-        else:
-            return None
-    last_item = None
-    for i in range(len(types) - 1, -1, -1):
-        if types[i] is None:
-            types[i] = last_item
-        else:
-            last_item = types[i]
-    return types if all(t in GO_TYPES for t in types) else None
-
-
-GO_RPC_RUNTIME = '''
-type mooditReq struct {
-    Op     string        `json:"op"`
-    Id     string        `json:"id"`
-    Name   string        `json:"name"`
-    Handle int           `json:"handle"`
-    Args   []interface{} `json:"args"`
-}
-
-type mooditRep struct {
-    Ok    bool        `json:"ok"`
-    Id    string      `json:"id"`
-    Value interface{} `json:"value"`
-    Error string      `json:"error"`
-}
-
-// Chaîne en HEXADÉCIMAL dans le JSON (« H » + octets), comme sur le fil des autres langages :
-// encoding/json remplace tout octet UTF-8 INVALIDE par U+FFFD, et un exercice sur
-// utf8.ValidString("\\xff") recevait "\\uFFFD" — réponse juste notée fausse. Les deux
-// programmes importent encoding/hex sous l'alias moodit_hex (go_alias_imports).
-func mooditVersFil(v interface{}) interface{} {
-    switch x := v.(type) {
-    case string:
-        return mooditHexe(x)
-    case []interface{}:
-        // Sans `make` ni `byte` : le serveur partage le paquet du code soumis, et n'emploie
-        // que les identifiants prédéclarés de GO_SERVER_PREDECLARED.
-        out := []interface{}{}
-        for _, e := range x {
-            out = append(out, mooditVersFil(e))
-        }
-        return out
-    }
-    return v
-}
-
-func mooditTexte(v interface{}) string {
-    s := v.(string)
-    if len(s) > 0 && s[0] == 'H' {
-        if b, err := moodit_hex.DecodeString(s[1:]); err == nil {
-            return string(b)
-        }
-    }
-    panic("moodit: chaîne illisible")
-}
-'''
-
-
-GO_CONV = {"int": "int(mooditEntier(%s))", "int64": "mooditEntier(%s)",
-           "float64": "mooditNombre(%s)", "bool": "%s.(bool)", "string": "mooditTexte(%s)"}
-
-
-# Corps en `[^{}]*` et non `[^}]*` : sans accolade fermante, le motif courait de CHAQUE
-# `type X struct{` jusqu'au bout de la source (temps quadratique). Le resultat est le meme : un
-# corps qui contient `{` (champ `struct{...}` anonyme) etait deja ecarte par go_struct_fields.
-GO_STRUCT_BODY = re.compile(r"^type\s+(\w+)\s+struct\s*\{([^{}]*)\}", re.M | re.S)
-GO_METHOD_HEAD = re.compile(r"^func\s*\(\s*(?:\w+\s+)?\*?\s*(\w+)\s*\)\s*(\w+)\s*\(", re.M)
-GO_INTERFACE_BODY = re.compile(r"^type\s+(\w+)\s+interface\s*\{([^{}]*)\}", re.M | re.S)
-
-
-# Ligne de champ NOMMÉ : `a int`, `a, b int`, `histo []int`, `ch chan int`. Le type est tout
-# le reste de la ligne (étiquettes et commentaires déjà effacés par blank_code) : découper sur
-# les blancs faisait de `ch chan int` deux champs `ch int` et `chan int`.
-GO_FIELD_LINE = re.compile(r"([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(\S.*)")
-
-
-def go_field_lines(body):
-    """Déclarations de champ d'un corps de structure, une par élément. FONCTION PURE (testée).
-
-    Une ligne peut en porter plusieurs, séparées par `;` (`X int; Y int`, ou `n int;` par
-    habitude du C ou de Java : du Go légal que gofmt n'a pas forcément réécrit). Lues ligne
-    à ligne, `X` prenait le type `int; Y int` — non transportable — et `Y` disparaissait :
-    réponse juste notée 0 ou refusée (revue #246). Le corps vient de la source BLANCHIE : un
-    `;` restant ne peut être qu'un séparateur."""
-    for src_line in body.splitlines():
-        for part in src_line.split("//")[0].split(";"):
-            part = part.strip()
-            if part:
-                yield part
-
-
-def go_struct_layout(source):
-    """Champs des structures du code étudiant → {type: ([(champ, type)], [champs omis])}.
-
-    FONCTION PURE (testée). Le premier membre liste les champs TRANSPORTABLES (types de
-    GO_TYPES), le second les champs nommés d'un autre type (`histo []int`, `m map[string]int`).
-    Une structure à champ EMBARQUÉ (`Rectangle`, `*Rectangle`) ou à ligne illisible est
-    écartée : ses champs et méthodes promus ne se miroitent pas."""
-    layout = {}
-    for typ, body in GO_STRUCT_BODY.findall(go_type_view(source)):
-        entries, omitted = [], []
-        for bare_line in go_field_lines(body):
-            # Seul chemin ou du texte etudiant LIBRE entrait dans la source du NOTEUR :
-            # contraint a des identifiants stricts, tout le reste ecarte la structure.
-            field = GO_FIELD_LINE.fullmatch(bare_line)
-            if not field:
-                entries = None
-                break
-            names = [n.strip() for n in field.group(1).split(",")]
-            if field.group(2) in GO_TYPES:
-                entries += [(n, field.group(2)) for n in names]
-            else:
-                omitted += names
-        # Une structure SANS CHAMP (`type Calculatrice struct{}`) est capturable aussi : son
-        # littéral `Calculatrice{}` est la seule façon de la construire, et l'écarter rendait
-        # la question impossible à noter (« Aucune fonction exploitable »).
-        if entries is not None:
-            layout[typ] = (entries, omitted)
-    return layout
-
-
-def go_struct_fields(source):
-    """Champs des structures aux champs TOUS transportables → {type: [(champ, type)]}. PURE.
-
-    Sert à proxifier l'IDIOME Go : `Rectangle{largeur: 3, hauteur: 4}`. Il n'y a pas de
-    constructeur dans ce langage, donc exiger une fonction-constructeur écarterait la façon
-    normale d'écrire — et c'est celle que les profs emploient. Les structures à champ non
-    transportable sont décidées par go_capture_fields."""
-    return {typ: fields for typ, (fields, omitted) in go_struct_layout(source).items()
-            if not omitted}
-
-
-def go_pointer_methods(source):
-    """Méthodes à RÉCEPTEUR POINTEUR → {(type, méthode)}. FONCTION PURE (testée).
-
-    Une telle méthode peut modifier l'objet. La capture de champs reconstruit l'objet chez
-    l'étudiant à chaque appel : le bouchon d'une méthode à récepteur pointeur RELIT donc les
-    champs après l'appel et les recopie dans l'objet du harnais (cf. go_object_stub), sans quoi
-    la modification serait perdue EN SILENCE."""
-    return {(receiver, ident)
-            for star, receiver, ident, _, _ in go_methods(source) if star}
-
-
-def go_merged_capture_fields(api_source, student_source):
-    """Champs capturables : ceux du CODE SOUMIS d'abord (un champ ajouté par l'étudiant survit
-    entre deux appels), ceux de l'API pour un type qu'il ne déclare pas en structure (alias).
-    FONCTION PURE (testée)."""
-    if api_source == student_source:
-        return dict(go_capture_fields(student_source))
-    # Repli sur l'API SEULEMENT pour un type que le code soumis ne déclare pas en structure : un
-    # type qu'il déclare mais que go_capture_fields écarte (champ non transportable + récepteur
-    # pointeur) gardait sinon la capture de l'énoncé, et l'objet perdait ses champs à chaque appel.
-    # GO_STRUCT (l'en-tête seul) et non GO_STRUCT_BODY : un corps qui contient `{`
-    # (`vus map[int]struct{}`) échappait au second, et la capture de l'énoncé revenait.
-    # Corps ILLISIBLE seulement si la capture serait fausse (récepteur pointeur ou constructeur
-    # relayé, mêmes critères que go_capture_fields) : à récepteurs valeur, la capture de
-    # l'énoncé reste exacte, le champ omis à zéro comme dans le littéral du harnais.
-    view = go_type_view(student_source)
-    readable = {typ for typ, _ in GO_STRUCT_BODY.findall(view)}
-    pointer_types = {receiver for receiver, _ in go_pointer_methods(student_source)}
-    ctor_types = {(ret or "").lstrip("*") for ident, params, ret in go_funcs(student_source)
-                  if ident != "main" and _go_param_types(params) is not None}
-    student_structs = {typ for typ in GO_STRUCT.findall(view)
-                       if typ in readable or typ in pointer_types or typ in ctor_types}
-    merged = {typ: fields for typ, fields in go_capture_fields(api_source).items()
-              if typ not in student_structs}
-    merged.update(go_capture_fields(student_source))
-    return merged
-
-
-def go_capture_fields(source):
-    """Champs CAPTURABLES → {type: [(champ, type)]}. FONCTION PURE (testée).
-
-    Décision prise ICI et nulle part ailleurs : bouchon, aiguillage et lecture d'API doivent
-    s'accorder, sinon un type est miroité d'un côté et traité par poignée de l'autre.
-
-    Un récepteur pointeur n'écarte PLUS la capture : c'est l'étudiant qui choisit son récepteur,
-    et `func (r *Rectangle) aire() int` — réponse juste à un harnais qui construit par littéral —
-    était notée 0 (« Aucune fonction exploitable »). La modification éventuelle de l'objet est
-    reportée par relecture des champs (go_pointer_methods).
-
-    Structure à champ NON TRANSPORTABLE (`histo []int`, revue #246) : elle était écartée tout
-    entière, et `Rect{L: 3, H: 4}.Aire()` était « undefined: Rect » dans le harnais. Un littéral
-    à champs nommés reste valide en Go sans ce champ : seuls les champs transportables sont
-    miroités, et l'objet construit chez l'étudiant a le champ omis à sa valeur ZÉRO — exactement
-    ce que donne le littéral du harnais, qui ne peut pas le nommer (le bouchon ne le porte pas :
-    « unknown field » à la compilation du harnais, jamais un verdict). Admis SEULEMENT quand
-    cette équivalence est exacte :
-    - aucune méthode à récepteur POINTEUR : l'objet étant reconstruit à chaque appel, ce
-      qu'elle écrirait dans le champ omis serait perdu en silence (la relecture ne porte que
-      les champs transportables) — une réponse juste notée fausse ;
-    - aucune fonction-constructeur relayée : elle peut initialiser le champ omis
-      (`make(map…)`), et la capture relirait le résultat sans lui. Ce type reste à POIGNÉE,
-      comme avant (l'objet vit chez l'étudiant, champ omis compris).
-    Une méthode à récepteur valeur ne voit qu'une copie : sur un champ omis à zéro (nil pour
-    une tranche, une table, un pointeur), elle ne peut rien changer que le harnais verrait."""
-    layout = go_struct_layout(source)
-    if not any(omitted for _, omitted in layout.values()):
-        return {typ: fields for typ, (fields, _) in layout.items()}
-    pointer_types = {receiver for receiver, _ in go_pointer_methods(source)}
-    ctor_types = {(ret or "").lstrip("*") for ident, params, ret in go_funcs(source)
-                  if ident != "main" and _go_param_types(params) is not None}
-    return {typ: fields for typ, (fields, omitted) in layout.items()
-            if not omitted or (typ not in pointer_types and typ not in ctor_types)}
-
-
-def check_go_uncapturable_types(source, harness):
-    """Refuse (SubmissionRefused) un cas dont le harnais nomme un type que la notation ne peut
-    pas proxifier : champ NON transportable ET méthode à récepteur pointeur, sans
-    fonction-constructeur relayée. FONCTION PURE (testée).
-
-    Idiome « pile » (revue #246) : `type Pile struct { elems []int }`, `func (p *Pile)
-    Empiler(x int)`, harnais `p := Pile{}; p.Empiler(3)`. La capture est exclue (cf.
-    go_capture_fields : l'objet reconstruit à chaque appel perdrait en silence ce que la méthode
-    écrit dans `elems`), et sans constructeur il n'y a pas de poignée : le cas sortait « Aucune
-    fonction exploitable » ou « Le harnais ne compile pas », 0 sur une réponse juste sans dire
-    pourquoi. Une poignée créée au premier appel partagerait l'objet entre deux copies de la
-    valeur (`q := p`), ce que Go ne fait pas : refus explicite plutôt qu'un verdict faux.
-    `source` est la source BLANCHIE ; le harnais est blanchi ici (un nom en commentaire ou en
-    chaîne ne compte pas)."""
-    layout = go_struct_layout(source)
-    # Structure au corps ILLISIBLE (champ `vus map[int]struct{}`, `stats struct{ n int }`) :
-    # absente de layout, donc jamais capturée — traitée comme un champ non transportable.
-    view = go_type_view(source)
-    for typ in GO_STRUCT.findall(view):
-        if typ not in layout and typ not in dict(GO_STRUCT_BODY.findall(view)):
-            layout[typ] = ([], ["(corps de structure non lisible)"])
-    if not any(omitted for _, omitted in layout.values()):
-        return
-    code = blank_code(harness or "", backticks=True)
-    captured = go_capture_fields(source)
-    handled = {typ for typ, _, _ in go_object_api(source)}
-    pointer_types = {receiver for receiver, _ in go_pointer_methods(source)}
-    bodies = dict(GO_STRUCT_BODY.findall(go_type_view(source)))
-    for typ, (_, omitted) in layout.items():
-        if (not omitted or typ in captured or typ in handled or typ not in pointer_types
-                or not re.search(r"\b%s\b" % re.escape(typ), code)):
-            continue
-        described = []
-        for bare_line in go_field_lines(bodies.get(typ, "")):
-            field = GO_FIELD_LINE.fullmatch(bare_line)
-            if field and field.group(2) not in GO_TYPES:
-                described.append("`%s %s`" % (field.group(1), field.group(2)))
-        raise SubmissionRefused(
-            "Type non notable : `%s` a un champ non transportable (%s) et des méthodes à "
-            "récepteur pointeur. La notation reconstruit l'objet à chaque appel et perdrait ce "
-            "que ces méthodes écrivent dans ce champ. Ajoutez un constructeur `func New%s() "
-            "*%s` et écrivez le harnais avec lui (`p := New%s()`)."
-            % (typ, ", ".join(described) or ", ".join("`%s`" % n for n in omitted),
-               typ, typ, typ))
-
-
-def go_object_stub(obj_list, field_list=None, pointer_methods=None):
-    """Bouchons OBJET Go : littéral à champs capturés ou poignée, et méthodes relayées.
-
-    `pointer_methods` ({(type, méthode)}, cf. go_pointer_methods) : en capture de champs, ces
-    méthodes gardent leur récepteur POINTEUR et recopient dans l'objet du harnais les champs
-    relus chez l'étudiant après l'appel.
-
-    FONCTION PURE (testée). Pour un type CAPTURÉ (`field_list`, décidé par go_capture_fields),
-    le bouchon MIROITE ses champs transportables : le harnais écrit son littéral habituel, et la
-    méthode construit l'objet CHEZ l'étudiant au moment de l'appel. C'est le cas d'une structure
-    aux champs tous transportables, mais aussi d'une structure à champ NON transportable
-    (`histo []int`) sans récepteur pointeur ni constructeur relayé : elle est miroitée SANS ce
-    champ, laissé à sa valeur zéro chez l'étudiant (revue #246 ; cf. go_capture_fields). Une
-    fonction-constructeur reste proxifiée dans ce mode — elle s'exécute chez l'étudiant et le
-    bouchon RELIT les champs du résultat, ce qui garde la valeur simple et autorise aussi bien
-    `NewRectangle(3, 4)` que le littéral. Sinon : poignée du constructeur."""
-    field_list = field_list or {}
-    pointer_methods = pointer_methods or frozenset()
-    pieces = []
-    for typ, ctors, method_list in obj_list:
-        if typ in field_list:
-            pieces.append("type %s struct {\n%s\n}"
-                            % (typ, "\n".join("    %s %s" % (n, t) for n, t in field_list[typ])))
-            for ident, types, pointer in ctors:
-                params = ", ".join("a%d %s" % (i, t) for i, t in enumerate(types))
-                args = ", ".join("a%d" % i for i in range(len(types)))
-                reads = ", ".join(
-                    "%s: %s" % (n, GO_CONV[t] % ("mooditIndex(champs, %d)" % i))
-                    for i, (n, t) in enumerate(field_list[typ]))
-                # Le constructeur garde SA signature ici aussi : la branche à poignée le faisait
-                # déjà, pas celle-ci, et un harnais qui rangeait le résultat dans un *T (ou le
-                # comparait à nil) ne compilait que d'un côté.
-                # Sans champ, rien à relire : une variable `champs` inutilisée ferait refuser
-                # le noteur par le compilateur Go.
-                pieces.append('''func %s(%s) %s%s {
-    %s mooditChamps("%s", []interface{}{%s})
-    return %s%s{%s}
-}''' % (ident, params, "*" if pointer else "", typ,
-        "champs :=" if field_list[typ] else "_ =", ident, args,
-        "&" if pointer else "", typ, reads))
-            vals = ", ".join("o.%s" % n for n, _ in field_list[typ])
-            for ret, ident, types in method_list:
-                params = ", ".join("a%d %s" % (i, t) for i, t in enumerate(types))
-                args = ", ".join("a%d" % i for i in range(len(types)))
-                pointer = (typ, ident) in pointer_methods
-                if pointer and field_list[typ]:
-                    # Récepteur POINTEUR : la méthode peut modifier l'objet. On relit ses champs
-                    # chez l'étudiant APRÈS l'appel, et on les recopie dans l'objet du harnais.
-                    writes = "\n".join(
-                        "    o.%s = %s" % (n, GO_CONV[t] % ("mooditIndex(moodit_c, %d)" % i))
-                        for i, (n, t) in enumerate(field_list[typ]))
-                    pieces.append('''func (o *%s) %s(%s) %s {
-    moodit_h := int(mooditEntier(mooditNouvelle("%s", []interface{}{%s})))
-    moodit_v := mooditMethode(moodit_h, "%s.%s", []interface{}{%s})
-    moodit_c, _ := mooditMethode(moodit_h, "%s.#champs", []interface{}{}).([]interface{})
-%s
-    return %s
-}''' % (typ, ident, params, ret, typ, vals, typ, ident, args, typ, writes,
-        GO_CONV[ret] % "moodit_v"))
-                    continue
-                conv = GO_CONV[ret] % (
-                    'mooditMethode(int(mooditEntier(mooditNouvelle("%s", []interface{}{%s}))), '
-                    '"%s.%s", []interface{}{%s})' % (typ, vals, typ, ident, args))
-                pieces.append('''func (o %s%s) %s(%s) %s {
-    return %s
-}''' % ("*" if pointer else "", typ, ident, params, ret, conv))
-            continue
-        pieces.append("type %s struct {\n    __h int\n}" % typ)
-        for ident, types, pointer in ctors:
-            params = ", ".join("a%d %s" % (i, t) for i, t in enumerate(types))
-            args = ", ".join("a%d" % i for i in range(len(types)))
-            # Le constructeur garde SA signature : `*Rectangle` s'il rend un pointeur, pour que
-            # le harnais du prof s'écrive exactement comme avec le code de l'étudiant.
-            pieces.append('''func %s(%s) %s%s {
-    return %s%s{__h: int(mooditEntier(mooditNouvelle("%s", []interface{}{%s})))}
-}''' % (ident, params, "*" if pointer else "", typ,
-        "&" if pointer else "", typ, ident, args))
-        for ret, ident, types in method_list:
-            params = ", ".join("a%d %s" % (i, t) for i, t in enumerate(types))
-            args = ", ".join("a%d" % i for i in range(len(types)))
-            conv = GO_CONV[ret] % 'mooditMethode(o.__h, "%s.%s", []interface{}{%s})' % (typ, ident, args)
-            pieces.append('''func (o %s) %s(%s) %s {
-    return %s
-}''' % (typ, ident, params, ret, conv))
-    return "\n\n".join(pieces)
-
-
 def harness_catches(harness, language):
     """Le harnais ATTRAPE-t-il une erreur (`catch` en Java, `recover` en Go) ? PURE (testée).
 
@@ -5306,394 +4487,357 @@ def harness_catches(harness, language):
     return bool(re.search(word, blank_code(harness or "", backticks=(language == "go"))))
 
 
-def go_compares_handles(grader_objects, field_list, harness):
-    """Vrai si le noteur a un type relayé PAR POIGNÉE (champs non capturés) que le harnais
-    compare (`==`, `!=`, reflect.DeepEqual), déréférence (`*e`) ou affiche (`fmt.`), ou qui se construit en
-    VALEUR (copie partagée) :
-    ses réussites sont contre-vérifiées. PURE (testée).
-    Large exprès : comparer deux entiers suffit à le poser, au prix d'une exécution directe."""
-    handles = [(typ, ctors) for typ, ctors, _ in grader_objects if typ not in (field_list or {})]
-    # Constructeur qui rend une VALEUR (`func NewPile() Pile`) : `q := p` recopie la poignée,
-    # et les deux variables partagent l'objet de l'étudiant, là où Go en ferait deux valeurs.
-    if any(not pointer for _, ctors in handles for _, _, pointer in ctors):
-        return True
-    # `*` : déréférencement (`f := *e` recopie la poignée d'un constructeur à pointeur, même
-    # partage) — large exprès, une multiplication ne coûte qu'une exécution directe. `fmt.` :
-    # l'affichage par défaut d'un bouchon (`fmt.Sprint(q)`) montre sa POIGNÉE (`&{1}`), pas les
-    # champs de l'objet.
-    return (bool(handles)
-            and bool(re.search(r"==|!=|\*|\bDeepEqual\b|\bfmt\s*\.",
-                               blank_code(harness or "", backticks=True))))
+# ───────────────────── Go : inventaire go/types, miroirs, transport par réflexion ─────────────────────
+#
+# L'API du code soumis est lue par go/types (go_api.go, compilé dans l'image) : types nommés,
+# génériques compris, champs, méthodes DÉCLARÉES, fonctions, constantes et variables. Le noteur
+# déclare les MÊMES types (mêmes noms, mêmes champs, mêmes paramètres de type) : un littéral
+# `Rect{L: 2}`, une affectation, une copie, un switch de types, une méthode promue par
+# l'embarquement ou une interface satisfaite s'y comportent comme dans le code soumis. Chaque
+# méthode déclarée et chaque fonction y est un bouchon qui transporte receveur, arguments et
+# variables du paquet vers le serveur (moodit_rt, go_rt.go), puis réécrit en place ce qui revient.
+# Le serveur, compilé dans le paquet du code soumis, n'est qu'une TABLE d'entrées par réflexion :
+# fonctions, expressions de méthode, instanciations des génériques qu'emploie le harnais (lues
+# par go/types dans un premier noteur, `--discover`).
+
+GO_API = "/opt/moodit/go_api"
+# Runtime copié dans les deux modules (go_rt.go, à côté du superviseur dans l'image comme dans le dépôt).
+GO_RT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "go_rt.go")
+GO_NAME = re.compile(r"[^\W\d]\w{0,200}")
+GO_IMPORT_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}")
+GO_QUOTED = re.compile(r'"(?:[^"\\\n\r]|\\.){0,4000}"')
+GO_TYPE_ATOM = re.compile(r"[\w\s*.,|~]")
+# Noms prédéclarés de TYPE : le code généré (bouchons, signatures écrites par go/types) les
+# emploie ; un `type int struct{}` soumis les rendrait ambigus.
+GO_PREDECLARED_TYPES = frozenset("""
+    any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32
+    int64 rune string uint uint8 uint16 uint32 uint64 uintptr
+""".split())
+# Tous les identifiants prédéclarés (bloc univers) : un nom soumis de premier niveau qui en masque
+# un, et que le harnais emploie, détournerait le harnais (`func max` qui rend toujours 4) — refusé.
+GO_PREDECLARED = GO_PREDECLARED_TYPES | frozenset("""
+    true false iota nil append cap clear close complex copy delete imag len make max min new
+    panic print println real recover
+""".split())
+GO_MAX_ENTRIES = 2000
 
 
-def go_object_dispatch(obj_list, field_list=None):
-    """Aiguillage OBJET côté étudiant : construit et appelle POUR DE VRAI. PURE (testée).
+def go_type_ok(text, limit=4000):
+    """Type écrit par go/types, sûr à insérer dans un programme généré. FONCTION PURE (testée).
 
-    Un type à champs capturés se construit par son littéral, exactement comme le ferait
-    l'étudiant ; la clé `new` porte alors le NOM DU TYPE, et non celui d'un constructeur."""
-    field_list = field_list or {}
-    new_branch, method_branch = [], []
-    for typ, ctors, method_list in obj_list:
-        if typ in field_list:
-            assignments = ", ".join(
-                "%s: %s" % (n, GO_CONV[t] % ("mooditDemande.Args[%d]" % i))
-                for i, (n, t) in enumerate(field_list[typ]))
-            new_branch.append('        case "%s":\n'
-                           '            mooditObjets = append(mooditObjets, &%s{%s})\n'
-                           '            mooditValeur = len(mooditObjets) - 1'
-                           % (typ, typ, assignments))
-            # Une fonction-constructeur renvoie les CHAMPS du résultat, pas une poignée : le
-            # bouchon reconstruit alors une valeur simple, utilisable comme un littéral.
-            for ident, types, _ in ctors:
-                args = ", ".join(GO_CONV[t] % ("mooditDemande.Args[%d]" % i) for i, t in enumerate(types))
-                return_fields = ", ".join("moodit_cree.%s" % n for n, _ in field_list[typ])
-                new_branch.append('        case "%s":\n'
-                               '            moodit_cree := %s(%s)\n'
-                               '            _ = moodit_cree\n'
-                               '            mooditValeur = []interface{}{%s}'
-                               % (ident, ident, args, return_fields))
-            # Relecture des champs après une méthode à récepteur pointeur (cf. go_object_stub).
-            # `#` ne peut pas figurer dans un nom de méthode : aucune collision possible.
-            if field_list[typ]:
-                method_branch.append(
-                    '        case "%s.#champs":\n'
-                    '            moodit_lu := mooditObjets[mooditDemande.Handle].(*%s)\n'
-                    '            mooditValeur = []interface{}{%s}'
-                    % (typ, typ, ", ".join("moodit_lu.%s" % n for n, _ in field_list[typ])))
+    Défense en profondeur : l'inventaire vient d'un outil sous l'UID étudiant. Une chaîne qui
+    pourrait sortir d'une position de type (`int; func init() {…}`) est refusée : ni saut de
+    ligne, ni `=`, ni `:`, ni `/`, `;` seulement dans les accolades d'un struct ou d'une
+    interface, `{` seulement après `struct` ou `interface`, chaînes (étiquettes) seulement dans
+    un struct, parenthèses et crochets équilibrés."""
+    if not isinstance(text, str) or not text or len(text) > limit:
+        return False
+    stack, i = [], 0
+    pairs = {")": "(", "]": "[", "}": "{"}
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            m = GO_QUOTED.match(text, i)
+            if not m or not stack or stack[-1] != "{":
+                return False
+            i = m.end()
+            continue
+        if c in "([{":
+            if c == "{" and not re.search(r"(?<!\w)(?:struct|interface)\s*$", text[:i]):
+                return False
+            stack.append(c)
+        elif c in ")]}":
+            if not stack or stack.pop() != pairs[c]:
+                return False
+        elif c == ";":
+            if not stack or stack[-1] != "{":
+                return False
+        elif c == "<":
+            if text[i + 1:i + 2] != "-":
+                return False
+        elif c == "-":
+            if text[i - 1:i] != "<":
+                return False
+        elif c in "\n\r" or not GO_TYPE_ATOM.fullmatch(c):
+            return False
+        i += 1
+    return not stack
+
+
+GO_CONST_VALUE = re.compile(
+    r"-?\d{1,4000}|\(-?\d{1,4000}\.0\)|\(-?\d{1,4000}\.0 / \d{1,4000}\.0\)"
+    r"|\('\\x00' \+ -?\d{1,20}\)|\(0 == 0\)|\(0 != 0\)"
+    r"|\(\(-?\d{1,4000}\.0 / \d{1,4000}\.0\) \+ \(-?\d{1,4000}\.0 / \d{1,4000}\.0\)\*1i\)"
+    r"|\(-?\d{1,4000}\.0 / \d{1,4000}\.0 \+ -?\d{1,4000}\.0 / \d{1,4000}\.0\*1i\)")
+
+
+def go_const_ok(value):
+    """Valeur de constante de l'inventaire : une des formes qu'écrit go_api, ou une chaîne Go."""
+    if not isinstance(value, str) or len(value) > 9000:
+        return False
+    return bool(GO_CONST_VALUE.fullmatch(value) or GO_QUOTED.fullmatch(value))
+
+
+def go_alias(path):
+    """Alias d'import d'un paquet de la bibliothèque, comme go_api.go l'écrit. PURE."""
+    return "moodit_p_" + re.sub(r"[/.\-]", "_", path)
+
+
+class GoModel:
+    """Inventaire go_api VALIDÉ. Toute entrée invalide est écartée (jamais insérée telle quelle)."""
+
+    def __init__(self, inv):
+        inv = inv if isinstance(inv, dict) else {}
+
+        def listed(key):
+            v = inv.get(key)
+            return [x for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+        def strings(v):
+            return [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+        def tparams(v):
+            out = []
+            for p in v if isinstance(v, list) else []:
+                if not (isinstance(p, dict) and isinstance(p.get("name"), str)
+                        and GO_NAME.fullmatch(p["name"]) and go_type_ok(p.get("constraint"))):
+                    return None
+                out.append({"name": p["name"], "constraint": p["constraint"]})
+            return out
+
+        def func(f, method=False):
+            name = f.get("name")
+            if not (isinstance(name, str) and GO_NAME.fullmatch(name)):
+                return None
+            tps = tparams(f.get("tparams"))
+            params, results = strings(f.get("params")), strings(f.get("results"))
+            if (tps is None or (method and tps) or len(params) != len(f.get("params") or [])
+                    or len(results) != len(f.get("results") or [])
+                    or not all(go_type_ok(t) for t in params + results)
+                    or len(params) > 64 or len(results) > 64):
+                return None
+            variadic = f.get("variadic") is True
+            if variadic and not params:
+                return None
+            rtp = strings(f.get("recv_tparams"))
+            if len(rtp) != len(f.get("recv_tparams") or []) or not all(
+                    n == "_" or GO_NAME.fullmatch(n) for n in rtp):
+                return None
+            return {"name": name, "tparams": tps, "params": params, "results": results,
+                    "variadic": variadic, "ptr": f.get("ptr") is True, "recv_tparams": rtp}
+
+        self.errors = strings(inv.get("errors"))
+        self.top_names = [n for n in strings(inv.get("top_names")) if GO_NAME.fullmatch(n)]
+        self.imports = [p for p in strings(inv.get("imports")) if GO_IMPORT_PATH.fullmatch(p)]
+        self.types, self.functions, self.values = [], [], []
+        seen = set()
+        for t in listed("types")[:GO_MAX_ENTRIES]:
+            name = t.get("name")
+            if not (isinstance(name, str) and GO_NAME.fullmatch(name)) or name in seen:
+                continue
+            tps = tparams(t.get("tparams"))
+            under = t.get("underlying")
+            kind = t.get("kind") if t.get("kind") in ("struct", "interface", "other") else None
+            if tps is None or kind is None or not go_type_ok(under):
+                continue
+            if t.get("alias") is True and tps:
+                continue
+            methods = []
+            for m in t.get("methods") if isinstance(t.get("methods"), list) else []:
+                fm = func(m, method=True) if isinstance(m, dict) else None
+                if fm is None:
+                    methods = None
+                    break
+                if fm["recv_tparams"] and len(fm["recv_tparams"]) != len(tps):
+                    methods = None
+                    break
+                methods.append(fm)
+            if methods is None:
+                continue
+            seen.add(name)
+            self.types.append({"name": name, "tparams": tps, "kind": kind, "underlying": under,
+                               "alias": t.get("alias") is True, "methods": methods})
+        for f in listed("functions")[:GO_MAX_ENTRIES]:
+            fm = func(f)
+            if fm is not None and fm["name"] not in seen and fm["name"] not in ("main", "init"):
+                seen.add(fm["name"])
+                self.functions.append(fm)
+        for v in listed("values")[:GO_MAX_ENTRIES]:
+            name, typ = v.get("name"), v.get("type")
+            const = v.get("const") is True
+            if not (isinstance(name, str) and GO_NAME.fullmatch(name)) or name in seen:
+                continue
+            if const and not (go_const_ok(v.get("value")) and (typ == "" or go_type_ok(typ))):
+                continue
+            if not const and not go_type_ok(typ):
+                continue
+            seen.add(name)
+            self.values.append({"name": name, "type": typ, "const": const,
+                                "value": v.get("value") if const else ""})
+        self.generic_types = {t["name"]: t for t in self.types if t["tparams"]}
+        self.generic_functions = {f["name"]: f for f in self.functions if f["tparams"]}
+
+    def declared(self):
+        """Noms de premier niveau déclarés par le noteur (miroirs, bouchons, constantes, vars)."""
+        return ([t["name"] for t in self.types] + [f["name"] for f in self.functions]
+                + [v["name"] for v in self.values])
+
+    def has_api(self):
+        return bool(self.functions or any(t["methods"] for t in self.types))
+
+
+def go_tparams_decl(tps):
+    return ("[" + ", ".join("%s %s" % (p["name"], p["constraint"]) for p in tps) + "]") if tps else ""
+
+
+def go_targs(names):
+    return ("[" + ", ".join(names) + "]") if names else ""
+
+
+def go_signature(f, recv=None):
+    """(paramètres, résultats nommés, pointeurs des arguments, pointeurs des résultats)."""
+    params, args = [], ([] if recv is None else ["&moodit_r"])
+    for i, t in enumerate(f["params"]):
+        last = f["variadic"] and i == len(f["params"]) - 1
+        params.append("moodit_a%d %s%s" % (i, "..." if last else "", t))
+        args.append("&moodit_a%d" % i)
+    results = ["moodit_s%d %s" % (i, t) for i, t in enumerate(f["results"])]
+    return (", ".join(params), ("(" + ", ".join(results) + ")") if results else "",
+            ", ".join(args), ", ".join("&moodit_s%d" % i for i in range(len(results))))
+
+
+def go_key_expr(base, targs):
+    """Expression Go de la clé d'une entrée générique : `"Max[" + Nom[T]() + "]"`."""
+    if not targs:
+        return '"%s"' % base
+    return ('"%s[" + ' % base + ' + "," + '.join("moodit_rt.Nom[%s]()" % a for a in targs)
+            + ' + "]"')
+
+
+def go_mirrors(model, discover=False):
+    """Déclarations du noteur : types miroirs, constantes, variables, bouchons. PURE (testée)."""
+    out = []
+    for t in model.types:
+        if t["alias"]:
+            out.append("type %s = %s" % (t["name"], t["underlying"]))
         else:
-            # On garde un POINTEUR vers l'objet : une méthode à récepteur pointeur — l'idiome le
-            # plus répandu — ne peut pas être appelée sur le résultat d'une assertion de type,
-            # qui n'est pas adressable. Le programme de l'étudiant ne compilait pas, et il lisait
-            # « Échec de compilation » pour du code qu'il n'avait pas écrit.
-            for ident, types, pointer in ctors:
-                args = ", ".join(GO_CONV[t] % ("mooditDemande.Args[%d]" % i) for i, t in enumerate(types))
-                new_branch.append('        case "%s":\n'
-                               '            moodit_cree := %s(%s)\n'
-                               '            mooditObjets = append(mooditObjets, %smoodit_cree)\n'
-                               '            mooditValeur = len(mooditObjets) - 1'
-                               % (ident, ident, args, "" if pointer else "&"))
-        for ret, ident, types in method_list:
-            args = ", ".join(GO_CONV[t] % ("mooditDemande.Args[%d]" % i) for i, t in enumerate(types))
-            # `(*T)` : un récepteur valeur s'appelle aussi sur un pointeur (déréférencement
-            # automatique), donc une seule forme suffit pour les deux.
-            method_branch.append('        case "%s.%s":\n'
-                               '            mooditValeur = mooditObjets[mooditDemande.Handle].(*%s).%s(%s)'
-                               % (typ, ident, typ, ident, args))
-    return "\n".join(new_branch), "\n".join(method_branch)
+            out.append("type %s%s %s" % (t["name"], go_tparams_decl(t["tparams"]), t["underlying"]))
+    for v in model.values:
+        if v["const"]:
+            out.append("const %s%s = %s" % (v["name"], (" " + v["type"]) if v["type"] else "",
+                                            v["value"]))
+        else:
+            out.append("var %s %s" % (v["name"], v["type"]))
+    for t in model.types:
+        for m in t["methods"]:
+            names = [n if n != "_" else "moodit_T%d" % i for i, n in enumerate(m["recv_tparams"])]
+            recv = ("*" if m["ptr"] else "") + t["name"] + go_targs(names)
+            params, results, args, res = go_signature(m, recv)
+            body = ("    return" if discover else
+                    "    moodit_rt.Appel(moodit_rt.Nom[%s]()+\".%s\", []interface{}{%s}, "
+                    "[]interface{}{%s})\n    return" % (recv, m["name"], args, res))
+            out.append("func (moodit_r %s) %s(%s) %s {\n%s\n}" % (recv, m["name"], params, results,
+                                                                 body))
+    for f in model.functions:
+        params, results, args, res = go_signature(f)
+        key = go_key_expr(f["name"], [p["name"] for p in f["tparams"]])
+        body = ("    return" if discover else
+                "    moodit_rt.Appel(%s, []interface{}{%s}, []interface{}{%s})\n    return"
+                % (key, args, res))
+        out.append("func %s%s(%s) %s {\n%s\n}" % (f["name"], go_tparams_decl(f["tparams"]), params,
+                                                  results, body))
+    return out
 
 
-def go_grader_source(methods, harness_code, nonce, obj_list=(), field_list=None,
-                     pointer_methods=None):
-    """Programme NOTEUR Go : bouchons typés + harnais booléen du prof + nonce. PURE (testée)."""
-    stubs = []
-    for ret, ident, types in methods:
-        params = ", ".join("a%d %s" % (i, t) for i, t in enumerate(types))
-        args = ", ".join("a%d" % i for i in range(len(types)))
-        # MÊME table que l'aiguillage et que les bouchons objets : trois copies divergentes ont
-        # déjà produit trois défauts (deux contournements de l'encodage, une lecture en flottant).
-        conv = GO_CONV[ret] % "v"
-        stubs.append("""func %s(%s) %s {
-    v := mooditAppel("%s", []interface{}{%s})
-    return %s
-}""" % (ident, params, ret, ident, args, conv))
-    return go_alias_imports('''package main
+def go_registered_types(model, insts):
+    """Types enregistrés au fil des deux côtés (valeurs dynamiques d'interface) : types nommés
+    non génériques et instanciations découvertes. Même liste, même ordre, des deux côtés."""
+    return [t["name"] for t in model.types if not t["tparams"]] + list(insts)
 
-import (
-    "bufio"
-    "crypto/rand"
-    "encoding/hex"
-    "encoding/json"
-    "fmt"
-    "math"
-    "os"
-    "strings"
-)
 
-// `math` pour les tolerances flottantes du harnais (math.Abs(x - y) < 1e-9, l'idiome des
-// questions a reponse flottante) ; marque comme utilise, Go refusant un import inutile. Sans
-// risque de collision : les bouchons vivent au niveau du paquet, `math.X` sous son espace.
-var _ = math.Abs
-%s
-func mooditHexe(s string) string {
-    return "H" + hex.EncodeToString([]byte(s))
-}
+def go_imports_for(text, model):
+    """Imports `moodit_p_…` qu'emploie un texte généré (Go refuse un import inutile)."""
+    out = []
+    for path in model.imports:
+        alias = go_alias(path)
+        if re.search(r"(?<!\w)%s\." % re.escape(alias), text):
+            out.append('    %s "%s"\n' % (alias, path))
+    return "".join(out)
 
-var mooditLecteur = bufio.NewReader(os.Stdin)
 
-// Identifiant IMPRÉVISIBLE par appel : sans lui, le code noté — dont le stdout EST le canal de
-// réponse — pouvait imprimer la réponse attendue AVANT la question et faire passer un code faux.
-func mooditId() string {
-    b := make([]byte, 16)
-    rand.Read(b)
-    return hex.EncodeToString(b)
-}
+def go_grader_text(model, harness_code, nonce, insts=(), discover=False):
+    """Programme NOTEUR Go : miroirs + bouchons + harnais + nonce. PURE (testée)."""
+    decls = "\n\n".join(go_mirrors(model, discover))
+    used = [p for p in ("fmt", "math", "strings") if harness_mentions(harness_code, p)]
+    keep = {"fmt": "var _ = fmt.Sprint\n", "math": "var _ = math.Abs\n",
+            "strings": "var _ = strings.Contains\n"}
+    if discover:
+        main = "func main() {\n    _ = moodit_harnais\n}\n"
+    else:
+        regs = "".join("    moodit_rt.Enregistre[%s]()\n" % t
+                       for t in go_registered_types(model, insts))
+        varlist = ", ".join("&" + v["name"] for v in model.values if not v["const"])
+        main = ("func main() {\n" + ("    moodit_rt.Vars(%s)\n" % varlist if varlist else "")
+                + regs + '    moodit_rt.Note(moodit_harnais, "%s")\n}\n' % nonce)
+    body = (decls + "\n\nfunc moodit_harnais() bool {\n" + harness_verbatim(harness_code)
+            + "\n}\n\n" + main)
+    imports = ("" if discover else '    moodit_rt "moodit_noteur/moodit_rt"\n')
+    imports += "".join('    "%s"\n' % p for p in used) + go_imports_for(body, model)
+    return ("package main\n\nimport (\n" + imports + ")\n\n" + "".join(keep[p] for p in used)
+            + "\n" + body)
 
-func mooditNombre(v interface{}) float64 {
-    if n, ok := v.(json.Number); ok {
-        f, _ := n.Float64()
-        return f
-    }
-    f, _ := v.(float64)
-    return f
-}
 
-// Entier EXACT. Le JSON décodé dans un interface{} donne un float64, qui perd des unités
-// au-delà de 2^53 : une factorielle ou une somme de grands nombres revenait fausse, et une
-// réponse juste était notée fausse. Les nombres sont donc décodés en json.Number (UseNumber).
-func mooditEntier(v interface{}) int64 {
-    if n, ok := v.(json.Number); ok {
-        i, err := n.Int64()
-        if err == nil {
-            return i
-        }
-    }
-    // Non entier (`3.5` d'une fonction soumise qui rend float64 au lieu de l'int de l'énoncé) :
-    // le tronquer donnait 3, et `Moyenne(3, 4) == 3` réussissait sur un code faux. Arrêt :
-    // le cas échoue et la contre-vérification directe tranche.
-    panic("moodit: valeur non entière")
-}
-
-func mooditNouvelle(nom string, args []interface{}) interface{} {
-    return mooditEnvoie(mooditReq{Op: "new", Name: nom, Args: args})
-}
-
-// Champs du résultat d'une fonction-constructeur exécutée CHEZ L'ÉTUDIANT : le bouchon les
-// relit pour reconstruire une valeur simple, sans poignée ni champ caché.
-func mooditChamps(nom string, args []interface{}) []interface{} {
-    liste, _ := mooditNouvelle(nom, args).([]interface{})
-    return liste
-}
-
-func mooditIndex(liste []interface{}, i int) interface{} {
-    if i < len(liste) {
-        return liste[i]
-    }
-    return float64(0)
-}
-
-func mooditMethode(handle int, nom string, args []interface{}) interface{} {
-    return mooditEnvoie(mooditReq{Op: "method", Handle: handle, Name: nom, Args: args})
-}
-
-func mooditAppel(nom string, args []interface{}) interface{} {
-    return mooditEnvoie(mooditReq{Op: "call", Name: nom, Args: args})
-}
-
-func mooditEnvoie(req mooditReq) interface{} {
-    id := mooditId()
-    req.Id = id
-    req.Args, _ = mooditVersFil(req.Args).([]interface{})
-    // json.Marshal ECHOUE sur NaN et sur +/-Inf. L'erreur ignoree donnait une ligne VIDE, que
-    // le decodeur d'en face rejette : les deux processus s'attendaient et le cas consommait tout
-    // son temps limite pour rendre « Interrompu » au lieu d'un verdict.
-    requete, errReq := json.Marshal(req)
-    if errReq != nil {
-        panic("valeur non representable transmise au code soumis")
-    }
-    // Saut de ligne AVANT la requête : un fmt.Print du harnais sans fin de ligne s'y collait.
-    fmt.Print("\\n" + string(requete) + "\\n")
-    for {
-        ligne, err := mooditLecteur.ReadString('\\n')
-        if err != nil {
-            panic("processus etudiant termine")
-        }
-        var rep mooditRep
-        // Le code noté partage ce flux : seule une réponse portant l'identifiant DE CET APPEL
-        // compte. Tout le reste est du bruit, ou une tentative de devancer la question.
-        dec := json.NewDecoder(strings.NewReader(ligne))
-        dec.UseNumber()
-        if dec.Decode(&rep) != nil || rep.Id != id {
+def go_server_text(model, insts=(), finsts=()):
+    """SERVEUR Go, dans le paquet du code soumis : la table de ses entrées. PURE (testée).
+    Aucun nonce, aucun harnais : ce programme ne peut rien apprendre du verdict."""
+    lines = []
+    for t in model.types:
+        if t["tparams"]:
             continue
-        }
-        if !rep.Ok {
-            panic("appel refuse par le code soumis : " + rep.Error)
-        }
-        return rep.Value
-    }
-}
-
-%s
-
-%s
-
-func mooditHarnais() bool {
-%s
-}
-
-func main() {
-    ok := false
-    func() {
-        defer func() {
-            if r := recover(); r != nil {
-                // fail-closed, mais jamais en silence : c'est le code du PROF qui a levé.
-                // Texte relaye SANS saut de ligne : rep.Error est DECODE du JSON,
-                // il peut donc contenir ce que le wire une-ligne ne portait pas.
-                // BORNE (GRADER_RELAY_CAP) : rep.Error est le texte d'une panique du code
-                // soumis ; sans borne, 33 Mio de texte poussaient grader.err au plafond et le
-                // cas accusait le HARNAIS d'ecrire trop (note_grader_output_lost). Coupe sur
-                // un DEBUT de caractere UTF-8 : un octet de continuation orphelin devenait
-                // caractere de remplacement (3 octets) au passage par []rune, et la ligne
-                // depassait la borne.
-                moodit_brut := fmt.Sprint(r)
-                if len(moodit_brut) > 4096 {
-                    moodit_fin := 4096
-                    for moodit_fin > 0 && moodit_brut[moodit_fin]&0xC0 == 0x80 {
-                        moodit_fin--
-                    }
-                    moodit_brut = moodit_brut[:moodit_fin] + "...(message tronque)"
-                }
-                moodit_msg := []rune(moodit_brut)
-                for i, c := range moodit_msg {
-                    if c == 10 || c == 13 {
-                        moodit_msg[i] = 32
-                    }
-                }
-                fmt.Fprintln(os.Stderr, "[MOODIT] harnais:", string(moodit_msg))
-                ok = false
-            }
-        }()
-        ok = mooditHarnais()
-    }()
-    if ok {
-        fmt.Fprintln(os.Stderr)
-        fmt.Fprintln(os.Stderr, "%s")
-    }
-    if ok {
-        os.Exit(0)
-    }
-    os.Exit(1)
-}
-''', GO_GRADER_ALIASED) % (GO_RPC_RUNTIME, "\n\n".join(stubs),
-                           go_object_stub(obj_list, field_list, pointer_methods),
-       harness_verbatim(harness_code),
-       nonce)
+        for m in t["methods"]:
+            recv = ("*" if m["ptr"] else "") + t["name"]
+            expr = "(%s).%s" % (recv, m["name"]) if m["ptr"] else "%s.%s" % (recv, m["name"])
+            lines.append('    moodit_rt.Methode[%s]("%s", %s)' % (recv, m["name"], expr))
+    for inst in insts:
+        base = inst.split("[", 1)[0]
+        t = model.generic_types.get(base)
+        for m in t["methods"] if t else ():
+            recv = ("*" if m["ptr"] else "") + inst
+            expr = "(%s).%s" % (recv, m["name"]) if m["ptr"] else "%s.%s" % (recv, m["name"])
+            lines.append('    moodit_rt.Methode[%s]("%s", %s)' % (recv, m["name"], expr))
+    for f in model.functions:
+        if not f["tparams"]:
+            lines.append('    moodit_rt.Fonction("%s", %s)' % (f["name"], f["name"]))
+    for name, args in finsts:
+        lines.append("    moodit_rt.Fonction(%s, %s%s)" % (go_key_expr(name, args), name,
+                                                         go_targs(args)))
+    regs = ["    moodit_rt.Enregistre[%s]()" % t for t in go_registered_types(model, insts)]
+    varlist = ", ".join("&" + v["name"] for v in model.values if not v["const"])
+    body = ("func main() {\n" + ("    moodit_rt.Vars(%s)\n" % varlist if varlist else "")
+            + "".join(x + "\n" for x in regs + lines) + "    moodit_rt.Sert()\n}\n")
+    return ("package main\n\nimport (\n" + '    moodit_rt "moodit_etu/moodit_rt"\n'
+            + go_imports_for(body, model) + ")\n\n" + body)
 
 
-def go_server_source(methods, obj_list=(), field_list=None):
-    """Serveur de l'étudiant : aiguillage TYPÉ vers ses fonctions et ses objets. PURE (testée).
-
-    Aucun nonce, aucun harnais, aucun attendu : ce programme ne peut rien apprendre du verdict."""
-    new_branch, method_branch = go_object_dispatch(obj_list, field_list)
-    branches = []
-    for ret, ident, types in methods:
-        # UNE seule table de conversion, partagée avec l'aiguillage des objets et les bouchons du
-        # noteur : cette boucle-ci avait la sienne, et elle est restée sur `mooditNombre` quand
-        # les entiers sont passés à la lecture exacte — une somme au-delà de 2^53 revenait fausse
-        # sur le chemin le plus courant, celui de l'appel de fonction.
-        # Locales du serveur PRÉFIXÉES `moodit` : Go n'a pas de chemin qualifié vers son propre
-        # paquet, et une locale masque une fonction du même nom. Avec `valeur`, `req`, `ligne`…,
-        # une `func valeur(n int) int` soumise donnait `valeur = valeur(…)` sur un interface{}
-        # — « Échec de compilation » sur une réponse juste.
-        args = ", ".join(GO_CONV[t] % ("mooditDemande.Args[%d]" % i)
-                         for i, t in enumerate(types))
-        branches.append('        case "%s":\n            mooditValeur = %s(%s)'
-                        % (ident, ident, args))
-    return go_alias_imports('''package main
-
-import (
-    "bufio"
-    "encoding/hex"
-    "encoding/json"
-    "fmt"
-    "os"
-    "strings"
-)
-%s
-// `%%x` d'une chaîne : ses OCTETS en hexadécimal, sans `byte` (cf. mooditVersFil).
-func mooditHexe(s string) string {
-    return fmt.Sprintf("H%%x", s)
-}
-
-func mooditNombre(v interface{}) float64 {
-    if n, ok := v.(json.Number); ok {
-        f, _ := n.Float64()
-        return f
-    }
-    f, _ := v.(float64)
-    return f
-}
-
-// Entier EXACT. Le JSON décodé dans un interface{} donne un float64, qui perd des unités
-// au-delà de 2^53 : une factorielle ou une somme de grands nombres revenait fausse, et une
-// réponse juste était notée fausse. Les nombres sont donc décodés en json.Number (UseNumber).
-func mooditEntier(v interface{}) int64 {
-    if n, ok := v.(json.Number); ok {
-        i, err := n.Int64()
-        if err == nil {
-            return i
-        }
-    }
-    // Non entier (`3.5` d'une fonction soumise qui rend float64 au lieu de l'int de l'énoncé) :
-    // le tronquer donnait 3, et `Moyenne(3, 4) == 3` réussissait sur un code faux. Arrêt :
-    // le cas échoue et la contre-vérification directe tranche.
-    panic("moodit: valeur non entière")
-}
-
-// Poignée 0 RÉSERVÉE (case nil) : un bouchon créé sans son constructeur dans le harnais
-// (`&C{}`, `new(C)`, `var c C`, valeur zéro de Go) porte `__h == 0`. Il désignait le PREMIER
-// objet construit chez l'étudiant — deux variables pour un seul objet, et un faux « réussi »
-// possible. L'appel sur la poignée 0 échoue maintenant (conversion d'un nil) : un échec, que
-// la contre-vérification directe tranche.
-var mooditObjets = []interface{}{nil}
-
-func mooditServe() {
-    mooditLecteur := bufio.NewReader(os.Stdin)
-    for {
-        mooditLigne, mooditErr := mooditLecteur.ReadString('\\n')
-        if mooditErr != nil {
-            return
-        }
-        var mooditDemande mooditReq
-        mooditDec := json.NewDecoder(strings.NewReader(mooditLigne))
-        mooditDec.UseNumber()
-        if mooditDec.Decode(&mooditDemande) != nil {
+def go_instantiations(model, found):
+    """Instanciations découvertes, VALIDÉES : (types, fonctions). FONCTION PURE (testée)."""
+    found = found if isinstance(found, dict) else {}
+    types = []
+    for t in found.get("types") or []:
+        if (isinstance(t, str) and go_type_ok(t, 1000) and "[" in t
+                and t.split("[", 1)[0] in model.generic_types and t not in types):
+            types.append(t)
+    funcs = []
+    for f in found.get("functions") or []:
+        if not isinstance(f, dict):
             continue
-        }
-        mooditReponse := mooditRep{Ok: true, Id: mooditDemande.Id}
-        func() {
-            defer func() {
-                if r := recover(); r != nil {
-                    mooditReponse = mooditRep{Ok: false, Id: mooditDemande.Id, Error: fmt.Sprint(r)}
-                }
-            }()
-            var mooditValeur interface{}
-            if mooditDemande.Op == "new" {
-                switch mooditDemande.Name {
-%s
-                default:
-                    panic("constructeur inconnu : " + mooditDemande.Name)
-                }
-            } else if mooditDemande.Op == "method" {
-                switch mooditDemande.Name {
-%s
-                default:
-                    panic("methode inconnue : " + mooditDemande.Name)
-                }
-            } else {
-                switch mooditDemande.Name {
-%s
-                default:
-                    panic("fonction inconnue : " + mooditDemande.Name)
-                }
-            }
-            mooditReponse.Value = mooditVersFil(mooditValeur)
-        }()
-        brut, errRep := json.Marshal(mooditReponse)
-        if errRep != nil {
-            // Meme motif que cote noteur : une valeur non representable (NaN, Inf) rendue par le
-            // code soumis ne doit pas bloquer le couple, mais etre refusee explicitement.
-            brut, _ = json.Marshal(mooditRep{Ok: false, Id: mooditDemande.Id,
-                Error: "valeur non representable en JSON"})
-        }
-        fmt.Print("\\n" + string(brut) + "\\n")
-    }
-}
-
-func main() {
-    mooditServe()
-}
-''', GO_SERVER_ALIASED) % (GO_RPC_RUNTIME, new_branch or "        case \"\":", method_branch or "        case \"\":",
-       "\n".join(branches))
+        name, args = f.get("name"), f.get("args")
+        g = model.generic_functions.get(name) if isinstance(name, str) else None
+        if (g and isinstance(args, list) and len(args) == len(g["tparams"])
+                and all(isinstance(a, str) and go_type_ok(a, 1000) for a in args)
+                and [name, args] not in funcs):
+            funcs.append([name, args])
+    return types[:GO_MAX_ENTRIES], funcs[:GO_MAX_ENTRIES]
 
 
 GO_MAIN_DECL = re.compile(r"^func\s+main\s*\(\s*\)\s*\{", re.M)
@@ -5713,39 +4857,6 @@ def go_student_without_main(source):
 # avoir son protocole — seule compte la propriété : le harnais et le nonce ne sont PAS dans le
 # binaire de l'étudiant, qui tourne sous un autre UID.
 
-# Qualificatifs NON significatifs avant le type de retour (`static int f`, `inline`,
-# `extern`, `const`) : sans eux, l ancre de debut de ligne ratait la signature, aucun
-# bouchon n etait genere, et une reponse juste etait notee 0.
-# Qualificatifs bornes a huit : leur `\s+` franchit les fins de ligne, et une
-# source faite de `const` un par ligne faisait repartir le motif de chaque ligne jusqu'au bout
-# (temps quadratique : 8 s par cas pour 100 000 caracteres).
-# Qualificatifs et attributs d'une fonction libre : `constexpr int f(int)`, `[[nodiscard]] int
-# f(int)`, `int f(int) noexcept` étaient ignorés — « Aucune fonction exploitable », 0 sur une
-# réponse juste. Attributs bornés, en nombre (8) comme en longueur, et sur la ligne de la
-# signature (un attribut seul sur sa ligne est sauté : le motif repart de la ligne suivante) :
-# `\s*` franchissait les fins de ligne, et 20 000 lignes `[[a]]` faisaient relire au motif tout le
-# reste depuis chaque ligne — 80 s par cas hors de tout délai (temps quadratique, revue #246).
-C_ATTRIBUTES = r"(?:\[\[[^\[\]\n]{0,80}\]\][ \t]*){0,8}"
-# Écritures d'un même type scalaire : `long int` est un `long`, `signed` un `int` (revue #246 :
-# non reconnues, la fonction n'était pas proxifiée). `long long`, `long double`, `unsigned`
-# restent hors liste (types non transportables). Plus longue d'abord.
-C_SCALAR_RET = (r"(?:signed\s+)?long(?:\s+signed)?(?:\s+int)?(?!\s+(?:long|double)\b)"
-                r"|signed(?:\s+int)?|int|double")
-C_FUNC = re.compile(r"^[ \t]*" + C_ATTRIBUTES
-                    + r"(?:(?:static|inline|extern|const|constexpr|consteval)\s+){0,8}"
-                    r"(" + C_SCALAR_RET + r"|float|char\s*\*)\s+(\w+)\s*\(([^()]*)\)"
-                    r"\s*(?:noexcept(?:\s*\([^()]*\))?\s*)?\{", re.M)
-# PROTOTYPE de premier niveau (`int somme(int n, int acc = 0);`) : en C++, la valeur par défaut
-# ne s'écrit qu'une fois, souvent là (prototype en haut, définitions après `main`).
-C_PROTO = re.compile(r"^[ \t]*" + C_ATTRIBUTES
-                     + r"(?:(?:static|inline|extern|const|constexpr|consteval)\s+){0,8}"
-                     r"(" + C_SCALAR_RET + r")\s+(\w+)\s*\(([^()]*)\)"
-                     r"\s*(?:noexcept(?:\s*\([^()]*\))?\s*)?;", re.M)
-# Retour en fin de signature (C++) : `auto f(int x) -> int {`.
-C_FUNC_TRAILING = re.compile(r"^[ \t]*" + C_ATTRIBUTES
-                             + r"(?:(?:static|inline|constexpr|consteval)\s+){0,8}"
-                             r"auto\s+(\w+)\s*\(([^()]*)\)\s*(?:noexcept(?:\s*\([^()]*\))?\s*)?"
-                             r"->\s*(int|long|double)\s*\{", re.M)
 # `%.17g` et non `%g` : ce format est celui des ARGUMENTS comme des RETOURS, relus par atof.
 # `%g` s'arrête à 6 chiffres significatifs — 3.14159265 arrivait tronqué chez l'étudiant et
 # 1234567.89 revenait en notation exponentielle, donc une réponse JUSTE était notée fausse.
@@ -5753,19 +4864,6 @@ C_FUNC_TRAILING = re.compile(r"^[ \t]*" + C_ATTRIBUTES
 C_TYPES = {"int": "%d", "long": "%ld", "double": "%.17g"}
 
 
-def c_scalar_type(text):
-    """`long int` → `long`, `signed` → `int`… ; None hors des trois types transportables. PURE."""
-    words = (text or "").split()
-    if words == ["double"]:
-        return "double"
-    if not words or any(w not in ("signed", "long", "int") for w in words):
-        return None
-    if words.count("long") > 1 or words.count("int") > 1 or words.count("signed") > 1:
-        return None
-    return "long" if "long" in words else "int"
-# Mots qui composent un type C/C++ : en deuxieme position, ils ne sont pas un NOM de parametre.
-C_TYPE_WORDS = {"int", "long", "double", "short", "unsigned", "signed", "char", "float", "bool",
-                "void", "auto", "wchar_t"}
 # Lecture d'un champ texte, UNE seule fois pour les cinq sites qui en avaient une copie.
 C_READ = {"int": "atoi", "long": "atol", "double": "atof"}
 
@@ -5937,1275 +5035,6 @@ def _closings(src_text):
     return depths, by_level
 
 
-def cpp_class_spans(source):
-    """Plages (début, fin) des corps de classe/structure C++. FONCTION PURE (testée).
-
-    Sert à ne PAS prendre une méthode pour une fonction libre : `int aire() { … }` indenté dans
-    une classe n'est pas appelable sans objet, et le bouchon généré ne compilait pas."""
-    src_text = source or ""
-    spans = []
-    bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
-    for klass in CPP_CLASS.finditer(src_text):
-        # Même corps que cpp_object_api (cpp_class_body_start) : « la première `{` après
-        # l'en-tête » donnait à une déclaration anticipée (`struct Noeud;`) le corps du bloc
-        # suivant — un `namespace {` anonyme entier passait pour une classe, et ses fonctions
-        # et classes disparaissaient de l'extraction (réponse juste notée 0).
-        begin = cpp_class_body_start(src_text, klass.end(), bounds)
-        if begin < 0:
-            continue
-        spans.append((begin, block_end(src_text, begin)))
-    return spans
-
-
-# Espace de noms NOMMÉ (`namespace util {`, `namespace a::b {`). L'anonyme (`namespace {`) n'en
-# est pas : ses membres se nomment sans qualification, `::f` les atteint.
-CPP_NAMESPACE = re.compile(r"\bnamespace\s+\w+(?:\s*::\s*\w+)*\s*\{")
-
-
-def cpp_namespace_spans(source):
-    """Plages (début, fin) des corps d'espaces de noms NOMMÉS en C++. FONCTION PURE (testée).
-
-    Une fonction ou une classe qui y vit ne s'écrit que `util::f` : le serveur généré, qui
-    l'appelait `::f`, ne compilait plus — « Échec de compilation » sur tous les cas d'une
-    réponse juste, avec une erreur dans du code que l'étudiant n'a pas écrit. Elle n'est donc
-    pas proxifiée (comme une fonction imbriquée en Rust) ; le reste du fichier l'est toujours."""
-    src_text = source or ""
-    return [(m.end() - 1, block_end(src_text, m.end() - 1))
-            for m in CPP_NAMESPACE.finditer(src_text)]
-
-
-def span_cover(spans):
-    """Index de plages pour `covered` : (débuts triés, plus grande fin atteinte). PURE (testée)."""
-    ordered = sorted(spans)
-    reach, furthest = [], -1
-    for _, finish in ordered:
-        furthest = max(furthest, finish)
-        reach.append(furthest)
-    return [begin for begin, _ in ordered], reach
-
-
-def covered(cover, position):
-    """La position est-elle STRICTEMENT dans l'une des plages de l'index ? PURE (testée).
-
-    Par dichotomie : comparer chaque déclaration à chaque plage coûtait le produit des deux —
-    des milliers de classes vides tenaient l'extraction plusieurs secondes par cas."""
-    begins, reach = cover
-    k = bisect.bisect_left(begins, position)
-    return k > 0 and reach[k - 1] > position
-
-
-def c_signatures(source, cpp=False):
-    """Fonctions de premier niveau du code étudiant → [(retour, nom, [types])]. PURE (testée).
-
-    Seuls int/long/double sont marshalés dans ce jalon ; `main` est écartée, ainsi que — en C++ —
-    tout ce qui vit dans un corps de classe (ce sont des méthodes, proxifiées par poignée) ou
-    dans un espace de noms nommé (cf. cpp_namespace_spans). Une signature hors liste n'est pas
-    proxifiée : le harnais qui l'appelle ne compilera pas (message au prof, jamais un faux
-    verdict)."""
-    cover = span_cover(cpp_class_spans(source) + cpp_namespace_spans(source) if cpp else [])
-    hits = []
-    found = [(h.start(), h.group(1), h.group(2), h.group(3)) for h in C_FUNC.finditer(source or "")]
-    if cpp:
-        found += [(h.start(), h.group(3), h.group(1), h.group(2))
-                  for h in C_FUNC_TRAILING.finditer(source or "")]
-        found.sort()
-    # Valeurs par défaut portées par un PROTOTYPE (C++) : reportées sur la définition de même
-    # nom et mêmes types, qui n'en porte pas (revue #246 : `somme(4)` ne compilait pas dans le
-    # noteur, 0 sur une réponse juste).
-    proto_defaults = {}
-    if cpp:
-        for proto in C_PROTO.finditer(source or ""):
-            proto_types = _c_param_types(proto.group(3))
-            if not covered(cover, proto.start()) and proto_types is not None:
-                key = (proto.group(2), tuple(proto_types))
-                proto_defaults[key] = max(proto_defaults.get(key, 0),
-                                          trailing_defaults(proto.group(3)))
-    for start, ret, ident, params in found:
-        if covered(cover, start):
-            continue
-        ret = c_scalar_type(ret) or ret.replace(" ", "")
-        if ident == "main" or ret not in C_TYPES:
-            continue
-        # Le MEME lecteur que le chemin objet C++ (_c_param_types) : deux copies divergeaient.
-        types = _c_param_types(params)
-        if types is None:
-            continue
-        defaults = max(trailing_defaults(params),
-                       proto_defaults.get((ident, tuple(types)), 0)) if cpp else 0
-        hits.append((ret, ident, types, defaults))
-    hits = with_default_arities(hits)
-    # Une fonction definie dans deux branches du preprocesseur (`#if … #else …`) etait vue deux
-    # fois : deux bouchons identiques, « redefinition of moodit_f_… », 0 sur une reponse juste.
-    # Une seule fois par NOM en C (pas de surcharge), par nom ET types en C++.
-    if cpp:
-        return dedupe_signatures(hits)
-    seen, unique = set(), []
-    for hit in hits:
-        if hit[1] not in seen:
-            seen.add(hit[1])
-            unique.append(hit)
-    return unique
-
-
-CPP_QUALIF = re.compile(r"^(?:(?:explicit|virtual|inline|constexpr)\s+|\[\[[^\[\]\n]{0,80}\]\]\s*)+")
-CPP_CLASS = re.compile(r"^[ \t]*(?:class|struct)\s+(\w+)", re.M)
-# Debut d'un `template <...>`, et fins d'instruction ou de bloc : cf. cpp_follows_template.
-CPP_TEMPLATE_HEAD = re.compile(r"\btemplate\s*<")
-CPP_STATEMENT_END = re.compile(r"[{};]")
-
-
-def cpp_follows_template(src_text, position, heads, bounds):
-    """Un `template <...>` PRECEDE-t-il immediatement la declaration en `position` ? PURE (testee).
-
-    Vrai si le texte qui la precede finit par `>` et qu'un `template <` s'ouvre depuis la
-    derniere fin d'instruction ou de bloc. `heads` et `bounds` sont les positions, calculees UNE
-    fois, de CPP_TEMPLATE_HEAD et de CPP_STATEMENT_END.
-
-    L'ancien motif (`template\\s*<[^{};]*>\\s*\\Z`) etait relance sur tout le texte precedent, a
-    chaque classe, et repartait de chaque `template<` jusqu'au bout : cout CUBIQUE, dans le
-    superviseur, avant toute compilation et hors de tout delai. 39 Ko de `template<` suivis de
-    classes tenaient un cas plus de cinq minutes, le conteneur etait tue au mur (502,
-    tentative supprimee, place de correction occupee tout ce temps)."""
-    finish = position
-    while finish > 0 and src_text[finish - 1].isspace():
-        finish -= 1
-    if finish == 0 or src_text[finish - 1] != ">":
-        return False
-    k = bisect.bisect_left(bounds, position)
-    last_bound = bounds[k - 1] if k else -1
-    h = bisect.bisect_left(heads, position)
-    return h > 0 and heads[h - 1] > last_bound
-# Nom DÉCLARÉ par une tête de membre (`int aire(`, `~Forme(`) : le premier mot suivi d'une
-# parenthèse. Essayé seulement en DÉBUT de mot (ou sur un `~`) : non ancré, le moteur repartait
-# de chaque caractère d'un long mot sans `(` et le reparcourait jusqu'au bout — quadratique,
-# 115 s par cas pour `struct S { int aaaa…a; };` de 99 000 caractères, dans le superviseur et
-# hors de tout délai. Même résultat : une correspondance qui commence au milieu d'un mot existe
-# aussi depuis le début de ce mot, plus à gauche, et c'est elle que rendait la recherche.
-CPP_DECLARED_NAME = re.compile(r"(?:(?<!\w)|(?=~))(~?\w+)\s*\(")
-# Constructeur en tête de membre : un mot, puis sa parenthèse (et ses paramètres), comparé
-# ensuite au nom de la classe. Mêmes correspondances que l'ancien motif construit sur le nom de
-# chaque classe (`re.escape(nom) + r"\s*\("`) — le mot de tête est maximal dans les deux cas —,
-# mais compilé UNE fois : recompilé à chaque classe (le cache de `re` en garde 512), 3 300
-# classes coûtaient une seconde par cas en compilation d'expressions.
-CPP_LEADING_CALL = re.compile(r"(\w+)\s*\(")
-CPP_LEADING_CTOR = re.compile(r"(\w+)\s*\(([^()]*)\)")
-# Methode virtuelle PURE : `= 0;` apres la parenthese fermante (et ses qualificatifs).
-# Retour en fin de signature admis (`virtual auto aire() const -> int = 0;`, cf. CPP_TRAILING_METHOD).
-CPP_PURE_VIRTUAL = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*\w+\s*)?(?:override\s*)?"
-                              r"=\s*0\s*;")
-# Fonction SUPPRIMÉE : `int ajoute(double) const = delete;` (idiome qui interdit une conversion
-# implicite). Ce n'est pas une méthode appelable : relayée, `->ajoute(moodit_a0)` avec un double
-# ne compilait pas dans le serveur (« use of deleted function »), tous les cas d'une réponse
-# juste à 0 (revue #246). Son nom reste DÉCLARÉ : il masque toujours celui d'une base.
-CPP_DELETED = re.compile(r"\)[^(){};=]*=\s*delete\s*;")
-# Méthode à retour en FIN de signature : `auto aire() const -> int`, puis `override`, `final`,
-# le corps, `;` ou `= 0`. Un `-> int*` (pointeur) ou `-> int&` n'est pas un scalaire transporté :
-# le motif exige que le type soit suivi de l'une de ces fins.
-CPP_TRAILING_METHOD = re.compile(
-    r"auto\s+(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?(?:&{1,2}\s*)?"
-    r"(?:noexcept(?:\s*\([^()]*\))?\s*)?->\s*(" + C_SCALAR_RET + r")"
-    r"(?=\s*(?:override\b|final\b|\{|;|=|$))")
-# Une base dans la clause d'héritage : accès et `virtual` dans un ordre ou l'autre, puis le nom.
-# Appliqué au morceau débarrassé de ses blancs, sans `\s*` libre en tête ni entre accès et nom :
-# un blanc facultatif suivi d'un mot obligatoire faisait repartir le moteur de chaque position
-# d'une longue suite de blancs (temps quadratique, cf. test_source_analysis_is_linear).
-CPP_BASE_SPEC = re.compile(r"(?:virtual\s+)?(?:(public|protected|private)\s+)?"
-                           r"(?:virtual\s+)?(?:::\s*)?(\w+)")
-
-
-def cpp_class_body_start(src_text, head_end, bounds):
-    """Position de l'accolade ouvrante du corps d'une classe, ou -1 si l'en-tête n'en a pas.
-    FONCTION PURE (testée).
-
-    Le corps est celui de CET en-tête seulement si son `{` est le premier de `{`, `}`, `;` après
-    lui (`bounds`, positions triées de CPP_STATEMENT_END) et qu'aucun autre EN-TÊTE `class` /
-    `struct` (en début de ligne) ne s'intercale. L'ancienne recherche — « la première accolade après l'en-tête » —
-    donnait la MÊME accolade à tous les en-têtes sans corps qui la précèdent : 6 000 lignes
-    `class A` suivies d'un seul corps de 50 Ko le faisaient redécouper 6 000 fois, caractère par
-    caractère (plus de 90 s par cas pour une source de 100 Ko, hors de tout délai par phase).
-    Elle attribuait aussi à une déclaration anticipée (`class B;`) le corps de la classe
-    suivante, d'où un bouchon `B` qui ne compilait pas."""
-    k = bisect.bisect_left(bounds, head_end)
-    if k == len(bounds) or src_text[bounds[k]] != "{":
-        return -1
-    begin = bounds[k]
-    # Autre EN-TETE (meme motif que CPP_CLASS : mot-cle en debut de ligne), pas un simple
-    # mot-cle : `class A : public Base<struct Tag> {` porte `struct` dans sa clause de base, et
-    # la classe n'etait plus proxifiee — reponse juste notee 0.
-    if CPP_CLASS.search(src_text, head_end, begin):
-        return -1
-    return begin
-
-
-# Type déclaré par son nom (classe, structure, union, énumération), où qu'il soit écrit.
-# Seulement une vraie DÉCLARATION (suivie de `{`, `;`, `final` ou d'une liste de bases) : ni
-# `friend class A;` ni un spécificateur élaboré `struct A* p;` ne déclarent de type membre, et
-# `B::A` y reste le nom de classe injecté de la base (revue #246, 64e tour).
-CPP_NESTED_TYPE = re.compile(r"(\bfriend\s+)?\b(?:class|struct|union|enum(?:\s+(?:class|struct))?)"
-                             r"\s+(\w+)\s*(?:final\b\s*)?(?:\{|;|:(?!:))")
-
-
-def cpp_object_api(source, budget=None):
-    """API OBJET C++ → [(classe, [constructeurs], [(retour, méthode, [types])])]. PURE (testée).
-
-    Le corps de la classe est découpé par appariement d'accolades, et seules les déclarations de
-    la section PUBLIQUE comptent (une `class` commence en privé, une `struct` en public)."""
-    src_text = source or ""
-    found = []            # (classe, constructeurs, méthodes, instanciable), dans l'ordre du source
-    apis, parents, hiding = {}, {}, {}
-    # Première base de chaque dérivée (tout accès), dérivées qui reprennent les constructeurs de
-    # leur base (`using Forme::Forme;`) et classes qui n'en déclarent aucun : de quoi leur donner,
-    # après coup, les constructeurs que C++ leur fournit (voir la fin).
-    bases, inheriting_ctors = {}, set()
-    all_bases = {}        # classe -> [(base, virtuelle)] (tout accès), pour les noms ambigus
-    usings = {}           # classe -> [(base désignée, nom)] des `using Base::nom;` publics
-    qualified_usings = {}  # classe -> [(mots du nom qualifié, nom)] des `using X::Base::nom;`
-    class_spans = cpp_class_spans(src_text)
-    cover = span_cover(class_spans + cpp_namespace_spans(src_text))
-    # Noms des types déclarés DANS une classe, à toute profondeur, sur la même ligne comprise
-    # (`struct B : A { struct A {…}; };`) : ils masquent le nom de classe injecté d'une base
-    # homonyme (cpp_class_qualifier_chain).
-    class_cover = span_cover(class_spans)
-    nested = {m.group(2) for m in CPP_NESTED_TYPE.finditer(src_text)
-              if not m.group(1) and covered(class_cover, m.start(2))}
-    heads = [m.start() for m in CPP_TEMPLATE_HEAD.finditer(src_text)]
-    bounds = [m.start() for m in CPP_STATEMENT_END.finditer(src_text)]
-    for klass in CPP_CLASS.finditer(src_text):
-        class_ident = klass.group(1)
-        # Classe IMBRIQUEE : elle ne s'ecrit que `A::B`, et le serveur, qui la nomme `B`, ne
-        # compilait plus. Elle n'est pas proxifiee (ni ses membres pris pour ceux de A). Meme
-        # chose pour une classe d'un espace de noms NOMME (`util::B`).
-        if covered(cover, klass.start()):
-            continue
-        # Classe TEMPLATE (`template <typename T>` sur la ligne precedente) : `std::vector<K>`
-        # sans argument de template ne compile pas. Non proxifiee, comme les generiques en C#.
-        if cpp_follows_template(src_text, klass.start(), heads, bounds):
-            continue
-        begin = cpp_class_body_start(src_text, klass.end(), bounds)
-        if begin < 0:
-            continue
-        finish = block_end(src_text, begin)
-        body = src_text[begin + 1:finish]
-        # Classe ABSTRAITE (une methode virtuelle pure) : elle ne s'instancie pas, et le
-        # `push_back(K(...))` de l'aiguillage faisait refuser tout le programme de l'etudiant
-        # (« Echec de compilation » sur un exercice d'heritage juste). Elle n'est pas proxifiee,
-        # mais ses methodes publiques comptent pour ses classes derivees (heritage).
-        abstract = bool(CPP_PURE_VIRTUAL.search(body))
-        is_struct = src_text[klass.start():begin].lstrip().startswith("struct")
-        public = is_struct
-        # Base PUBLIQUE (`: public Forme`, ou toute base d'une struct) : ses methodes publiques
-        # s'appellent sur la derivee. L'heritage d'une `class` est PRIVE par defaut.
-        # `final` avant la liste des bases, `virtual` avant OU après l'accès : `class Carre final
-        # : public Forme` n'enregistrait pas sa base, et ses méthodes héritées manquaient.
-        # TOUTES les bases, pas la première seulement (`struct C : A, B`) : une méthode héritée
-        # de la deuxième base manquait au bouchon, et `C().deux()` ne compilait pas dans le
-        # noteur — 0 sur une réponse juste (revue #246).
-        with_virtual = cpp_base_list(src_text[klass.end():begin], is_struct, with_virtual=True)
-        base_list = [(name, is_public) for name, is_public, _virtual in with_virtual]
-        base = base_list[0][0] if base_list else None
-        if base:
-            bases[class_ident] = base
-            # Une fois par base : une base répétée (`: A, X, X, …`, refusée par le compilateur
-            # mais lue avant lui) était reparcourue pour chaque nom hérité — 25 000 répétitions
-            # et 4 000 méthodes faisaient 6 s par cas (revue #246).
-            all_bases[class_ident] = list(dict.fromkeys(
-                (name, virtual) for name, _public, virtual in with_virtual))
-        public_bases = [name for name, is_public in base_list if is_public]
-        if public_bases:
-            parents[class_ident] = public_bases
-        ctors, method_list, ctor_entries = [], [], []
-        declared_names, class_usings, class_qualified = set(), [], []
-        declares_ctor = False
-        depths = _closings(src_text)[0]
-        level = depths[begin] + 1
-        position = begin + 1
-        for src_line in _member_pieces(body, begin + 1, depths, level):
-            line_begin = position + len(src_line) - len(src_line.lstrip())
-            position += len(src_line)
-            # Une ligne d'une classe IMBRIQUEE n'est pas un membre de celle-ci : ses methodes
-            # etaient attribuees a la classe englobante, et le serveur ne compilait plus.
-            if line_begin < len(src_text) and depths[line_begin] != level:
-                continue
-            bare_line = src_line.strip()
-            # Étiquette d'accès, espace avant le `:` admis (`public :`), jamais `public::x`.
-            label = CPP_ACCESS_LABEL.match(bare_line)
-            if label:
-                public = label.group(1) == "public"
-                bare_line = bare_line[label.end():].strip()
-            # Noms de methodes DECLARES, toutes sections et tous types : ils masquent ceux de la
-            # base (cf. inherit_instance_methods). Lus dans la TETE de declaration seulement :
-            # un appel `aire()` dans le corps d'une autre methode ne declare rien.
-            # Jusqu'au premier `=` : `int c = f(2);` initialise un champ, il ne declare pas `f`
-            # (un argument par defaut `f(int a = 3)` garde, lui, son nom avant le `=`).
-            head = CPP_QUALIF.sub("", bare_line.split("{", 1)[0].split("=", 1)[0])
-            using = re.match(r"using\s+([\w:]+)::(\w+)\s*;", bare_line)
-            if using:
-                designated = using.group(1).split("::")[-1]
-                # `using Forme::Forme;` : les constructeurs de la base deviennent ceux de la
-                # dérivée (avec leur accès), qui n'était sinon pas proxifiée.
-                if base and using.group(2) == base:
-                    inheriting_ctors.add(class_ident)
-                elif using.group(2) != designated:
-                    # `using A::id;` DÉCLARE `id` dans la classe : la recherche de nom s'y arrête
-                    # et trouve les `id` de A (et d'eux seuls). Il retirait au contraire `id` des
-                    # noms masquants, et `struct C : A, B { using A::id; }` voyait `id` déclaré
-                    # par A et par B — écarté pour ambiguïté, « 'class C' has no member named
-                    # 'id' » sur une réponse juste (revue #246). Public, il relaie les `id` de A
-                    # (cpp_resolve_usings) ; privé, il les masque sans rien relayer.
-                    declared_names.add(using.group(2))
-                    # Base désignée par un nom QUALIFIÉ (`using geo::A::id;`) : son dernier mot
-                    # nommait le `A` de premier niveau homonyme, dont les `id` étaient relayés à
-                    # tort — serveur refusé sur une réponse juste (revue #246). Comme une base
-                    # inconnue, elle n'amène rien (`id` reste masqué) ; `::A` est bien le `A` de
-                    # premier niveau.
-                    # Nom qualifié par une CLASSE du code soumis (`using B::A::f;`, A base de B :
-                    # nom de classe injecté) : il désigne bien ce A-là, et g++ l'accepte. Décidé
-                    # une fois toutes les bases connues (cpp_class_qualifier_chain) ; tenu pour
-                    # inconnu, il ne relayait plus `f` — 0 sur une réponse juste (revue #246).
-                    parts = using.group(1).lstrip(":").split("::")
-                    if public and len(parts) == 1:
-                        class_usings.append((designated, using.group(2)))
-                    elif public:
-                        class_qualified.append((parts, using.group(2)))
-            else:
-                declared = CPP_DECLARED_NAME.search(head)
-                if declared and declared.group(1) not in (class_ident, "~" + class_ident, "operator"):
-                    declared_names.add(declared.group(1))
-            # Un constructeur DECLARE, meme prive ou non transportable, retire le constructeur
-            # par defaut implicite (voir plus bas).
-            leading = CPP_LEADING_CALL.match(CPP_QUALIF.sub("", bare_line))
-            if leading and leading.group(1) == class_ident:
-                declares_ctor = True
-            if not public or not bare_line:
-                continue
-            # Qualificatifs sans effet sur la signature vue de l'appelant.
-            bare_line = CPP_QUALIF.sub("", bare_line)
-            ctor = CPP_LEADING_CTOR.match(bare_line)
-            if ctor and ctor.group(1) != class_ident:
-                ctor = None
-            if ctor:
-                types = _c_param_types(ctor.group(2))
-                if types is not None:
-                    ctor_entries.append((None, class_ident, types, trailing_defaults(ctor.group(2))))
-                continue
-            meth = re.match(r"(" + C_SCALAR_RET + r")\s+(\w+)\s*\(([^()]*)\)", bare_line)
-            # (retour, nom, paramètres) ; retour en FIN de signature (`auto aire() const ->
-            # int`) admis comme pour une fonction libre (C_FUNC_TRAILING) : la méthode était
-            # ignorée, et `r.aire()` ne compilait pas dans le noteur (revue #246).
-            parts = (meth.group(1), meth.group(2), meth.group(3)) if meth else None
-            if parts is None:
-                trailing = CPP_TRAILING_METHOD.match(bare_line)
-                if trailing:
-                    parts = (trailing.group(3), trailing.group(1), trailing.group(2))
-            # `int operator()(int)` : un opérateur n'est pas une méthode nommée `operator` — le
-            # serveur générait `->operator()`, qui ne compilait pas même sans que le harnais
-            # nomme la classe.
-            if parts and parts[1] == "operator":
-                parts = None
-            if parts and CPP_DELETED.search(bare_line):
-                parts = None
-            if parts:
-                types = _c_param_types(parts[2])
-                # Retour hors des types transportables malgré le motif (`signed long signed
-                # int`, que C_SCALAR_RET accepte et que c_scalar_type refuse) : écarté, comme
-                # dans c_signatures. Gardé avec un retour None, il levait KeyError dans
-                # cpp_object_dispatch — « erreur interne », job incomplet, 502 à volonté pour du
-                # code qui compile (dans une suite de `#define` inutilisée, par exemple).
-                ret = c_scalar_type(parts[0])
-                if types is not None and ret is not None:
-                    method_list.append((ret, parts[1], types, trailing_defaults(parts[2])))
-        ctors = [types for _r, _n, types in with_default_arities(ctor_entries)]
-        # Une fois par signature : `int valeur() const` et `int valeur()` (surcharge sur
-        # `const`) donnaient deux bouchons identiques, refusés par le compilateur du noteur.
-        method_list = dedupe_signatures(with_default_arities(method_list))
-        # AUCUN constructeur declare : C++ fournit le constructeur par defaut, comme Java et
-        # C#. Sans lui, `Calculatrice c; c.additionner(2, 3)` n'etait pas notable. Pas pour une
-        # classe DERIVEE : sa construction par defaut depend de celle de sa base, et un `K()`
-        # genere qui ne compile pas casserait le programme de l'etudiant.
-        # DÉRIVÉE comprise : le serveur construit par moodit_cree, qui vérifie à la compilation
-        # que la classe se construit ainsi (base au constructeur protégé, base sans constructeur
-        # par défaut) et répond une erreur sinon — un `new K()` impossible ne casse plus le
-        # programme de l'étudiant.
-        if not declares_ctor:
-            ctors = [[]]
-        if class_ident not in apis:
-            apis[class_ident] = (ctors, method_list)
-            hiding[class_ident] = declared_names
-            usings[class_ident] = class_usings
-            qualified_usings[class_ident] = class_qualified
-            found.append((class_ident, ctors, not abstract))
-    # Methodes HERITEES d'une base publique du code soumis : `Carre c(3); c.aire()` avec un
-    # `aire()` de `Forme` compile cote serveur (recherche de nom C++), mais le bouchon ne le
-    # portait pas — et une derivee sans methode propre n'etait meme pas proxifiee (« 'Carre'
-    # was not declared »). 0 sur une reponse juste qui herite au lieu de redefinir.
-    # Bases du code soumis seulement : une base inconnue (`std::vector`, un nom répété) ne
-    # déclare rien que l'extraction sache lire.
-    all_bases = {klass: [(b, virtual) for b, virtual in found if b in apis]
-                 for klass, found in all_bases.items()}
-    # Borne STRUCTURELLE, une fois, avant toute recherche de nom : elle borne à elle seule le
-    # travail des recherches qui suivent (cpp_check_hierarchy).
-    budget = {} if budget is None else budget
-    cpp_check_hierarchy(all_bases, budget)
-    ancestry = {}
-    for klass, pending in qualified_usings.items():
-        for parts, ident in pending:
-            if cpp_class_qualifier_chain(parts, apis, all_bases, nested, ancestry):
-                usings[klass].append((parts[-1], ident))
-    lookups = {CPP_BUDGET: budget}
-    # Méthodes amenées par `using` et méthodes héritées : un seul budget, MAX_INHERITED_METHODS,
-    # pour la SOUMISSION entière (`budget`, comme les bornes de la hiérarchie) : remis à zéro
-    # à chaque bloc d'espace de noms importé, six blocs relayaient 52 800 méthodes sans refus,
-    # un serveur de 26 Mo que g++ ne compilait pas en 300 s (revue #246).
-    brought = cpp_resolve_usings(apis, all_bases, hiding, usings, lookups,
-                                 already=budget.get("inherited", 0))
-    merged = inherit_instance_methods(apis, parents, hiding, inherited=brought)
-    budget["inherited"] = brought + sum(len(merged[name]) - len(apis[name][1]) for name in merged)
-    # Héritage MULTIPLE : un nom hérité de deux bases (`A::id` et `B::id`) est ambigu pour le
-    # compilateur — l'appel `->id()` du serveur faisait refuser tout le programme, même si le
-    # harnais ne s'en sert pas. Il n'est pas proxifié.
-    cpp_drop_ambiguous(merged, apis, all_bases, hiding, lookups)
-    # Constructeurs qu'une DÉRIVÉE reprend de sa base du code soumis par `using Base::Base;`
-    # (ceux, publics, que la base déclare), le long des chaînes de dérivation.
-    # 0 sur une réponse juste sinon : « 'Carre' was not declared ».
-    budget["ctors"] = cpp_inherit_constructors(apis, bases, inheriting_ctors,
-                                               already=budget.get("ctors", 0))
-    return [(name, ctors, merged[name]) for name, ctors, concrete in found
-            if concrete and ctors and merged[name]]
-
-
-def cpp_inherit_constructors(apis, bases, inheriting_ctors, already=0):
-    """Ajoute (EN PLACE) aux constructeurs de chaque dérivée qui déclare `using Base::Base;` les
-    constructeurs non vides de sa base, transitivement, et rend leur nombre (`already`, déjà
-    imputé au budget de la soumission, compris). FONCTION PURE quant au reste (testée).
-
-    `apis` : classe → (constructeurs, méthodes) ; `bases` : classe → sa première base (tout
-    accès). Chaque base est résolue AVANT ses dérivées, en remontant la chaîne une seule fois :
-    l'ancienne boucle « jusqu'à stabilité » refaisait un tour de toutes les classes par niveau,
-    quadratique quand les dérivées précèdent leur base dans le texte (l'extraction lit le code
-    avant que le compilateur ne le refuse) — une seconde par cas pour 1 400 classes. Même
-    résultat : la liste propre de la classe, puis celles de sa base dans leur ordre.
-
-    Au plus MAX_INHERITED_METHODS constructeurs repris en tout (SubmissionRefused) : une base à
-    mille constructeurs reprise par mille dérivées en donnait un million, et autant de branches
-    dans le serveur généré, avant toute compilation."""
-    done = set()
-    inherited = already
-    for name in apis:
-        path, on_path = [], set()
-        current = name
-        while current in apis and current not in done and current not in on_path:
-            path.append(current)
-            on_path.add(current)
-            current = bases.get(current) if current in inheriting_ctors else None
-        for klass in reversed(path):
-            done.add(klass)
-            base_api = apis.get(bases.get(klass))
-            if base_api is None or klass not in inheriting_ctors:
-                continue
-            ctors = apis[klass][0]
-            present = {tuple(t) for t in ctors}
-            for types in base_api[0]:
-                if types and tuple(types) not in present:
-                    present.add(tuple(types))
-                    ctors.append(types)
-                    inherited += 1
-                    if inherited > MAX_INHERITED_METHODS:
-                        raise SubmissionRefused(
-                            "Hiérarchie trop étendue pour la notation : les constructeurs repris "
-                            "par `using Base::Base;` dépassent %d, toutes classes confondues. "
-                            "Réduisez le nombre de constructeurs ou de classes dérivées."
-                            % MAX_INHERITED_METHODS)
-    return inherited
-
-
-def cpp_base_list(clause, is_struct, with_virtual=False):
-    """Bases d'une clause d'héritage C++ → [(nom, publique)], dans l'ordre. PURE (testée).
-
-    `clause` : le texte entre le nom de la classe et l'accolade de son corps (` final : public
-    A, B`). Découpée aux virgules de premier niveau : celles d'une base générique (`Paire<int,
-    int>`) n'en séparent pas deux. Une base est publique si elle l'est écrite, ou si elle n'a pas
-    d'accès écrit dans une `struct` (l'héritage d'une `class` est privé par défaut). Un nom
-    qualifié (`ns::A`) donne son premier mot, que l'extraction ne connaît pas : sans effet.
-    `with_virtual` : [(nom, publique, virtuelle)] — `virtual` écrit avant ou après l'accès."""
-    opened = re.match(r"\s*(?:final\s*)?:", clause or "")
-    if not opened:
-        return []
-    rest = clause[opened.end():]
-    pieces, depth, start = [], 0, 0
-    for i, c in enumerate(rest):
-        if c in "<(":
-            depth += 1
-        elif c in ">)" and depth:
-            depth -= 1
-        elif c == "," and depth == 0:
-            pieces.append(rest[start:i])
-            start = i + 1
-    pieces.append(rest[start:])
-    result = []
-    for piece in pieces:
-        hit = CPP_BASE_SPEC.match(piece.strip())
-        if hit:
-            public = hit.group(1) == "public" or (hit.group(1) is None and is_struct)
-            if with_virtual:
-                virtual = bool(re.match(r"\s*(?:(?:public|protected|private)\s+)?virtual\b",
-                                        piece))
-                result.append((hit.group(2), public, virtual))
-            else:
-                result.append((hit.group(2), public))
-    return result
-
-
-# Borne STRUCTURELLE de l'héritage du code soumis, vérifiée UNE fois avant toute recherche de nom
-# (cpp_check_hierarchy) : classes qui ont au moins une base du code soumis (privées comprises),
-# arêtes de base en tout, bases directes d'une classe. Elle remplace les budgets comptés au fil des
-# recherches, qui fuyaient tour après tour (DAG dense : 5 s par cas pour 60 Ko ; chaîne de
-# qualificatifs : 1 s ; revue #246). Un exercice de cours a quelques classes et quelques bases ;
-# sous ces bornes, la pire forme mesurée (DAG dense, bases virtuelles, arbre privé, noms déclarés
-# par paires de classes, 100 000 caractères) reste vers 0,5 s et sous 50 Mo, avec MAX_DECLARER_SETS
-# qui borne le nombre de jeux de déclarants (la structure seule ne le borne pas).
-MAX_BASED_CLASSES = 64
-MAX_BASE_EDGES = 256
-MAX_DIRECT_BASES = 16
-# Au plus autant de mots dans le nom qualifié d'un `using X::Y::nom;` relayé : au-delà, il ne
-# relaie rien (un code réel en écrit deux ou trois).
-MAX_QUALIFIER_WORDS = 8
-# Au plus autant de jeux distincts de classes déclarantes (un nom déclaré par plusieurs classes)
-# recherchés par extraction : au-delà, le nom est tenu pour ambigu (cpp_subobjects).
-MAX_DECLARER_SETS = 256
-
-
-def cpp_check_hierarchy(all_bases, budget=None):
-    """Refuse (SubmissionRefused) une hiérarchie hors des bornes structurelles : plus de
-    MAX_BASED_CLASSES classes avec au moins une base, plus de MAX_BASE_EDGES arêtes de base, ou
-    une classe à plus de MAX_DIRECT_BASES bases directes. PURE (testée).
-
-    `all_bases` : classe → [(base, virtuelle)], bases du code soumis seulement, sans doublon. Ces
-    bornes bornent, avec MAX_DECLARER_SETS (nombre de jeux de déclarants), le travail des recherches de nom (cpp_name_origins,
-    cpp_resolve_usings, cpp_class_qualifier_chain, cpp_drop_ambiguous) : chaque recherche ne
-    parcourt que les classes de la hiérarchie, au plus une fois chacune par jeu de déclarants.
-
-    `budget` : compteurs partagés par TOUTE la soumission (premier niveau et blocs d'espaces de
-    noms importés, cf. cpp_namespace_imports) — chaque bloc extrait à part repartait de zéro, et
-    quatre copies de la forme coûteuse quadruplaient le coût (revue #246, 64e tour)."""
-    budget = {} if budget is None else budget
-    based = {klass: found for klass, found in all_bases.items() if found}
-    budget["based"] = budget.get("based", 0) + len(based)
-    budget["edges"] = budget.get("edges", 0) + sum(len(found) for found in based.values())
-    edges = budget["edges"]
-    wide = next((klass for klass, found in based.items() if len(found) > MAX_DIRECT_BASES), None)
-    if budget["based"] > MAX_BASED_CLASSES or edges > MAX_BASE_EDGES or wide is not None:
-        if wide is not None:
-            detail = "« %s » a %d bases directes (au plus %d)" % (
-                wide, len(based[wide]), MAX_DIRECT_BASES)
-        elif budget["based"] > MAX_BASED_CLASSES:
-            detail = "%d classes avec des bases (au plus %d)" % (budget["based"], MAX_BASED_CLASSES)
-        else:
-            detail = "%d liens de base en tout (au plus %d)" % (edges, MAX_BASE_EDGES)
-        raise SubmissionRefused(
-            "Hiérarchie de classes trop étendue pour la notation : %s, bases privées et "
-            "virtuelles comprises. Simplifiez la hiérarchie : moins de classes dérivées, moins "
-            "de classes de base par classe." % detail)
-
-
-def cpp_class_qualifier_chain(parts, apis, all_bases, nested=(), ancestry=None):
-    """`using B::A::f;` : vrai si `B::A` désigne, par noms de classe injectés, une classe du
-    code soumis — B en est une, de premier niveau, et chaque mot suivant est B lui-même ou une
-    de ses bases (à toute profondeur, tout accès). PURE (testée). Un préfixe qui n'est pas une
-    classe (`geo::A`, espace de noms) ne désigne rien que l'extraction sache lire : faux.
-
-    Faux aussi au-delà de MAX_QUALIFIER_WORDS mots, ou si un mot est aussi le nom d'une classe
-    IMBRIQUÉE (`nested`, à toute profondeur) : `struct B : A { struct A {…}; }` fait désigner à
-    `B::A` la classe imbriquée, pas la base, dont les `f` étaient relayés à tort (revue #246).
-    Faux, le nom reste masqué, jamais faussement relayé. `ancestry` : mémo classe → ses bases à
-    toute profondeur, partagé entre les appels d'une extraction (parcours borné par
-    cpp_check_hierarchy)."""
-    if not parts or len(parts) > MAX_QUALIFIER_WORDS or parts[0] not in apis:
-        return False
-    if any(word in nested for word in parts):
-        return False
-    memo = {} if ancestry is None else ancestry
-    current = parts[0]
-    for word in parts[1:]:
-        if word != current:
-            if current not in memo:
-                seen, queue = {current}, collections.deque([current])
-                while queue:
-                    for b, _virtual in all_bases.get(queue.popleft(), ()):
-                        if b not in seen:
-                            seen.add(b)
-                            queue.append(b)
-                memo[current] = seen
-            if word not in memo[current]:
-                return False
-        current = word
-    return True
-
-
-# Au plus autant de sous-objets distincts suivis par recherche de nom (cpp_name_origins) : au-delà,
-# le nom est tenu pour ambigu (non relayé). Un code réel en a un ou deux.
-MAX_LOOKUP_SOURCES = 8
-# Clé de l'état partagé dans le mémo des recherches (un 1-uplet : aucune autre clé ne l'égale).
-CPP_LOOKUP_STATE = ("état",)
-
-
-# Clé des compteurs partagés par la soumission dans le mémo des recherches (cf. cpp_check_hierarchy).
-CPP_BUDGET = ("budget",)
-
-
-def cpp_lookup_state(memo, all_bases, hiding):
-    """État partagé des recherches de nom d'une extraction, créé au premier appel : déclarants de
-    chaque nom (un frozenset), dérivées directes de chaque classe, et résultats par JEU DE
-    DÉCLARANTS. Index construits en temps linéaire."""
-    state = memo.get(CPP_LOOKUP_STATE)
-    if state is None:
-        declarers, derived = {}, {}
-        for owner, names in hiding.items():
-            for name in names:
-                declarers.setdefault(name, set()).add(owner)
-        for child, found in all_bases.items():
-            for b, _virtual in found:
-                derived.setdefault(b, []).append(child)
-        state = memo[CPP_LOOKUP_STATE] = {
-            "declarers": {name: frozenset(owners) for name, owners in declarers.items()},
-            "derived": derived, "by_set": {}, "virtual": {},
-            "budget": memo.get(CPP_BUDGET, {})}
-    return state
-
-
-def cpp_subobjects(klass, declarers, all_bases, state):
-    """Sous-objets des classes de `declarers` que la recherche de nom C++ atteint depuis les
-    bases de `klass`, une classe déclarante arrêtant la recherche sur sa branche → dict
-    (classe, base virtuelle qui la contient ou None) → nombre (borné à 2), ou None si les bornes
-    sont franchies (tenu pour ambigu). Cœur de cpp_name_origins, qui en documente les règles.
-
-    Le résultat ne dépend du nom que par ses déclarants : il est mémoïsé par JEU de déclarants,
-    et les 7 000 méthodes d'une même base ne font qu'une recherche (revue #246)."""
-    entry = state["by_set"].get(declarers)
-    if entry is None:
-        if len(declarers) > 1:
-            # Chaque jeu de déclarants reparcourt la hiérarchie : la borne structurelle ne limite
-            # pas leur NOMBRE (3 400 noms déclarés chacun par trois classes distinctes : 1 s et
-            # 100 Mo par cas, revue #246). Au-delà de MAX_DECLARER_SETS jeux à plusieurs
-            # déclarants, le nom est tenu pour ambigu (non relayé) : un exercice en a quelques-uns.
-            budget = state["budget"]
-            budget["sets"] = budget.get("sets", 0) + 1
-            if budget["sets"] > MAX_DECLARER_SETS:
-                return None
-        # Classes d'où un déclarant est ATTEIGNABLE (lui-même, ou une base à toute profondeur) :
-        # remontée des dérivées, une fois par jeu. Une base hors de cet ensemble n'apporte rien.
-        reaching, queue = set(declarers), collections.deque(declarers)
-        while queue:
-            for child in state["derived"].get(queue.popleft(), ()):
-                if child not in reaching:
-                    reaching.add(child)
-                    queue.append(child)
-        entry = state["by_set"][declarers] = (reaching, {}, {})
-    reaching, memo, tops = entry
-    if klass in tops:
-        return tops[klass]
-    virtual_bases = state["virtual"]
-    on_path = {klass}
-
-    def has_virtual_base(holder, virtual_base):
-        # `virtual_base` est-elle une base VIRTUELLE de `holder` (à toute profondeur) ? Calculé
-        # une fois par classe, pour toutes les recherches de l'extraction.
-        if holder not in virtual_bases:
-            found, seen, queue = set(), {holder}, collections.deque([holder])
-            while queue:
-                for b, virtual in all_bases.get(queue.popleft(), ()):
-                    if virtual:
-                        found.add(b)
-                    if b not in seen:
-                        seen.add(b)
-                        queue.append(b)
-            virtual_bases[holder] = frozenset(found)
-        return virtual_base in virtual_bases[holder]
-
-    def merge(bases, depth):
-        if len(bases) > MAX_ANCESTORS:
-            return None
-        sources = {}
-        for b, virtual in bases:
-            if b not in reaching:
-                continue
-            found = lookup(b, depth + 1)
-            if found is None:
-                return None
-            for (owner, shared), count in found.items():
-                if shared is None and virtual:
-                    shared = b
-                key = (owner, shared)
-                # Hors base virtuelle, deux chemins sont deux sous-objets : les nombres
-                # s'ajoutent (bornés à 2, assez pour conclure) ; dans une base virtuelle, le
-                # sous-objet est le même.
-                sources[key] = (min(2, sources.get(key, 0) + count) if shared is None
-                                else max(sources.get(key, 0), count))
-                # Borne vérifiée PENDANT l'accumulation (avant la domination, qui compare les
-                # déclarations deux à deux) : au-delà, le nom est tenu pour ambigu.
-                if len(sources) > MAX_LOOKUP_SOURCES:
-                    return None
-        if len(sources) > 1:
-            for key in [k for k in sources if k[1] is not None]:
-                if any(other != key and has_virtual_base(other[0], key[1]) for other in sources):
-                    del sources[key]
-        return sources
-
-    def lookup(name, depth):
-        if name in memo:
-            return memo[name]
-        if name in on_path or depth > MAX_ANCESTORS:
-            return None
-        if name in declarers:
-            found = {(name, None): 1}
-        else:
-            on_path.add(name)
-            found = merge(all_bases.get(name, ()), depth)
-            on_path.discard(name)
-        memo[name] = found
-        return found
-
-    # Depuis les BASES de `klass` (sa propre déclaration ne compte pas, contrairement à lookup).
-    tops[klass] = merge(all_bases.get(klass, ()), 0)
-    return tops[klass]
-
-
-def cpp_name_origins(klass, ident, all_bases, hiding, lookups=None):
-    """Sous-objets qui DÉCLARENT `ident` et que la recherche de nom C++ atteint depuis les bases
-    de `klass` (toutes, tout accès : l'accès ne compte pas pour l'ambiguïté) → liste triée de
-    (classe déclarante, base virtuelle qui la contient ou None), une entrée par sous-objet
-    distinct. PURE (testée) ; le nom est AMBIGU dès que la liste a plus d'une entrée.
-
-    `all_bases` : classe → [(base, virtuelle)], sans doublon ; `hiding` : classe → noms qu'elle
-    déclare (méthodes et `using Base::nom;`). Une classe qui déclare le nom arrête la recherche
-    sur sa branche (masquage). Une même classe atteinte par deux chemins NON virtuels est deux
-    sous-objets — losange `D : B, C` sur `A` sans `virtual` : `d.f()` est ambigu pour g++, comme
-    deux bases distinctes ; par des chemins `virtual`, elle n'en est qu'un (sous-objet partagé).
-    Domination : la déclaration d'une base virtuelle est écartée si une autre déclaration trouvée
-    est dans une classe qui a cette base virtuelle pour ancêtre (`B : virtual A` redéfinit `f` :
-    `D : B, C` appelle `B::f`).
-
-    `lookups` : mémo partagé entre les appels d'une même extraction (cpp_lookup_state). Le coût
-    est borné par la STRUCTURE (cpp_check_hierarchy, vérifiée avant toute recherche) : chaque
-    classe est résolue au plus une fois par jeu de déclarants. Au plus MAX_ANCESTORS niveaux et
-    bases directes, au plus MAX_LOOKUP_SOURCES sous-objets ; au-delà (ou sur un cycle,
-    impossible en C++ compilé), le nom est tenu pour ambigu — deux entrées rendues — et n'est
-    pas relayé."""
-    memo = {} if lookups is None else lookups
-    state = cpp_lookup_state(memo, all_bases, hiding)
-    sources = cpp_subobjects(klass, state["declarers"].get(ident, frozenset()), all_bases, state)
-    if sources is None:
-        return [(klass, None), (klass, None)]
-    return sorted(((owner, shared) for (owner, shared), count in sources.items()
-                   for _ in range(count)), key=lambda k: (k[0], k[1] or ""))
-
-
-def cpp_base_subobjects(klass, base, all_bases, hiding, lookups=None):
-    """Nombre de sous-objets `base` dans `klass` (chemins non virtuels comptés à part, comme
-    cpp_name_origins ; borné à 2, plus de MAX_LOOKUP_SOURCES valant 2). PURE (testée).
-    `using A::f;` (ou `using B::A::f;`) ne compile pas si A est une base AMBIGUË de la classe
-    (« 'A' is an ambiguous base of 'C' ») : relayer `f` faisait refuser le serveur (revue #246)."""
-    memo = {} if lookups is None else lookups
-    state = cpp_lookup_state(memo, all_bases, hiding)
-    sources = cpp_subobjects(klass, frozenset((base,)), all_bases, state)
-    return 2 if sources is None else min(2, sum(sources.values()))
-
-
-def cpp_resolve_usings(apis, all_bases, hiding, usings, lookups=None, already=0):
-    """Ajoute (EN PLACE) aux méthodes de chaque classe celles qu'un `using Base::nom;` PUBLIC y
-    amène, et rend leur nombre (`already`, déjà imputé au budget, compris). PURE quant au reste
-    (testée).
-
-    `using A::id;` déclare `id` dans la classe : `c.id()` appelle les `id` publics de A (les siens
-    ou ceux que la recherche trouve depuis A), même si A est une base privée, et une autre base
-    qui déclare `id` ne rend plus l'appel ambigu (revue #246). Les surcharges que la classe
-    déclare elle-même l'emportent (même nom, mêmes types). Chaque classe est résolue une fois,
-    ses bases désignées d'abord ; un nom ambigu depuis la base désignée (le `using` ne compile
-    pas) ou une base inconnue n'amènent rien.
-
-    Bornes (SubmissionRefused), celles de inherit_instance_methods : au plus MAX_ANCESTORS
-    classes résolues en chaîne (une base désignée qui en désigne une autre…), et au plus
-    MAX_INHERITED_METHODS méthodes amenées en tout — budget que inherit_instance_methods
-    poursuit. Une base à 972 surcharges reprise par cent dérivées `using A::f;` en amenait
-    98 000, et un serveur de 89 Mo construit avant toute compilation (revue #246). La chaîne est
-    résolue ITÉRATIVEMENT : récursive, une chaîne de 1 200 classes écrite de la dérivée vers la
-    base levait RecursionError — 502 sans verdict."""
-    if not any(usings.values()):
-        return already
-    memo = {} if lookups is None else lookups
-    # Base désignée AMBIGUË dans la classe (deux sous-objets, cpp_base_subobjects) : le `using`
-    # ne compile pas, rien n'est relayé (le nom reste masqué).
-    usings = {klass: [(designated, ident) for designated, ident in pending
-                      if cpp_base_subobjects(klass, designated, all_bases, hiding, memo) < 2]
-              for klass, pending in usings.items()}
-    done, in_progress = set(), set()
-    by_name = {}          # classe résolue -> nom -> ses méthodes : un `using` ne lit que les siennes
-    brought = already
-
-    def methods_named(owner, ident):
-        if owner not in by_name:
-            index = by_name[owner] = {}
-            for method in apis[owner][1]:
-                index.setdefault(method[1], []).append(method)
-        return by_name[owner].get(ident, ())
-
-    def owner_of(designated, ident):
-        # Classe unique qui déclare `ident` pour `using designated::ident;`, ou None.
-        if designated not in apis:
-            return None
-        if ident in hiding.get(designated, ()):
-            return designated
-        owners = cpp_name_origins(designated, ident, all_bases, hiding, memo)
-        return owners[0][0] if len(owners) == 1 else None
-
-    def finish(klass):
-        # Toutes les classes désignées par `klass` sont résolues (ou sur la chaîne en cours,
-        # cycle impossible en C++ compilé : elles n'amènent rien).
-        nonlocal brought
-        own = apis[klass][1]
-        present = {(m[1], tuple(m[2])) for m in own}
-        for designated, ident in usings.get(klass, ()):
-            owner = owner_of(designated, ident)
-            if owner is None or owner in in_progress:
-                continue
-            for method in methods_named(owner, ident):
-                key = (method[1], tuple(method[2]))
-                if key not in present:
-                    present.add(key)
-                    own.append(method)
-                    brought += 1
-                    if brought > MAX_INHERITED_METHODS:
-                        raise SubmissionRefused(
-                            "Hiérarchie trop étendue pour la notation : les méthodes amenées par "
-                            "`using Base::nom;` dépassent %d, toutes classes confondues. Réduisez "
-                            "le nombre de surcharges ou de classes dérivées qui les reprennent."
-                            % MAX_INHERITED_METHODS)
-        in_progress.discard(klass)
-        done.add(klass)
-
-    for start in list(apis):
-        if start in done:
-            continue
-        # Pile explicite : (classe, classes désignées qu'il reste à résoudre avant elle).
-        in_progress.add(start)
-        stack = [(start, iter(usings.get(start, ())))]
-        while stack:
-            klass, pending = stack[-1]
-            for designated, ident in pending:
-                owner = owner_of(designated, ident)
-                if owner is not None and owner not in done and owner not in in_progress:
-                    if len(stack) > MAX_ANCESTORS:
-                        raise SubmissionRefused(
-                            "Hiérarchie trop profonde pour la notation : « %s » reprend par "
-                            "`using Base::nom;` des méthodes à travers plus de %d classes du "
-                            "code soumis. Réduisez la profondeur d'héritage." % (start, MAX_ANCESTORS))
-                    in_progress.add(owner)
-                    stack.append((owner, iter(usings.get(owner, ()))))
-                    break
-            else:
-                stack.pop()
-                finish(klass)
-    return brought
-
-
-def cpp_drop_ambiguous(merged, apis, all_bases, hiding, lookups=None):
-    """Retire (EN PLACE) de `merged` les méthodes héritées dont le nom est AMBIGU en héritage
-    multiple (cpp_name_origins : deux sous-objets distincts le déclarent), sans redéclaration
-    dans la classe. PURE quant au reste (testée). Le serveur appelle `->id()` pour chaque méthode
-    proxifiée, et l'appel ambigu faisait refuser tout le programme de l'étudiant, que le harnais
-    s'en serve ou non. Un nom trouvé dans UNE classe ne garde que les signatures qu'elle déclare :
-    une surcharge d'une base qu'elle domine ne s'appelle pas sur la dérivée. Sans héritage
-    multiple dans le code soumis, rien n'est parcouru."""
-    if not any(len(found) > 1 for found in all_bases.values()):
-        return
-    memo = {} if lookups is None else lookups
-    signatures = {}       # classe -> nom -> types de ses méthodes, indexés une fois par classe
-
-    def signatures_of(owner):
-        if owner not in signatures:
-            index = signatures[owner] = {}
-            for m in apis[owner][1]:
-                index.setdefault(m[1], set()).add(tuple(m[2]))
-        return signatures[owner]
-
-    for klass, methods in merged.items():
-        own = {m[1] for m in apis[klass][1]} | set(hiding.get(klass, ()))
-        allowed = {}
-        kept = []
-        for method in methods:
-            ident = method[1]
-            if ident in own:
-                kept.append(method)
-                continue
-            if ident not in allowed:
-                owners = cpp_name_origins(klass, ident, all_bases, hiding, memo)
-                if len(owners) > 1:
-                    allowed[ident] = set()
-                elif owners and owners[0][0] in apis:
-                    allowed[ident] = signatures_of(owners[0][0]).get(ident, set())
-                else:
-                    allowed[ident] = None
-            if allowed[ident] is None or tuple(method[2]) in allowed[ident]:
-                kept.append(method)
-        merged[klass] = kept
-
-
-# Directive et déclaration `using` de PREMIER NIVEAU : `using namespace geo;`, `using
-# util::doubler;` (nom qualifié, au moins un `::`). Un alias `using T = int;` n'en est pas une.
-CPP_USING_NAMESPACE = re.compile(r"^[ \t]*using\s+namespace\s+(?:::\s*)?(\w+(?:\s*::\s*\w+)*)\s*;",
-                                 re.M)
-CPP_USING_DECLARATION = re.compile(r"^[ \t]*using\s+(?:::\s*)?(\w+(?:\s*::\s*\w+)*)\s*::\s*(\w+)\s*;",
-                                   re.M)
-CPP_NAMED_NAMESPACE = re.compile(r"\bnamespace\s+(\w+(?:\s*::\s*\w+)*)\s*\{")
-
-
-def cpp_namespace_blocks(source, wanted=None):
-    """Corps des espaces de noms NOMMÉS → [(nom complet, début, fin)], dans l'ordre. PURE (testée).
-
-    Le nom complet suit l'imbrication : `namespace a { namespace b {` et `namespace a::b {` donnent
-    tous deux `a::b`. Un espace de noms rouvert donne un bloc par ouverture. `wanted` (noms
-    complets) : seulement les blocs de ces noms.
-
-    Les noms ne sont pas recopiés de niveau en niveau : chaque bloc désigne un nœud d'un arbre
-    (parent, mot), et un nom complet n'est reconstruit que s'il est demandé. Recopié à chaque
-    niveau, `namespace a{` imbriqué 8 000 fois construisait 8 000 noms de 16 000 caractères en
-    moyenne — 103 Mo et 0,8 s par cas, avant toute compilation (revue #246)."""
-    src_text = source or ""
-    nodes = {}            # (nœud parent, mot) -> nœud ; 0 est la racine
-    chain = [None]        # nœud -> (nœud parent, mot)
-    placed, stack = [], []
-    for hit in CPP_NAMED_NAMESPACE.finditer(src_text):
-        begin = hit.end() - 1
-        finish = block_end(src_text, begin)
-        while stack and stack[-1][0] <= hit.start():
-            stack.pop()
-        node = stack[-1][1] if stack else 0
-        for word in re.sub(r"\s+", "", hit.group(1)).split("::"):
-            child = nodes.get((node, word))
-            if child is None:
-                child = nodes[(node, word)] = len(chain)
-                chain.append((node, word))
-            node = child
-        placed.append((node, begin, finish))
-        stack.append((finish, node))
-    if wanted is None:
-        names = {}
-        for node, _begin, _finish in placed:
-            if node not in names:
-                words = []
-                current = node
-                while current:
-                    current, word = chain[current]
-                    words.append(word)
-                names[node] = "::".join(reversed(words))
-    else:
-        # Nom demandé → son nœud, mot à mot depuis la racine : coût de la longueur du nom.
-        names = {}
-        for full in wanted:
-            node = 0
-            for word in full.split("::"):
-                node = nodes.get((node, word))
-                if node is None:
-                    break
-            if node:
-                names[node] = full
-    return [(names[node], begin, finish) for node, begin, finish in placed if node in names]
-
-
-def c_extract_api(extraction, cpp):
-    """API relayable d'un code C ou C++ (source blanchie) → (fonctions, classes, portées).
-    FONCTION PURE (testée) ; c'est l'extraction de run_c_rpc.
-
-    Bornes de la hiérarchie et des recherches de nom : UN budget pour toute la soumission,
-    premier niveau et espaces de noms importés (cf. cpp_check_hierarchy) — chaque extraction à
-    part repartait de zéro (revue #246, 64e tour)."""
-    budget = {}
-    obj_list = cpp_object_api(extraction, budget) if cpp else []
-    method_list = c_signatures(extraction, cpp=cpp)
-    scopes = {}
-    if cpp:
-        # Fonctions et classes d'un espace de noms amenées au premier niveau par `using` (cf.
-        # cpp_namespace_imports) : relayées sous le nom que le harnais écrit.
-        ns_methods, ns_objects, scopes = cpp_namespace_imports(extraction, method_list, obj_list,
-                                                             budget)
-        method_list = method_list + ns_methods
-        obj_list = obj_list + ns_objects
-    return method_list, obj_list, scopes
-
-
-# Texte des blocs d'espaces de noms extraits, en multiples de la source (cpp_namespace_imports).
-MAX_NAMESPACE_REREAD = 4
-
-
-def cpp_namespace_imports(source, method_list=(), obj_list=(), budget=None):
-    """Fonctions et classes d'un espace de noms NOMMÉ amenées au premier niveau par `using`.
-    FONCTION PURE (testée). Rend (fonctions, classes, portées) à ajouter à l'API.
-
-    `using namespace geo;` ou `using util::doubler;` au premier niveau : le harnais écrit
-    `doubler(4)`, comme l'étudiant dans son `main`, mais l'extraction écartait tout espace de
-    noms nommé (cf. cpp_namespace_spans) — « Le harnais ne compile pas », 0 sur une réponse
-    juste (revue #246). Le bouchon du noteur porte le nom tel que le harnais l'écrit ; le
-    serveur appelle par le nom QUALIFIÉ (`::util::doubler`, `::geo::Rect`), qui ne dépend ni de
-    l'ordre des `using` ni d'un homonyme d'un autre espace de noms. `portées` : (nom, types) →
-    espace de noms pour une fonction, nom → espace de noms pour une classe.
-
-    Ce que le premier niveau déclare déjà (`method_list`, `obj_list`) l'emporte, comme pour la
-    recherche qualifiée `::f` de C++ ; `std` n'est jamais importé (ce n'est pas du code soumis)."""
-    src_text = source or ""
-    depths = _closings(src_text)[0] if src_text else []
-    imports = []          # (espace de noms, nom ou None pour tout l'espace)
-    for hit in CPP_USING_NAMESPACE.finditer(src_text):
-        if depths[hit.start(1)] == 0:
-            imports.append((re.sub(r"\s+", "", hit.group(1)), None))
-    for hit in CPP_USING_DECLARATION.finditer(src_text):
-        if depths[hit.start(1)] == 0:
-            imports.append((re.sub(r"\s+", "", hit.group(1)), hit.group(2)))
-    imports = [(space, name) for space, name in dict.fromkeys(imports)
-               if space != "std" and not space.startswith("std::")]
-    if not imports:
-        return [], [], {}
-    # Blocs indexés par nom complet : comparer chaque `using` à chaque bloc coûtait leur produit.
-    blocks = {}
-    for full, begin, finish in cpp_namespace_blocks(src_text, {space for space, _ in imports}):
-        blocks.setdefault(full, []).append((begin, finish))
-    seen_methods = {(m[1], tuple(m[2])) for m in method_list}
-    seen_classes = {o[0] for o in obj_list}
-    methods, objects, scopes = [], [], {}
-    extracted = {}
-    # Un budget pour tous les blocs, même sans appelant qui le fournit (cf. cpp_check_hierarchy).
-    budget = {} if budget is None else budget
-    # Le corps d'un espace de noms contient ceux qu'il imbrique : importer n0, n0::n1, …,
-    # n0::…::n119 réanalysait 120 fois le même texte (4 s par cas, revue #246, 65e tour). Le
-    # texte extrait en tout est borné à MAX_NAMESPACE_REREAD fois la source.
-    reread = 0
-    for space, name in imports:
-        for begin, finish in blocks.get(space, ()):
-            if (begin, finish) not in extracted:
-                reread += finish - begin
-                if reread > MAX_NAMESPACE_REREAD * max(len(src_text), 1000):
-                    raise SubmissionRefused(
-                        "Espaces de noms imbriqués trop nombreux pour la notation : les blocs "
-                        "importés par `using` reprennent plus de %d fois la taille du code. "
-                        "Importez moins d'espaces de noms imbriqués, ou écrivez les fonctions "
-                        "notées au premier niveau." % MAX_NAMESPACE_REREAD)
-                # Extraites UNE fois par bloc, et rangées par nom : une déclaration `using
-                # util::f;` ne parcourt que les `f` du bloc, pas toutes ses fonctions.
-                body = src_text[begin + 1:finish]
-                by_name = {}
-                for method in c_signatures(body, cpp=True):
-                    by_name.setdefault(method[1], []).append(method)
-                found = cpp_object_api(body, budget)
-                extracted[(begin, finish)] = (by_name, found, {o[0]: [o] for o in found})
-            by_name, found_objects, objects_by_name = extracted[(begin, finish)]
-            chosen = ([m for group in by_name.values() for m in group] if name is None
-                      else by_name.get(name, []))
-            for method in chosen:
-                key = (method[1], tuple(method[2]))
-                if key not in seen_methods:
-                    seen_methods.add(key)
-                    methods.append(method)
-                    scopes[key] = space
-            for obj in found_objects if name is None else objects_by_name.get(name, []):
-                if obj[0] not in seen_classes:
-                    seen_classes.add(obj[0])
-                    objects.append(obj)
-                    scopes[obj[0]] = space
-    return methods, objects, scopes
-
-
-# Fonction ou méthode à type de retour DÉDUIT : `auto f(int n) {` (ou `decltype(auto)`), sans
-# `->` avant le corps. Qualificatifs bornés comme dans C_FUNC.
-CPP_DEDUCED_RETURN = re.compile(
-    r"^[ \t]*" + C_ATTRIBUTES
-    + r"(?:(?:static|inline|constexpr|consteval|friend)\s+){0,8}"
-    r"(?:decltype\s*\(\s*auto\s*\)|auto)\s+(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?(?:&{1,2}\s*)?"
-    r"(?:noexcept(?:\s*\([^()]*\))?\s*)?(?:(?:override|final)\s*){0,2}\{", re.M)
-
-
-def cpp_deduced_return_refusal(source, harness_code, method_list=(), obj_list=()):
-    """Refus d'une fonction ou méthode à retour DÉDUIT que le harnais appelle, sinon None.
-    FONCTION PURE (testée).
-
-    `auto doubler(int n) { return n * 2; }` : le type rendu n'est connu que du compilateur, et
-    le bouchon du noteur, qui ne voit pas le code soumis, ne peut pas le déclarer — la fonction
-    était ignorée et le harnais ne compilait pas, sans dire pourquoi. Le refus nomme la forme et
-    dit quoi écrire. Seulement si le HARNAIS l'appelle — une fonction d'aide `auto` est libre —
-    et si aucune fonction ou méthode transportable du même nom n'est déjà relayée : appel libre
-    `doubler(` (ni `x.`, ni `->`, ni `::` devant : `std::max` n'appelle pas une `auto max`
-    soumise), appel de méthode `.aire(` ou `->aire(`."""
-    src_text = source or ""
-    hits = list(CPP_DEDUCED_RETURN.finditer(src_text))
-    if not hits:
-        return None
-    harness = blank_code(harness_code or "")
-    classes = span_cover(cpp_class_spans(src_text))
-    namespaces = span_cover(cpp_namespace_spans(src_text))
-    relayed = ({m[1] for m in method_list} | {o[0] for o in obj_list}
-               | {m[1] for o in obj_list for m in o[2]})
-    names = []
-    for hit in hits:
-        ident = hit.group(1)
-        # Filtre par les MOTS du harnais (ensemble en cache) d'abord : un motif compilé et
-        # cherché pour chacune de milliers de fonctions `auto` soumises coûtait leur produit.
-        if (ident in relayed or not harness_mentions(harness_code, ident)
-                or any(n == ident for n, _ in names)):
-            continue
-        if covered(classes, hit.start(1)):
-            called = re.search(r"(?:\.|->)\s*%s\s*\(" % re.escape(ident), harness)
-        elif covered(namespaces, hit.start(1)):
-            continue
-        else:
-            called = re.search(r"(?<![\w.:>])%s\s*\(" % re.escape(ident), harness)
-        if called:
-            names.append((ident, " ".join(hit.group(2).split())))
-    if not names:
-        return None
-    listed = ", ".join("« %s »" % n for n, _ in names)
-    ident, params = names[0]
-    return ("Type de retour déduit non pris en charge : %s %s déclarée%s avec « auto » sans type "
-            "de retour écrit, que la notation ne peut pas connaître sans compiler votre code. "
-            "Écrivez le type de retour (int, long ou double), par exemple « int %s(%s) { … } » "
-            "ou « auto %s(%s) -> int { … } »."
-            % (listed, "est" if len(names) == 1 else "sont",
-               "" if len(names) == 1 else "s", ident, params, ident, params))
-
-
-def _member_pieces(body, offset, depths, level):
-    """Corps de classe découpé en morceaux d'au plus UN membre chacun. FONCTION PURE (testée).
-
-    Coupe aux fins de ligne ET après chaque `;` ou `}` du niveau de la classe : sans cela, deux
-    membres sur une même ligne (`Rect(int w):w(w) {} int aire() {…}`) n'étaient vus que par le
-    premier, le constructeur faisait sauter la ligne, la méthode n'était pas proxifiée et une
-    réponse juste notait 0. `offset` est la position de `body` dans le source, `depths` vient de
-    code_depths (une `}` porte la profondeur APRÈS sa fermeture). Les morceaux, mis bout à bout,
-    redonnent `body`.
-
-    Une fin de ligne ne coupe qu'à parenthèses ÉQUILIBRÉES : un membre déclaré sur plusieurs
-    lignes (`Rect(int largeur,` puis `int hauteur)`) était coupé en deux, le constructeur vu comme
-    déclaré mais pas lu, et la classe n'était plus proxifiée — 0 sur une réponse juste. Ni
-    après une ligne qui n'est qu'une TÊTE de déclaration (`int`, `[[nodiscard]]`, `virtual`,
-    puis le nom et les paramètres à la ligne suivante) : sans parenthèse, `;`, accolade, `=`
-    ni `:` (étiquette d'accès), et pas une directive du préprocesseur."""
-    pieces = []
-    start = 0
-    parens = 0
-    # Ce qu'il faut savoir du morceau en cours (body[start:i]) pour reconnaître une tête seule,
-    # tenu à jour caractère par caractère : son premier caractère non blanc, et s'il contient
-    # l'un de `();{}=:`. Le relire à chaque fin de ligne était quadratique (une seconde par cas
-    # pour 49 000 lignes `a` dans une structure, refaite à chaque cas hors de tout délai).
-    first = None
-    special = False
-    for i, c in enumerate(body):
-        if c == "(":
-            parens += 1
-        elif c == ")" and parens > 0:
-            parens -= 1
-        only_head = (c == chr(10) and parens == 0 and first is not None and first != "#"
-                     and not special)
-        cut = ((c == chr(10) and parens == 0 and not only_head)
-               or (c in ";}" and depths[offset + i] == level))
-        if cut:
-            pieces.append(body[start:i + 1])
-            start = i + 1
-            parens = 0
-            first, special = None, False
-        else:
-            if first is None and not c.isspace():
-                first = c
-            if c in "();{}=:":
-                special = True
-    if start < len(body):
-        pieces.append(body[start:])
-    return pieces
-
-
-def _c_param_types(params):
-    """Types des parametres d'une signature C/C++, ou None si l'un n'est pas marshalable. PURE.
-
-    SEUL lecteur de parametres C/C++, pour les fonctions libres comme pour le chemin objet : deux
-    copies divergeaient (les pointeurs etaient ecartes dans l'une, pris pour un scalaire dans
-    l'autre). Pointeur, tableau ou reference -> None (pas de bouchon : `int *tab` n'est pas
-    `int`). `const` est ignore : `const int n` est un `int` pour l'appelant. La valeur par defaut
-    (`int b = 0`, C++) ne change pas le type vu par l'appelant : coupee, comme en C#
-    (comme en C#). Lue comme un morceau de plus, elle ecartait la fonction — et, pour un
-    constructeur, la classe entiere : une reponse juste etait notee 0."""
-    types = []
-    for param_group in [p.strip() for p in params.split(",") if p.strip() and p.strip() != "void"]:
-        # Référence CONSTANTE (`const int& x`) : le serveur passe une variable, qui s'y lie ; le
-        # type vu par l'appelant est le scalaire. Pas `int&` non constante : le bouchon passe
-        # par valeur, et une modification attendue par le harnais (`echange(a, b)`) serait
-        # perdue sans bruit — écartée, le harnais qui l'appelle ne compile pas (message au prof).
-        # Pas `&&` (une variable ne s'y lie pas), ni pointeur ni tableau.
-        if any(c in param_group for c in "*[") or "&&" in param_group:
-            return None
-        if "&" in param_group:
-            if "const" not in param_group.split("=")[0].split("&")[0].split():
-                return None
-            param_group = param_group.replace("&", " ")
-        pieces = [m for m in param_group.split("=")[0].split() if m != "const"]
-        # Un type SEUL (parametre sans nom : `Rect(int, int);`, declaration dans la classe et
-        # definition dehors — l'ecriture C++ la plus courante), ou un type et un NOM. Le type
-        # peut s'ecrire en plusieurs mots (`long int`, `signed`) ; `long double`, `unsigned int`
-        # et `long long` ne sont pas transportables : `long double` passait pour un `long`, le
-        # bouchon tronquait 2.5 a 2, faux verdict muet.
-        n_words = 0
-        while n_words < len(pieces) and pieces[n_words] in C_TYPE_WORDS:
-            n_words += 1
-        scalar = c_scalar_type(" ".join(pieces[:n_words]))
-        if scalar is None or len(pieces) - n_words > 1:
-            return None
-        types.append(scalar)
-    return types
-
-
-def cpp_object_stub(obj_list):
-    """Bouchons OBJET C++ : classe à poignée, constructeurs et méthodes relayés. PURE (testée).
-
-    Les fonctions de la libc sont appelées QUALIFIÉES (`::atoi`, `::snprintf`) : dans le corps
-    d'un membre, une méthode soumise du même nom l'emportait sur la fonction globale."""
-    pieces = []
-    for klass, ctors, method_list in obj_list:
-        # Copie et affectation SUPPRIMÉES : implicites, elles copiaient la seule poignée — deux
-        # variables du harnais désignaient le même objet chez l'étudiant, sans jamais appeler son
-        # constructeur de copie ni son operator= (une copie fausse réussissait, une juste
-        # échouait). Un harnais qui copie ne compile plus : diagnostic pour l'enseignant (sonde
-        # de publication) et cas à revoir, jamais un faux verdict. C++20 : `K a = K(2);` reste
-        # permis (élision garantie).
-        body = ["class %s {" % klass, "    int __h;", "public:",
-                "    %s(const %s&) = delete;" % (klass, klass),
-                "    %s& operator=(const %s&) = delete;" % (klass, klass)]
-        for types in ctors:
-            params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-            fmt = "".join("|" + C_TYPES[t] for t in types)
-            args = "".join(", a%d" % i for i in range(len(types)))
-            body += ["    %s(%s) {" % (klass, params),
-                      "        char id[40], requete[4096];",
-                      "        moodit_identifiant(id);",
-                      '        ::snprintf(requete, sizeof requete, "%%s|new|%s%s", id%s);'
-                      % (c_dispatch_key(klass, types), fmt, args),
-                      "        moodit_envoie(requete);",
-                      "        __h = ::atoi(moodit_valeur(id));",
-                      "    }"]
-        for ret, ident, types in method_list:
-            params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
-            fmt = "".join("|" + C_TYPES[t] for t in types)
-            args = "".join(", a%d" % i for i in range(len(types)))
-            reader = C_READ[ret]
-            # `const` : le bouchon ne fait que lire sa poignée, et un harnais valide qui appelle
-            # la méthode sur un objet `const` (`const Rect r(2, 3);`, lambda sur `const Rect&`)
-            # ne compilait plus — question juste bloquée à la publication.
-            body += ["    %s %s(%s) const {" % (ret, ident, params),
-                      "        char id[40], requete[4096];",
-                      "        moodit_identifiant(id);",
-                      '        ::snprintf(requete, sizeof requete, "%%s|method|%s.%s|%%d%s", id, __h%s);'
-                      % (klass, c_dispatch_key(ident, types), fmt, args),
-                      "        moodit_envoie(requete);",
-                      "        return ::%s(moodit_valeur(id));" % reader,
-                      "    }"]
-        body.append("};")
-        pieces.append("\n".join(body))
-    return "\n\n".join(pieces)
-
-
 def c_dispatch_key(ident, types):
     """Cle d'aiguillage C/C++ : NOM ET TYPES, `Rect(int,int)`. PURE (testee).
 
@@ -7222,88 +5051,16 @@ def c_dispatch_key(ident, types):
 C_SERVER_KEYWORDS = ("static", "extern", "const", "char", "int", "long", "double", "void", "if",
                      "else", "return", "while", "for", "sizeof", "new", "template", "class",
                      "constexpr")
+# Mots du serveur C++ (cpp_server_source) en plus : un `#define requires …` ou `#define auto …`
+# soumis ne les détourne pas — chacun est #undef après le code soumis.
+CPP_SERVER_KEYWORDS = C_SERVER_KEYWORDS + (
+    "auto", "break", "catch", "continue", "decltype", "delete", "dynamic_cast", "static_cast",
+    "const_cast", "reinterpret_cast", "requires", "struct", "try", "typename", "unsigned", "signed",
+    "using", "bool", "true", "false", "nullptr", "operator", "float", "short", "throw", "noexcept",
+    "this", "std", "virtual", "explicit", "enum", "namespace", "typedef")
 
 # Lecture d'un argument côté SERVEUR : fonctions du runtime sans en-tête (C_SERVER_RUNTIME).
 C_SERVER_READ = {"int": "moodit_lit_int", "long": "moodit_lit_long", "double": "moodit_lit_double"}
-
-
-def cpp_object_dispatch(obj_list, scopes=None):
-    """Aiguillage OBJET côté étudiant : une table PAR CLASSE, construction réelle. PURE (testée).
-
-    Table de pointeurs et `new`, sans `<vector>` : le serveur n'inclut AUCUN en-tête (cf.
-    C_SERVER_RUNTIME), et `new K(…)` ne demande à la classe ni copie ni déplacement. `scopes` :
-    classe → espace de noms d'une classe importée par `using` (cf. cpp_namespace_imports), que
-    le serveur nomme qualifiée (`::geo::Rect`) ; les identifiants `moodit_` gardent le nom nu."""
-    scopes = scopes or {}
-    stacks, branches = [], []
-    if obj_list:
-        # Construction VÉRIFIÉE à la compilation : une classe restée abstraite sans le déclarer
-        # (`Polygone` hérite d'un `aire() = 0` qu'elle ne redéfinit pas), ou dont le
-        # constructeur demandé n'est pas accessible, rendait `new K(…)` illégal — « Échec de
-        # compilation » dans du code que l'étudiant n'a pas écrit, 0 sur une réponse juste. Le
-        # trait intégré de gcc évite tout en-tête ; la branche écartée n'est pas instanciée.
-        # `moodit_A&...` : les arguments passés sont des VARIABLES (lvalues), comme dans
-        # `new moodit_K(moodit_x...)` ; tester des rvalues refusait à tort `Rect(int&, int&)`.
-        stacks.append("template <class moodit_K, class... moodit_A>\n"
-                      "static moodit_K *moodit_cree(moodit_A... moodit_x) {\n"
-                      "    if constexpr (__is_constructible(moodit_K, moodit_A&...)) {\n"
-                      # Sans argument : `new K` (initialisation PAR DÉFAUT, comme `K k;` du
-                      # harnais), pas `new K()` qui mettait les membres à zéro — un membre
-                      # oublié à l'initialisation passait pour juste.
-                      "        if constexpr (sizeof...(moodit_A) == 0) { return new moodit_K; }\n"
-                      "        else { return new moodit_K(moodit_x...); }\n"
-                      "    } else {\n"
-                      "        return 0;\n"
-                      "    }\n"
-                      "}")
-    for klass, ctors, method_list in obj_list:
-        # `::K` : avec un `using namespace std;` soumis, une classe `list` ou `pair` était
-        # ambiguë pour le serveur ; le nom qualifié désigne celle du code soumis.
-        typed = scopes[klass] + "::" + klass if klass in scopes else klass
-        stacks.append("static ::%s **moodit_objets_%s = 0;\nstatic int moodit_n_%s = 0;"
-                      % (typed, klass, klass))
-        for types in ctors:
-            reads = "\n".join(
-                "        %s moodit_a%d = %s(moodit_jeton());"
-                % (t, i, C_SERVER_READ[t])
-                for i, t in enumerate(types))
-            args = ", ".join("moodit_a%d" % i for i in range(len(types)))
-            branches.append("""    if (moodit_egal(moodit_op, "new") && moodit_egal(moodit_nom, "%s")) {
-%s
-        ::%s *moodit_o = moodit_cree< ::%s >(%s);
-        if (!moodit_o) {
-            moodit_printf("\\n%%s|err|construction impossible\\n", moodit_id);
-            moodit_fflush(moodit_stdout);
-            return;
-        }
-        moodit_objets_%s = (::%s **) moodit_realloc(
-            moodit_objets_%s, (moodit_n_%s + 1) * sizeof(::%s *));
-        moodit_objets_%s[moodit_n_%s++] = moodit_o;
-        moodit_printf("\\n%%s|ok|%%d\\n", moodit_id, moodit_n_%s - 1);
-        moodit_fflush(moodit_stdout);
-        return;
-    }""" % (c_dispatch_key(klass, types), reads, typed, typed, args, klass, typed, klass, klass,
-            typed, klass, klass, klass))
-        for ret, ident, types in method_list:
-            reads = "\n".join(
-                "        %s moodit_a%d = %s(moodit_jeton());"
-                % (t, i, C_SERVER_READ[t])
-                for i, t in enumerate(types))
-            args = ", ".join("moodit_a%d" % i for i in range(len(types)))
-            branches.append("""    if (moodit_egal(moodit_op, "method") && moodit_egal(moodit_nom, "%s.%s")) {
-        int moodit_h = moodit_lit_int(moodit_jeton());
-        if (moodit_h < 0 || moodit_h >= moodit_n_%s) {
-            moodit_printf("\\n%%s|err|objet inconnu\\n", moodit_id);
-            moodit_fflush(moodit_stdout);
-            return;
-        }
-%s
-        moodit_printf("\\n%%s|ok|%s\\n", moodit_id, (%s) moodit_objets_%s[moodit_h]->%s(%s));
-        moodit_fflush(moodit_stdout);
-        return;
-    }""" % (klass, c_dispatch_key(ident, types), klass, reads, C_TYPES[ret], ret, klass, ident,
-            args))
-    return "\n".join(stacks), "\n\n".join(branches)
 
 
 C_RUNTIME = r'''
@@ -7350,6 +5107,10 @@ static const char *moodit_valeur(const char *id) {
 
 
 C_GRADER_HEADER = "#include <math.h>\n#include <stdbool.h>\n"
+# En-têtes du NOTEUR C++ en plus : relais des exceptions (<exception>, <stdexcept>) et runtime
+# des bouchons (CPP_GRADER_RUNTIME). La sonde des noms réservés les reprend (c_probe_source).
+CPP_GRADER_INCLUDES = ("#include <exception>\n#include <stdexcept>\n#include <string>\n"
+                       "#include <unordered_map>\n#include <type_traits>\n")
 
 
 def c_grader_header(cpp=False):
@@ -7359,7 +5120,7 @@ def c_grader_header(cpp=False):
     `offsetof`, `ptrdiff_t`, `max_align_t`, `nullptr_t`… — absente de la sonde, une fonction
     soumise de ce nom que le harnais emploie donnait « Le harnais ne compile pas » au lieu du
     refus qui la nomme."""
-    return C_GRADER_HEADER + ("#include <exception>\n" if cpp else "")
+    return C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "")
 
 
 def c_harness_headers(cpp=False):
@@ -7444,9 +5205,10 @@ def implementation_reserved_message(names, cpp=False, classes=()):
             % (listed, "C++" if cpp else "C", rule))
 
 
-def c_reserved_names(names, compiler, std, case_dir, env, classes=()):
+def c_reserved_names(names, compiler, std, case_dir, env, classes=(), deadline=None):
     """Noms de `names` reserves a l'implementation, ou deja declares par les en-tetes du noteur
-    (sonde -fsyntax-only, root).
+    (sonde -fsyntax-only, root). `deadline` : échéance (time.monotonic) PARTAGÉE par les sondes
+    d'un même cas (run_c_rpc en fait deux en C++) ; par défaut, C_PROBE_BUDGET_S dès l'appel.
 
     Une seule compilation dans le cas courant (aucun nom reserve) ; en cas d'echec, une sonde
     par nom pour nommer les fautifs dans le message — C_PROBE_MAX au plus, le reste en UNE
@@ -7470,7 +5232,8 @@ def c_reserved_names(names, compiler, std, case_dir, env, classes=()):
     # d'une compilation (90 s), que le mur du conteneur ne budgétait pas. Une sonde EXPIRÉE ne
     # dit rien du nom : la compter comme un refus accusait un nom innocent ; le cas est
     # interrompu (ToolAborted), à rejouer.
-    deadline = time.monotonic() + C_PROBE_BUDGET_S
+    if deadline is None:
+        deadline = time.monotonic() + C_PROBE_BUDGET_S
 
     def compiles(subset):
         remaining = deadline - time.monotonic()
@@ -7567,12 +5330,9 @@ def c_linked_symbols_message(linked):
 
 
 def go_predeclared_message(reserved):
-    """Refus d'un nom de paquet Go qui masque un identifiant prédéclaré. PURE (testée).
-    Deux causes réunies dans `reserved` : un nom (fonction, type, variable ou constante —
-    `type string struct{}`, `const true = 1`) qui empêcherait le serveur généré de compiler
-    (go_server_hidden), et un identifiant prédéclaré que le HARNAIS emploie (go_hidden_names :
-    `func max` quand le harnais écrit `max(...)`), qu'il appellerait à la place de l'intégré.
-    Nom neutre, programme de correction."""
+    """Refus d'un identifiant prédéclaré redéclaré au niveau du paquet (go_refusal) : nom de
+    type (le code généré écrit ses signatures avec eux) ou autre identifiant que le harnais
+    emploie. PURE (testée). Nom neutre, programme de correction."""
     return reserved_name_message(reserved, "le langage Go (identifiant prédéclaré)",
                                  neutral=True, recipient="programme de correction")
 
@@ -7630,8 +5390,9 @@ static int moodit_protege(int (*moodit_h)(void)) {
 '''
 
 
-def c_grader_source(methods, harness_code, nonce, cpp=False, obj_list=()):
-    """Programme NOTEUR C/C++ : bouchons typés + harnais booléen + nonce. PURE (testée)."""
+def c_grader_source(methods, harness_code, nonce):
+    """Programme NOTEUR C : bouchons typés + harnais booléen + nonce. PURE (testée). (C++ :
+    cpp_grader_source.)"""
     stubs = []
     for ret, ident, types in methods:
         params = ", ".join("%s a%d" % (t, i) for i, t in enumerate(types))
@@ -7653,10 +5414,10 @@ def c_grader_source(methods, harness_code, nonce, cpp=False, obj_list=()):
     # (c_reserved_names). Sinon le #define detournait vers le code note les `fabs`, `sqrt`,
     # `isnan`… que le harnais utilise comme OUTILS, et une `fabs` soumise qui renvoie 0
     # faisait passer `fabs(f(x) - attendu) < 1e-9` quel que soit f.
-    header = c_grader_header(cpp)
+    header = c_grader_header(False)
     renames = "".join("#define %s moodit_f_%s\n" % (n, n)
                          for n in dict.fromkeys(ident for _, ident, _ in methods))
-    return header + C_RUNTIME + (CPP_GRADER_GUARD if cpp else "") + r'''
+    return header + C_RUNTIME + r'''
 /* Identifiant IMPREVISIBLE par appel, tire de /dev/urandom : sans lui, le code note pouvait
    imprimer la reponse attendue AVANT la question et faire passer un code faux. */
 static void moodit_identifiant(char *sortie) {
@@ -7671,14 +5432,14 @@ static void moodit_identifiant(char *sortie) {
     sortie[16] = '\0';
 }
 
-''' + "\n\n".join(stubs) + "\n\n" + renames + cpp_object_stub(obj_list) + r'''
+''' + "\n\n".join(stubs) + "\n\n" + renames + r'''
 
 static int moodit_harnais(void) {
 ''' + harness_verbatim(harness_code) + r'''
 }
 
 int main(void) {
-    if (''' + ("moodit_protege(moodit_harnais)" if cpp else "moodit_harnais()") + r''') {
+    if (moodit_harnais()) {
         fputc(10, stderr);
         fputs("''' + nonce + r'''", stderr);
         fputc(10, stderr);
@@ -7795,14 +5556,12 @@ def c_binary_linked_symbols(code, expired, nm_out):
         return []
 
 
-def c_server_source(methods, student_source, cpp=False, obj_list=(), scopes=None):
-    """Programme ÉTUDIANT C/C++ : son code (main renommé) + aiguillage typé. PURE (testée).
+def c_server_source(methods, student_source):
+    """Programme ÉTUDIANT C : son code (main renommé) + aiguillage typé. PURE (testée). (C++ :
+    cpp_server_source.)
 
     Après le code soumis, le serveur n'emploie QUE des mots-clés, des noms `moodit_` et les
-    noms des fonctions et classes soumises (cf. C_SERVER_RUNTIME). `scopes` (C++) : espace de
-    noms des fonctions et classes importées par `using` (cf. cpp_namespace_imports), appelées
-    par leur nom qualifié."""
-    scopes = scopes or {}
+    noms des fonctions soumises (cf. C_SERVER_RUNTIME)."""
     branches = []
     for ret, ident, types in methods:
         reads = []
@@ -7812,30 +5571,23 @@ def c_server_source(methods, student_source, cpp=False, obj_list=(), scopes=None
         # fonction du même nom. Avec `id`, `op`, `nom` et `a0`, une `int id(int x)` soumise
         # devenait un appel sur un `const char *` — le programme de l'étudiant ne compilait plus.
         args = ", ".join("moodit_a%d" % i for i in range(len(types)))
-        # En C++, appel QUALIFIÉ `::f(…)` : avec un `using namespace std;` soumis, une fonction
-        # `divides`, `modulus`, `plus` ou `identity` portait le nom d'un type de la bibliothèque
-        # et l'appel nu du serveur était ambigu — la réponse ne compilait plus.
-        scope = "::" if cpp else ""
-        if cpp and (ident, tuple(types)) in scopes:
-            scope = "::" + scopes[(ident, tuple(types))] + "::"
         branches.append("""    if (moodit_egal(moodit_op, "call") && moodit_egal(moodit_nom, "%s")) {
 %s
         moodit_printf("\\n%%s|ok|%s\\n", moodit_id, (%s) %s%s(%s));
         moodit_fflush(moodit_stdout);
         return;
-    }""" % (c_dispatch_key(ident, types), "\n".join(reads), C_TYPES[ret], ret, scope, ident,
+    }""" % (c_dispatch_key(ident, types), "\n".join(reads), C_TYPES[ret], ret, "", ident,
             args))
-    stacks, object_branches = cpp_object_dispatch(obj_list, scopes)
     return ("#define main __moodit_student_main\n"
             + (student_source or "")
             + "\n#undef main\n"
             + "".join("#undef %s\n" % word for word in C_SERVER_KEYWORDS)
-            + C_SERVER_RUNTIME + stacks + r"""
+            + C_SERVER_RUNTIME + r"""
 
-/* Protocole : id|op|nom|[poignée]|args… — `op` vaut call, new ou method. */
+/* Protocole : id|op|nom|args… — `op` vaut call. */
 static void moodit_traite(const char *moodit_id, const char *moodit_op,
                           const char *moodit_nom) {
-""" + "\n".join(branches) + "\n\n" + object_branches + r"""
+""" + "\n".join(branches) + "\n" + r"""
     moodit_printf("\n%s|err|fonction inconnue\n", moodit_id);
     moodit_fflush(moodit_stdout);
 }
@@ -9595,8 +7347,6 @@ def cs_stub_source(model, main=None):
 def cs_model_namespaces(model):
     """Espaces de noms des types de premier niveau du code soumis. PURE."""
     return sorted({t["ns"] for t in model.values() if t["outer"] is None and t["ns"]})
-
-
 
 
 def cs_model_size(model):
@@ -11552,121 +9302,2117 @@ def finish_rpc_pair(case_dir, env, timeout_s, case_index, grader_src, grader_bin
     return CaseOutcome(passed, detail, ran=True, killed=grader_dead), None
 
 
-C_CONDITIONAL = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else)\b", re.M)
-# `# 12 "fichier" 1 3` : groupe 1 le fichier, groupe 2 les drapeaux (1 entrée dans une
-# inclusion, 2 retour au fichier qui incluait).
-C_LINE_MARKER = re.compile(r'#\s*\d+\s+"((?:[^"\\]|\\.)*)"((?:[ \t]+\d+)*)')
-# Le préprocesseur seul est rapide ; une bombe d'inclusions ou de macros, elle, tiendrait la
-# compilation réelle jusqu'à son délai : on ne lui en laisse pas autant ici, sans conclure.
-C_PREPROCESS_TIMEOUT_S = 10
-C_PREPROCESS_CAP = 16 * 1024 * 1024
-# Une fois par job : les cas d'un job ont le même code soumis (comme compile_student).
-C_PREPROCESSED = {}
+# ───────────── C et C++ : API lue par clang (cpp_api.py), POO complète en C++ ─────────────
+# L'API n'est plus devinée dans le texte : libclang lit le code soumis (préprocesseur compris)
+# et en sort l'inventaire — fonctions, classes, hiérarchie, templates, surcharges, valeurs par
+# défaut, champs, enums, exceptions. En C++, les bouchons reproduisent tout (polymorphisme,
+# templates instanciés pour ce qu'emploie le harnais, copie, déplacement, affectation et
+# destruction relayées : vraie sémantique de valeur), et le serveur relaie les exceptions.
+CPP_API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpp_api.py")
 
 
-def c_student_segment(preprocessed, file_name, budget=None, char_budget=None):
-    """Lignes du fichier soumis LUI-MÊME (`file_name` au niveau 0 des inclusions) dans la sortie
-    de `gcc -E`, ou None si elles dépassent `budget` octets. FONCTION PURE (testée).
+CPP_SCALARS = {
+    "int", "long", "long long", "short", "unsigned int", "unsigned long", "unsigned long long",
+    "unsigned short", "double", "float", "long double", "bool", "char", "signed char",
+    "unsigned char",
+}
 
-    `preprocessed` : un texte (tests), ou un itérable de lignes en OCTETS — le fichier `pp.i`
-    ouvert en binaire, lu en flux : rien d'autre que les lignes gardées n'est retenu, et la
-    lecture s'arrête au premier octet au-delà du budget. Décoder puis découper toute la sortie
-    (jusqu'à 16 Mio) coûtait plus de 500 Mio au superviseur pour 90 Ko de code soumis (lignes
-    courtes en masse), et le bloquait sans JSON dans un conteneur à 512 Mo (revue #246).
 
-    La pile des inclusions suit les drapeaux des marqueurs (1 empile, 2 dépile). Sans elle, un
-    fichier qui s'inclut lui-même (`#if __INCLUDE_LEVEL__ < 150 && __has_include("pp.cpp")`,
-    faux à la vraie compilation) était compté à chaque niveau : 97 Ko devenaient 14 Mo, que
-    l'extraction en Python lisait jusqu'au mur du conteneur — mort sans verdict (revue #246).
-    Un `#line` soumis peut tromper la pile ; le budget, lui, borne tout.
+# Nom C++ accepté dans le noteur : identifiant ASCII, ni réservé à l'implémentation (`__`,
+# `_Majuscule`), ni préfixé `moodit` (runtime du noteur et du serveur). Tout nom qui entre dans
+# le noteur passe par là : rien d'autre du code soumis n'y est recopié.
+CPP_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,200}\Z")
+# Opérateurs relayés (membres ou libres), écrits tels quels après `operator`.
+CPP_OPERATORS = frozenset("""
+== != < > <= >= + - * / % ^ & | ~ ! += -= *= /= %= ^= &= |= << >> <<= >>= && || ++ -- [] ()
+""".split()) | {"="}
+# Exceptions de la bibliothèque standard relayées par leur type (cpp_api : déclarées dans le code
+# soumis ; le noteur inclut <stdexcept>), de la plus précise à la plus générale.
+CPP_STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domain_error",
+                      "range_error", "overflow_error", "underflow_error", "logic_error",
+                      "runtime_error", "exception")
 
-    `char_budget` borne AUSSI le nombre de CARACTÈRES gardés : le budget en octets laissait
-    passer, pour un code soumis rempli de caractères de quatre octets (écartés par une branche
-    `#if 0`), un segment ASCII jusqu'à quatre fois plus long que le code soumis lui-même — et
-    l'extraction, puis les bouchons générés, d'autant (avant toute compilation)."""
-    if isinstance(preprocessed, str):
-        lines = [line.encode("utf-8") for line in preprocessed.splitlines()]
-    else:
-        lines = preprocessed or ()
-    keep, stack, kept, kept_chars = [], [], 0, 0
-    for raw in lines:
-        marker = None
-        if raw.startswith(b"#"):
-            marker = C_LINE_MARKER.match(raw[:4096].decode("utf-8", "replace"))
-        if marker:
-            name, flags = marker.group(1), marker.group(2).split()
-            if "1" in flags:
-                stack.append(name)
-            elif "2" in flags:
-                if stack:
-                    stack.pop()
-                if stack:
-                    stack[-1] = name
+
+def cpp_name_ok(name):
+    """Nom utilisable dans le noteur (CPP_NAME). PURE (testée)."""
+    return (isinstance(name, str) and CPP_NAME.match(name) is not None
+            and not name.lower().startswith("moodit") and CPP_IMPL_RESERVED.search(name) is None)
+
+
+def cpp_member_name_ok(name):
+    """Nom de fonction ou de méthode : identifiant, ou `operator` suivi d'un opérateur relayé."""
+    if isinstance(name, str) and name.startswith("operator") and not cpp_name_ok(name):
+        return name[len("operator"):].strip() in CPP_OPERATORS
+    return cpp_name_ok(name)
+
+
+def cpp_std_exception(name):
+    return isinstance(name, str) and name in CPP_STD_EXCEPTIONS
+
+
+def cpp_scalar(name):
+    """Type scalaire C++ transportable (CPP_SCALARS)."""
+    return isinstance(name, str) and name in CPP_SCALARS
+
+
+def cpp_names_ok(names):
+    """Liste de noms C++ valides (espace de noms, chemin d'un `using`)."""
+    return isinstance(names, list) and len(names) <= 32 and all(cpp_name_ok(n) for n in names)
+
+
+class CppModel:
+    """Modèle C++ de l'inventaire de cpp_api.py : VALIDÉ ici (noms, références de type), car
+    l'inventaire est produit sous l'UID étudiant. Une entrée invalide est écartée, jamais
+    recopiée."""
+
+    def __init__(self, inv):
+        inv = inv if isinstance(inv, dict) else {}
+
+        def listed(key):
+            value = inv.get(key)
+            return value if isinstance(value, list) else []
+        raw = [t for t in listed("types") if isinstance(t, dict)]
+        self.std_exceptions = [e for e in listed("std_exceptions") if cpp_std_exception(e)]
+        self.types = {}
+        for t in raw:
+            if (t.get("skip") or not isinstance(t.get("usr"), str) or not cpp_name_ok(t.get("name"))
+                    or not cpp_names_ok(t.setdefault("ns", []))
+                    or not (t.setdefault("outer", None) is None or isinstance(t["outer"], str))
+                    or t.get("kind") not in ("class", "struct", "union", "enum")):
+                continue
+            t.setdefault("tparams", [])
+            if t["tparams"] is None or not all(
+                    isinstance(p, list) and len(p) >= 2 and cpp_name_ok(p[1])
+                    and (p[0] == "type" or (p[0] == "value" and len(p) >= 3 and cpp_scalar(p[2])))
+                    for p in t["tparams"]):
+                continue
+            for p in t["tparams"]:
+                while len(p) < 4:
+                    p.append(None)
+            self.types[t["usr"]] = t
+        # Englobants : présents, finis, ni template ni union (définition hors de l'englobant).
+        changed = True
+        while changed:
+            changed = False
+            for usr, t in list(self.types.items()):
+                outer = t.get("outer")
+                chain, cur, ok = set(), outer, True
+                while cur is not None:
+                    if cur in chain or cur not in self.types or self.types[cur]["tparams"] or \
+                            self.types[cur]["kind"] in ("enum", "union") or len(chain) > 32:
+                        ok = False
+                        break
+                    chain.add(cur)
+                    cur = self.types[cur].get("outer")
+                if not ok or (t["tparams"] and outer is not None):
+                    del self.types[usr]
+                    changed = True
+        for t in self.types.values():
+            if t["kind"] == "enum":
+                t["values"] = [v for v in t.get("values") or []
+                               if isinstance(v, list) and len(v) == 2 and cpp_name_ok(v[0])
+                               and isinstance(v[1], int)]
+                t["underlying"] = t.get("underlying") if cpp_scalar(t.get("underlying")) else None
+                continue
+            for key, kind in (("ctors", dict), ("methods", dict), ("fields", dict), ("bases", list),
+                              ("deleted", str), ("member_usings", dict)):
+                t[key] = [x for x in t.get(key) or [] if isinstance(x, kind)] \
+                    if isinstance(t.get(key) or [], list) else []
+        # `using` du code soumis reportés devant le harnais : seulement ceux de SES espaces de
+        # noms (`using namespace outils;`, `using outils::carre;`). Un `using namespace std;`
+        # soumis n'y entre pas : avec les en-têtes du noteur, une fonction soumise `plus` ou
+        # `divides` deviendrait ambiguë dans le harnais (std::plus de <functional>).
+        own = {tuple(t["ns"][:k]) for t in self.types.values() for k in range(1, len(t["ns"]) + 1)}
+        own |= {tuple(f["ns"][:k]) for f in listed("functions") if isinstance(f, dict)
+                and cpp_names_ok(f.get("ns", [])) for k in range(1, len(f.get("ns", [])) + 1)}
+        valid = [u for u in listed("usings")
+                 if isinstance(u, list) and len(u) == 2 and u[0] in ("namespace", "decl")
+                 and u[1] and cpp_names_ok(u[1])]
+        self.usings = [u for u in valid
+                       if tuple(u[1] if u[0] == "namespace" else u[1][:-1]) in own]
+        # `using namespace std;` / `using std::string;` du code soumis : le harnais écrit
+        # `string` comme dans le programme direct. Repris DANS le corps du harnais seulement
+        # (cpp_harness_usings), où un `using ::nom;` par nom soumis qu'il emploie fait gagner le
+        # nom de l'étudiant — sans ambiguïté avec un en-tête que seul le noteur inclut.
+        self.std_usings = [u for u in valid if u[1][0] == "std"
+                           and (u[0] == "decl" or u[1] == ["std"])]
+        # Références de type : toutes vers des types retenus, paramètres de template existants.
+        for t in self.types.values():
+            if t["kind"] == "enum":
+                continue
+            nt = len(t["tparams"])
+            t["methods"] = [m for m in t["methods"] if self.entry_ok(m, nt, True)]
+            t["ctors"] = [c for c in t["ctors"] if self.params_ok(c.get("params"), nt)]
+            t["fields"] = [f for f in t["fields"]
+                           if cpp_name_ok(f.get("name")) and self.ref_ok(f.get("type"), nt, 0)
+                           and f.get("type") != "void"]
+            # TOUTES les bases qui sont des types soumis, avec leur accès et leur virtualité : le
+            # bouchon reproduit la hiérarchie telle quelle (la recherche des noms du harnais est
+            # celle du code soumis). Une base de la bibliothèque standard parmi
+            # CPP_STD_EXCEPTIONS est gardée à part (bouchon dérivé).
+            t["bases_all"] = [[b[0], b[1], bool(b[2]) if len(b) > 2 else False] for b in t["bases"]
+                              if len(b) >= 2 and b[1] in ("public", "protected", "private")
+                              and self.ref_ok(b[0], nt, 0) and not isinstance(b[0], str)
+                              and b[0][0] == "t"]
+            # Une même base directe deux fois : le code soumis ne compilerait pas.
+            if len({repr(b[0]) for b in t["bases_all"]}) != len(t["bases_all"]):
+                t["bases_all"] = []
+            t["pubbases"] = [b[0] for b in t["bases_all"] if b[1] == "public"]
+            t["stdbase"] = next((b[0][1] for b in t["bases"]
+                                 if len(b) >= 2 and b[1] == "public"
+                                 and isinstance(b[0], list) and len(b[0]) == 2
+                                 and b[0][0] == "std" and cpp_std_exception(b[0][1])), None)
+            # `using Base::membre;` : reproduit dans le bouchon, même accès (base vérifiée plus
+            # bas, une fois tous les types lus : elle peut être indirecte, `using B::A::f;`).
+            t["member_usings"] = [u for u in t["member_usings"]
+                                  if isinstance(u.get("base"), list) and len(u["base"]) == 3
+                                  and u["base"][0] == "t" and isinstance(u["base"][2], list)
+                                  and u.get("access") in ("public", "protected", "private")
+                                  and (u.get("ctor") is True or (u.get("ctor") is False
+                                       and cpp_member_name_ok(u.get("name"))))]
+            t["deleted"] = [d for d in t["deleted"] if isinstance(d, str)]
+            for flag in ("abstract", "polymorphic", "final", "has_user_ctor"):
+                t[flag] = bool(t.get(flag))
+
+            # Affectation de copie ou de déplacement soumise : le bouchon a la sienne (relayée).
+            def own_assign(m, usr=t["usr"]):
+                if m["name"] != "operator=" or len(m["params"]) != 1:
+                    return False
+                p = m["params"][0][0]
+                inner = p[1] if not isinstance(p, str) and p[0] in ("cref", "ref", "rref") else p
+                return not isinstance(inner, str) and inner[0] == "t" and inner[1] == usr
+            t["methods"] = [m for m in t["methods"] if not own_assign(m)]
+            for k, m in enumerate(t["methods"]):
+                m["id"] = k
+        # Dédoublonnage (déclaration puis définition) : même nom, mêmes paramètres.
+        seen, funcs = {}, []
+        for f in listed("functions"):
+            if not isinstance(f, dict) or not self.entry_ok(f, 0, False) \
+                    or not cpp_names_ok(f.setdefault("ns", [])):
+                continue
+            key = (tuple(f["ns"]), f["name"], repr([p[0] for p in f["params"]]), repr(f["tparams"]))
+            if key in seen:
+                g = seen[key]
+                g["params"] = [[a[0], a[1] or b[1]] for a, b in zip(g["params"], f["params"])]
+                continue
+            seen[key] = f
+            funcs.append(f)
+        # `main` du code soumis : renommé dans le serveur, jamais relayé.
+        self.functions = [f for f in funcs if not (f["name"] == "main" and not f["ns"])]
+        for k, f in enumerate(self.functions):
+            f["id"] = k
+
+        # Constructeurs hérités (`using Base::Base;`) : ceux de la base, copie et déplacement
+        # exceptés (jamais hérités), deviennent ceux de la dérivée — le serveur construit la
+        # dérivée (`new D(…)`), jamais la base.
+        def ancestors(t, args=None, depth=0):
+            out = []
+            for b, _a, _v in t.get("bases_all", []) if depth < 32 else ():
+                b = cpp_subst(b, args) if args is not None else b
+                out.append(repr(b))
+                if b[1] in self.types:
+                    out.extend(ancestors(self.types[b[1]], b[2], depth + 1))
+            return out
+
+        for t in self.types.values():
+            if t["kind"] == "enum":
+                continue
+            known = set(ancestors(t))
+            t["member_usings"] = [u for u in t["member_usings"] if repr(u["base"]) in known]
+            for u in t["member_usings"]:
+                if u["ctor"] and u["base"][1] in self.types:
+                    base = self.types[u["base"][1]]
+                    for c in base.get("ctors") or []:
+                        if not c.get("copy") and not c.get("move"):
+                            params = [[cpp_subst(p[0], u["base"][2]), p[1]] for p in c["params"]]
+                            if all(repr(params) != repr(d["params"]) for d in t["ctors"]):
+                                t["ctors"].append({"params": params, "copy": False, "move": False,
+                                                   "explicit": c.get("explicit", False)})
+                                t["has_user_ctor"] = True
+            t["member_usings"] = [u for u in t["member_usings"] if not u["ctor"]]
+
+        # Surcharges qui ne diffèrent que par la qualification de l'objet (`int valeur() const`
+        # et `int valeur()`) : UN bouchon, const s'il en existe une const (appelable sur les
+        # deux). Le serveur appelle sur son objet non const, la version que le harnais aurait
+        # appelée sur le sien ; deux bouchons identiques ne compilaient pas, et la paire,
+        # ambiguë, était écartée — « has no member named » sur une réponse juste.
+        for t in self.types.values():
+            if t["kind"] == "enum":
+                continue
+            kept = {}
+            for m in t["methods"]:
+                key = (m["name"], m.get("static", False), repr(m["params"]), repr(m.get("ret")))
+                if key in kept:
+                    kept[key]["const"] = kept[key].get("const", False) or m.get("const", False)
                 else:
-                    stack = [name]
-            else:
-                stack = [name]
-        elif len(stack) == 1 and stack[0] == file_name:
-            kept += len(raw)
-            if budget is not None and kept > budget:
-                return None
-            line = raw.decode("utf-8", "replace").rstrip(chr(10))
-            kept_chars += len(line) + 1
-            if char_budget is not None and kept_chars > char_budget:
-                return None
-            keep.append(line)
-    return chr(10).join(keep)
+                    kept[key] = m
+            t["methods"] = list(kept.values())
+
+        # Arités appelables de chaque entrée, sans celles qu'une surcharge rend ambiguës.
+        def settle(entries):
+            dup = cpp_ambiguities(entries)
+            for e in entries:
+                e["ar"] = [a for a in cpp_arities(e["params"])
+                           if (e["name"], tuple(e.get("ns", ())), e.get("static", False), a,
+                               repr([p[0] for p in e["params"][:a]])) not in dup]
+        settle(self.functions)
+        for t in self.types.values():
+            if t["kind"] != "enum":
+                settle(t["methods"])
+                for c in t["ctors"]:
+                    c["name"] = ""
+                settle(t["ctors"])
+
+    def ref_ok(self, r, ntparams, nmparams, depth=0):
+        """Référence de type valide : scalaire, chaîne, ou composée de types retenus."""
+        if depth > 16:
+            return False
+        if isinstance(r, str):
+            return cpp_scalar(r) or r in ("string", "void")
+        if not isinstance(r, list) or not r:
+            return False
+        tag = r[0]
+        if tag == "cstr":
+            return len(r) == 1
+        if tag in ("cref", "ref", "rref", "ptr"):
+            return len(r) == 2 and r[1] != "void" and self.ref_ok(r[1], ntparams, nmparams, depth + 1)
+        if tag == "cptr":
+            return len(r) == 2 and isinstance(r[1], str) and cpp_scalar(r[1])
+        if tag == "tp":
+            return (len(r) == 3 and isinstance(r[2], int) and r[1] in (0, 1)
+                    and 0 <= r[2] < (ntparams if r[1] == 0 and ntparams else nmparams or ntparams))
+        if tag == "v":
+            return len(r) == 2 and isinstance(r[1], int) and not isinstance(r[1], bool)
+        if tag == "t":
+            if len(r) != 3 or not isinstance(r[1], str) or r[1] not in self.types \
+                    or not isinstance(r[2], list):
+                return False
+            target = self.types[r[1]]
+            if len(r[2]) > len(target["tparams"]):
+                return False
+            return all(self.ref_ok(a, ntparams, nmparams, depth + 1) for a in r[2])
+        return False
+
+    def params_ok(self, params, ntparams, nmparams=0):
+        return isinstance(params, list) and all(
+            isinstance(p, list) and len(p) == 2 and p[0] != "void"
+            and self.ref_ok(p[0], ntparams, nmparams) for p in params)
+
+    def entry_ok(self, e, ntparams, member):
+        tps = e.get("tparams")
+        if tps is None or not isinstance(tps, list) or not all(
+                isinstance(p, list) and len(p) >= 2 and cpp_name_ok(p[1])
+                and (p[0] == "type" or (p[0] == "value" and len(p) >= 3 and cpp_scalar(p[2])))
+                for p in tps):
+            return False
+        nm = len(tps)
+        if e.get("variadic"):
+            return False
+        if e.get("conversion"):
+            # Nom RECONSTRUIT d'après le type rendu (cpp_conversion_name), jamais recopié.
+            if not member or nm or not self.ref_ok(e.get("ret"), ntparams, 0) or e.get("ret") == "void":
+                return False
+        elif not cpp_member_name_ok(e.get("name")):
+            return False
+        # Paramètres de template d'une méthode : relayés seulement hors template de classe.
+        if member and nm and ntparams:
+            return False
+        if member or not nm:
+            depth_ok = self.ref_ok(e.get("ret"), ntparams, nm) and self.params_ok(e.get("params"), ntparams, nm)
+        else:
+            depth_ok = self.ref_ok(e.get("ret"), nm, 0) and self.params_ok(e.get("params"), nm, 0)
+        return depth_ok
+
+    # ── noms ──
+    def qual(self, usr):
+        t = self.types[usr]
+        parts = []
+        cur = t
+        while cur is not None:
+            parts.insert(0, cur["name"])
+            cur = self.types.get(cur.get("outer")) if cur.get("outer") else None
+        return "::" + "::".join(t["ns"] + parts)
+
+    def plain(self, usr):
+        """Nom sur le fil (sans :: de tête)."""
+        return self.qual(usr)[2:]
 
 
-def c_directives_only_source(student_source, compiler, std, case_dir, ext):
-    """Code soumis aux directives TRAITÉES (`gcc -E -fdirectives-only`, segment du fichier soumis
-    seulement : branches `#if` inactives écartées, macros NON développées), ou None : aucune
-    directive conditionnelle (rien à écarter), ou préprocesseur en échec — la compilation réelle
-    dira pourquoi. Mêmes options que la vraie compilation (`-O1 -fno-builtin` définissent
-    `__OPTIMIZE__`, `__NO_INLINE__`) ; sous l'UID étudiant, dans son chantier."""
-    if not C_CONDITIONAL.search(student_source or ""):
+def cpp_spell(model, r, tnames):
+    """Écriture C++ d'une référence de type, `tnames` : noms des paramètres du template."""
+    if isinstance(r, str):
+        return {"string": "std::string"}.get(r, r)
+    tag = r[0]
+    if tag == "cstr":
+        return "const char *"
+    if tag == "cref":
+        return "const " + cpp_spell(model, r[1], tnames) + " &"
+    if tag == "ref":
+        return cpp_spell(model, r[1], tnames) + " &"
+    if tag == "rref":
+        return cpp_spell(model, r[1], tnames) + " &&"
+    if tag == "ptr":
+        return cpp_spell(model, r[1], tnames) + " *"
+    if tag == "cptr":
+        return "const " + cpp_spell(model, r[1], tnames) + " *"
+    if tag == "tp":
+        return tnames[r[2]]
+    if tag == "v":
+        return str(r[1])
+    if tag == "t":
+        name = model.qual(r[1])
+        if model.types[r[1]]["tparams"]:
+            return name + "<" + ", ".join(cpp_spell(model, a, tnames) for a in r[2]) + ">"
+        return name
+    raise ValueError(r)
+
+
+def cpp_wire_name(model, r, targs=None):
+    """Nom CANONIQUE d'un type sur le fil — le noteur le recalcule (moodit::nom<T>())."""
+    if isinstance(r, str):
+        return r
+    tag = r[0]
+    if tag == "tp":
+        return cpp_wire_name(model, targs[r[2]], None)
+    if tag == "v":
+        return str(r[1])
+    if tag == "ptr":
+        return "ptr(" + cpp_wire_name(model, r[1], targs) + ")"
+    if tag == "cptr":
+        raise ValueError("pointeur const hors paramètre")
+    if tag == "t":
+        t = model.types[r[1]]
+        name = model.plain(r[1])
+        if t["tparams"]:
+            args = list(r[2])
+            # Arguments par défaut du template.
+            for k in range(len(args), len(t["tparams"])):
+                d = t["tparams"][k][-1] if len(t["tparams"][k]) > 3 else None
+                if d is None:
+                    raise ValueError("argument manquant")
+                args.append(d)
+            return name + "<" + ",".join(cpp_wire_name(model, a, targs) for a in args) + ">"
+        return name
+    raise ValueError(r)
+
+
+def cpp_subst(r, targs):
+    if isinstance(r, str) or targs is None:
+        return r
+    if r[0] == "tp":
+        return targs[r[2]]
+    if r[0] in ("cref", "ref", "rref", "ptr", "cptr"):
+        return [r[0], cpp_subst(r[1], targs)]
+    if r[0] == "t":
+        return ["t", r[1], [cpp_subst(a, targs) for a in r[2]]]
+    return r
+
+
+def cpp_arities(params, ambiguous=()):
+    """Arités appelables : la complète, puis chaque arité réduite par un défaut de queue — sauf
+    celles qu'une autre surcharge rend AMBIGUËS (`ambiguous`, cf. CppModel.ambiguities)."""
+    out = [len(params)]
+    n = len(params)
+    while n > 0 and params[n - 1][1]:
+        n -= 1
+        out.append(n)
+    return [a for a in out if (a, repr([p[0] for p in params[:a]])) not in ambiguous]
+
+
+def cpp_ambiguities(entries):
+    """(arité, préfixe des types) appelables par DEUX surcharges d'un même nom : l'appel serait
+    ambigu (erreur de compilation du programme direct comme du serveur)."""
+    seen, dup = {}, set()
+    for e in entries:
+        n = len(e["params"])
+        cands = [n]
+        while n > 0 and e["params"][n - 1][1]:
+            n -= 1
+            cands.append(n)
+        for a in cands:
+            key = (e["name"], tuple(e.get("ns", ())), e.get("static", False), a,
+                   repr([p[0] for p in e["params"][:a]]))
+            if key in seen and seen[key] is not e:
+                dup.add(key)
+            seen[key] = e
+    return dup
+
+
+def cpp_aggregate_field_ok(r):
+    """Champ qu'un constructeur d'agrégat peut transmettre : valeur scalaire, chaîne, objet, ou
+    pointeur/référence vers un objet — pas un pointeur vers un scalaire (`int *p`), qui n'a pas
+    de forme au fil (le bouchon d'agrégat ne compilait pas). FONCTION PURE (testée)."""
+    if isinstance(r, str):
+        return r != "void"
+    if r[0] in ("cstr", "t", "tp", "v"):
+        return True
+    return cpp_object_ref(r) is not None
+
+
+def cpp_object_ref(r):
+    """(mode, type objet) d'un paramètre ou retour, mode in val/cref/ref/ptr, sinon None."""
+    if isinstance(r, str):
         return None
-    key = (compiler, std, student_source)
-    if key in C_PREPROCESSED:
-        return C_PREPROCESSED[key]
-    lock_src_dir(case_dir)
-    build_area = student_build_dir(case_dir)
-    name = "pp." + ext
-    source = os.path.join(build_area, name)
-    target = os.path.join(build_area, "pp.i")
-    with open(source, "w", encoding="utf-8") as f:
-        f.write(student_source)
-    set_owner_mode(source, STUDENT_UID, STUDENT_GID, 0o600)
-    segment = None
-    try:
-        code, expired = run_aux_proc(
-            [compiler, std, "-O1", "-fno-builtin", "-E", "-fdirectives-only", name, "-o", "pp.i"],
-            build_area, student_build_env(build_area), C_PREPROCESS_TIMEOUT_S,
-            os.path.join(case_dir, "pp.out"), os.path.join(case_dir, "pp.err"),
-            preexec_student_compile)
-        if code == 0 and not expired:
-            # Sans suivre de lien, fichier ordinaire seulement (chantier de l'UID étudiant).
-            fd = os.open(target, os.O_RDONLY | O_NO_LINK)
-            with os.fdopen(fd, "rb") as f:
-                info = os.fstat(f.fileno())
-                if stat.S_ISREG(info.st_mode) and info.st_size <= C_PREPROCESS_CAP:
-                    # Budget : aux directives traitées, le fichier ne peut que raccourcir
-                    # (branches écartées). Au-delà, ce n'est pas le fichier soumis : retour au
-                    # texte brut (None), jamais une extraction démultipliée — et la lecture
-                    # s'arrête là, en flux, sans charger le reste.
-                    segment = c_student_segment(
-                        f, name, budget=len(student_source.encode("utf-8")) + 1024,
-                        char_budget=len(student_source) + 1024)
-    except OSError:
-        segment = None
-    finally:
-        for leftover in (source, target):
+    if r[0] == "t":
+        return ("val", r)
+    if r[0] in ("cref", "ref", "rref", "ptr") and not isinstance(r[1], str) and r[1][0] in ("t", "tp"):
+        return (r[0], r[1])
+    if r[0] == "tp":
+        return ("val", r)
+    return None
+
+
+# ───────────────────────── Runtime du NOTEUR (C++) ─────────────────────────
+CPP_GRADER_RUNTIME = r'''
+namespace moodit {
+struct Rien {};
+struct Objet;
+// Exception du code soumis d'un type que le noteur ne connaît pas (`throw 4.5;`, type local) :
+// attrapée par `catch (...)` seulement, comme dans le programme direct.
+struct Inconnue {};
+// Verdict rendu : les destructeurs qui tournent APRÈS (objets statiques du harnais, cache) ne
+// relaient plus rien — le serveur n'a plus à répondre.
+static bool &fini() { static bool f = false; return f; }
+[[noreturn]] void lance(const std::string &dyn, long h);
+static std::unordered_map<long, Objet *> &cache() { static std::unordered_map<long, Objet *> c; return c; }
+static void identifiant(char *sortie);
+static std::string hexe(const std::string &s) {
+    static const char *chiffres = "0123456789abcdef";
+    std::string r = "H";
+    for (unsigned char c : s) { r += chiffres[c >> 4]; r += chiffres[c & 15]; }
+    return r;
+}
+static std::string dehexe(const char *t) {
+    std::string r;
+    if (!t || *t != 'H') { return r; }
+    for (t++; t[0] && t[1]; t += 2) {
+        auto v = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        r += (char) (v(t[0]) * 16 + v(t[1]));
+    }
+    return r;
+}
+// Requête : id|op|champs… ; réponse lue sur le canal (moodit_attend), valeur après « ok| ».
+static std::unordered_map<std::string, std::string> &retours() {
+    static std::unordered_map<std::string, std::string> r;
+    return r;
+}
+static std::string requete(const std::string &corps) {
+    char id[40];
+    identifiant(id);
+    std::string r = std::string(id) + "|" + corps;
+    moodit_envoie(r.c_str());
+    // Lignes `wb|<argument>|<indice>|<valeur>` AVANT la réponse : nouvelles valeurs des
+    // arguments passés par référence ou par pointeur vers un scalaire (appel les réécrit).
+    retours().clear();
+    std::string r2;
+    for (;;) {
+        const char *v = moodit_attend(id);
+        r2 = v ? std::string(v) : std::string();
+        while (!r2.empty() && (r2.back() == '\n' || r2.back() == '\r')) { r2.pop_back(); }
+        if (r2.compare(0, 3, "wb|") != 0) { break; }
+        const auto b1 = r2.find('|', 3);
+        const auto b2 = b1 == std::string::npos ? b1 : r2.find('|', b1 + 1);
+        if (b2 == std::string::npos) { break; }
+        retours()[r2.substr(3, b2 - 3)] = r2.substr(b2 + 1);
+    }
+    if (r2.compare(0, 3, "ok|") == 0) { return r2.substr(3); }
+    // Exception levée par le code soumis : relancée ICI, du même type, pour le harnais.
+    if (r2.compare(0, 4, "exc|") == 0 && r2.size() >= 6) {
+        const char genre = r2[4];
+        const std::string reste = r2.size() > 6 ? r2.substr(6) : std::string();
+        if (genre == 'o') {
+            const auto deux = reste.find(':');
+            lance(deux == std::string::npos ? "" : reste.substr(deux + 1), std::stol(reste));
+        }
+        if (genre == 'i') { throw (int) std::stol(reste); }
+        if (genre == 'c') { throw (new std::string(dehexe(reste.c_str())))->c_str(); }
+        if (genre == 's') {
+            const auto bar = reste.find('|');
+            const std::string type = reste.substr(0, bar);
+            const std::string quoi = bar == std::string::npos ? "" : dehexe(reste.c_str() + bar + 1);
+            if (type == "out_of_range") { throw std::out_of_range(quoi); }
+            if (type == "invalid_argument") { throw std::invalid_argument(quoi); }
+            if (type == "length_error") { throw std::length_error(quoi); }
+            if (type == "domain_error") { throw std::domain_error(quoi); }
+            if (type == "range_error") { throw std::range_error(quoi); }
+            if (type == "overflow_error") { throw std::overflow_error(quoi); }
+            if (type == "underflow_error") { throw std::underflow_error(quoi); }
+            if (type == "logic_error") { throw std::logic_error(quoi); }
+            if (type == "runtime_error") { throw std::runtime_error(quoi); }
+            throw std::runtime_error(quoi);
+        }
+        throw Inconnue{};
+    }
+    fprintf(stderr, "[MOODIT] appel refuse par le code soumis\n");
+    exit(3);
+}
+struct Objet {
+    long moodit_h = 0;
+    bool moodit_proprio = true;
+    Objet() {}
+    explicit Objet(long h) : moodit_h(h) { cache()[h] = this; }
+    Objet(const Objet &) = delete;
+    Objet &operator=(const Objet &) { return *this; }
+    virtual ~Objet() {
+        if (moodit_h && !fini()) {
+            cache().erase(moodit_h);
+            if (moodit_proprio) { requete("del|" + std::to_string(moodit_h)); }
+        }
+    }
+};
+// Encodage d'un argument selon son type statique.
+template <class T> struct Code;
+#define MOODIT_ENTIER(T) template <> struct Code<T> { static std::string de(T v) { return std::to_string((long long) v); } };
+MOODIT_ENTIER(int) MOODIT_ENTIER(long) MOODIT_ENTIER(long long) MOODIT_ENTIER(short)
+MOODIT_ENTIER(unsigned int) MOODIT_ENTIER(unsigned long) MOODIT_ENTIER(unsigned short)
+MOODIT_ENTIER(bool) MOODIT_ENTIER(char) MOODIT_ENTIER(signed char) MOODIT_ENTIER(unsigned char)
+template <> struct Code<unsigned long long> { static std::string de(unsigned long long v) { return std::to_string(v); } };
+static std::string flottant(long double v) { char b[64]; snprintf(b, sizeof b, "%La", v); return b; }
+template <> struct Code<double> { static std::string de(double v) { return flottant(v); } };
+template <> struct Code<float> { static std::string de(float v) { return flottant(v); } };
+template <> struct Code<long double> { static std::string de(long double v) { return flottant(v); } };
+template <> struct Code<std::string> { static std::string de(const std::string &v) { return hexe(v); } };
+template <> struct Code<const char *> { static std::string de(const char *v) { return v ? hexe(v) : "N"; } };
+template <class T> struct Code {
+    static std::string de(const T &v) {
+        if constexpr (std::is_enum_v<T>) { return std::to_string((long long) v); }
+        else if constexpr (std::is_pointer_v<T>) { return v ? std::to_string(static_cast<const Objet *>(v)->moodit_h) : "N"; }
+        else { return std::to_string(static_cast<const Objet &>(v).moodit_h); }
+    }
+};
+template <class T> std::string code(const T &v) { return Code<std::decay_t<T>>::de(v); }
+static std::string code(const char *v) { return Code<const char *>::de(v); }
+// Argument par RÉFÉRENCE vers un scalaire ou une chaîne (`int &a`) : la valeur part, la
+// nouvelle valeur revient (ligne wb) et est réécrite dans la variable du harnais.
+template <class T> struct Ref { T *p; };
+template <class T> std::string code(const Ref<T> &r) { return code(*r.p); }
+// Argument POINTEUR vers un scalaire (`int *t`, `const int *t`, `int t[]`) : le tableau du
+// harnais part ENTIER quand sa taille est connue (`int t[4]` passé tel quel), un seul élément
+// sinon (pointeur : `&q`, `v.data()`). Les éléments non const reviennent réécrits. Un seul
+// élément pour un tableau plus grand est inexact : les réussites sont contre-vérifiées
+// (run_c_rpc, ExitState.verify_pass), et un échec l'est toujours.
+template <class T> struct Tab {
+    T *p = nullptr; long n = 0;
+    Tab(std::nullptr_t) {}
+    template <class U, std::size_t N> requires std::is_convertible_v<U *, T *>
+    Tab(U (&a)[N]) : p(a), n((long) N) {}
+    template <class P> requires (std::is_pointer_v<P> && std::is_convertible_v<P, T *>)
+    Tab(P q) : p(q), n(q ? 1 : 0) {}
+    operator T *() const { return p; }
+};
+template <class T> std::string code(const Tab<T> &t) {
+    if (!t.p) { return "N"; }
+    std::string s = "V" + std::to_string(t.n);
+    for (long i = 0; i < t.n; i++) { s += "," + code(t.p[i]); }
+    return s;
+}
+template <class T> T *pour(long h, const std::string &dyn);
+// Décodage d'une valeur de retour.
+template <class R> struct Lit {
+    static R de(const std::string &v) {
+        if constexpr (std::is_void_v<R>) { return; }
+        else if constexpr (std::is_same_v<R, bool>) { return v == "1"; }
+        else if constexpr (std::is_enum_v<R>) { return (R) std::stoll(v); }
+        else if constexpr (std::is_floating_point_v<R>) { return (R) strtold(v.c_str(), nullptr); }
+        else if constexpr (std::is_integral_v<R> && std::is_unsigned_v<R>) { return (R) std::stoull(v); }
+        else if constexpr (std::is_integral_v<R>) { return (R) std::stoll(v); }
+        else if constexpr (std::is_same_v<R, std::string>) { return dehexe(v.c_str()); }
+        else if constexpr (std::is_same_v<R, const char *>) {
+            if (v == "N") { return nullptr; }
+            std::string *s = new std::string(dehexe(v.c_str()));
+            return s->c_str();
+        } else if constexpr (std::is_pointer_v<R> && (std::is_arithmetic_v<std::remove_cv_t<std::remove_pointer_t<R>>>
+                                                        || std::is_same_v<std::remove_cv_t<std::remove_pointer_t<R>>, std::string>)) {
+            // Pointeur vers un scalaire rendu : une COPIE de la valeur pointée (l'adresse du
+            // serveur n'a pas de sens ici ; réussites contre-vérifiées).
+            using T = std::remove_cv_t<std::remove_pointer_t<R>>;
+            if (v == "N") { return nullptr; }
+            return new T(Lit<T>::de(v));
+        } else if constexpr (std::is_lvalue_reference_v<R> && (std::is_arithmetic_v<std::remove_cv_t<std::remove_reference_t<R>>>
+                                                               || std::is_same_v<std::remove_cv_t<std::remove_reference_t<R>>, std::string>)) {
+            using T = std::remove_cv_t<std::remove_reference_t<R>>;
+            return *new T(Lit<T>::de(v));
+        } else if constexpr (std::is_pointer_v<R>) {
+            using T = std::remove_cv_t<std::remove_pointer_t<R>>;
+            if (v == "N") { return nullptr; }
+            auto deux = v.find(':');
+            return pour<T>(std::stol(v.substr(0, deux)), deux == std::string::npos ? "" : v.substr(deux + 1));
+        } else if constexpr (std::is_lvalue_reference_v<R>) {
+            using T = std::remove_cv_t<std::remove_reference_t<R>>;
+            auto deux = v.find(':');
+            return *pour<T>(std::stol(v.substr(0, deux)), deux == std::string::npos ? "" : v.substr(deux + 1));
+        } else {
+            // Objet PAR VALEUR : un nouvel objet du serveur, possédé par ce bouchon.
+            return R(Rien{}, std::stol(v.substr(0, v.find(':'))));
+        }
+    }
+};
+template <class T> void reecrit(const T &, int) {}
+template <class T> void reecrit(const Ref<T> &r, int k) {
+    auto i = retours().find(std::to_string(k) + "|0");
+    if (i != retours().end()) { *r.p = Lit<T>::de(i->second); }
+}
+template <class T> void reecrit(const Tab<T> &t, int k) {
+    if constexpr (!std::is_const_v<T>) {
+        for (long j = 0; j < t.n; j++) {
+            auto i = retours().find(std::to_string(k) + "|" + std::to_string(j));
+            if (i != retours().end()) { t.p[j] = Lit<T>::de(i->second); }
+        }
+    }
+}
+template <class R, class... A>
+R appel(const std::string &op, const std::string &ty, int membre, int arite, long soi, const A &...a) {
+    std::string corps = op + "|" + ty + "|" + std::to_string(membre) + "|" + std::to_string(arite)
+        + "|" + std::to_string(soi);
+    ((corps += "|" + code(a)), ...);
+    const std::string rep = requete(corps);
+    int k = 0;
+    (reecrit(a, k++), ...);
+    (void) k;
+    return Lit<R>::de(rep);
+}
+static long nouveau(const std::string &corps) { return std::stol(requete(corps)); }
+Objet *fabrique(const std::string &dyn, long h);
+template <class T> T *pour(long h, const std::string &dyn) {
+    auto i = cache().find(h);
+    if (i != cache().end()) {
+        T *t = dynamic_cast<T *>(i->second);
+        if (t) { return t; }
+    }
+    Objet *o = fabrique(dyn, h);
+    if (o) {
+        T *t = dynamic_cast<T *>(o);
+        if (t) { return t; }
+        o->moodit_proprio = false; o->moodit_h = 0; delete o;
+    }
+    return T::moodit_cree(h);
+}
+// Nom canonique d'un type sur le fil.
+template <class T> struct Nom { static std::string de() { return std::remove_pointer_t<T>::moodit_nom(); } };
+#define MOODIT_NOM(T, N) template <> struct Nom<T> { static std::string de() { return N; } };
+MOODIT_NOM(int, "int") MOODIT_NOM(long, "long") MOODIT_NOM(long long, "long long")
+MOODIT_NOM(short, "short") MOODIT_NOM(unsigned int, "unsigned int") MOODIT_NOM(unsigned long, "unsigned long")
+MOODIT_NOM(unsigned long long, "unsigned long long") MOODIT_NOM(unsigned short, "unsigned short")
+MOODIT_NOM(double, "double") MOODIT_NOM(float, "float") MOODIT_NOM(long double, "long double")
+MOODIT_NOM(bool, "bool") MOODIT_NOM(char, "char") MOODIT_NOM(signed char, "signed char")
+MOODIT_NOM(unsigned char, "unsigned char") MOODIT_NOM(std::string, "string")
+template <class T> struct Nom<T *> { static std::string de() { return "ptr(" + Nom<T>::de() + ")"; } };
+template <class T> std::string nom() { return Nom<T>::de(); }
+template <auto V> std::string nom_v() { return std::to_string((long long) V); }
+// Champ public : lu et écrit sur le serveur à chaque accès.
+template <class T> struct Champ {
+    const Objet *proprio; std::string (*classe)(); int membre;
+    Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
+    Champ(const Champ &) = delete;
+    operator T() const { return appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
+    Champ &operator=(const T &v) { appel<void>("set", classe(), membre, 1, proprio->moodit_h, v); return *this; }
+    Champ &operator=(const Champ &o) { return *this = (T) o; }
+    template <class U> Champ &operator+=(const U &v) { return *this = (T) (*this) + v; }
+    template <class U> Champ &operator-=(const U &v) { return *this = (T) (*this) - v; }
+    template <class U> Champ &operator*=(const U &v) { return *this = (T) (*this) * v; }
+    template <class U> Champ &operator/=(const U &v) { return *this = (T) (*this) / v; }
+    T operator++(int) { T a = *this; *this = a + 1; return a; }
+    T operator--(int) { T a = *this; *this = a - 1; return a; }
+    Champ &operator++() { return *this = (T) (*this) + 1; }
+    Champ &operator--() { return *this = (T) (*this) - 1; }
+    T operator->() const requires std::is_pointer_v<T> { return (T) *this; }
+};
+template <class T> std::string code(const Champ<T> &c) { return code((T) c); }
+template <class T> struct ChampStatique {
+    std::string (*classe)(); int membre;
+    operator T() const { return appel<T>("sget", classe(), membre, 0, 0); }
+    ChampStatique &operator=(const T &v) { appel<void>("sset", classe(), membre, 1, 0, v); return *this; }
+};
+template <class T> T &sous_objet(const Objet *o, std::string (*c)(), int m) {
+    T *t = appel<T *>("sub", c(), m, 0, o->moodit_h);
+    t->moodit_proprio = false;  // sous-objet : détruit avec son englobant, jamais seul
+    return *t;
+}
+// Champ dont le type est un paramètre de template : sous-objet (référence) pour un type soumis,
+// mandataire lu et écrit sur le serveur pour un scalaire, une chaîne ou un pointeur.
+template <class T> using ChampDe = std::conditional_t<std::is_base_of_v<Objet, T>, T &, Champ<T>>;
+template <class T> ChampDe<T> champ(const Objet *o, std::string (*c)(), int m) {
+    if constexpr (std::is_base_of_v<Objet, T>) { return sous_objet<T>(o, c, m); }
+    else { return Champ<T>(o, c, m); }
+}
+}
+'''
+
+
+def cpp_tnames(t):
+    return [p[1] for p in t["tparams"]]
+
+
+def cpp_template_head(t, with_defaults=False):
+    if not t["tparams"]:
+        return ""
+    parts = []
+    for p in t["tparams"]:
+        if p[0] == "type":
+            s = "class " + p[1]
+        else:
+            s = p[2] + " " + p[1]
+        parts.append(s)
+    return "template <" + ", ".join(parts) + "> "
+
+
+def cpp_self_spell(model, t):
+    name = model.qual(t["usr"])
+    if t["tparams"]:
+        return name + "<" + ", ".join(cpp_tnames(t)) + ">"
+    return name
+
+
+def cpp_bases_order(model):
+    """Types (non enum) dans un ordre où chaque base et chaque englobant précède."""
+    order, state = [], {}
+
+    def visit(usr):
+        if state.get(usr) == 2:
+            return
+        if state.get(usr) == 1:
+            raise ValueError("cycle")
+        state[usr] = 1
+        t = model.types[usr]
+        if t["outer"] and t["outer"] in model.types:
+            visit(t["outer"])
+        for b, _a, _v in t.get("bases_all", []):
+            visit(b[1])
+        state[usr] = 2
+        order.append(usr)
+    for usr, t in model.types.items():
+        if t["kind"] != "enum":
+            visit(usr)
+    return order
+
+
+def cpp_is_abstract(t):
+    return t["abstract"]
+
+
+def cpp_scalar_target(r):
+    """(mode, scalaire) d'un paramètre par référence (`ref`) ou pointeur (`ptr`, `cptr`) vers un
+    scalaire ou une chaîne (référence seulement), sinon None. FONCTION PURE (testée)."""
+    if isinstance(r, str) or len(r) != 2 or not isinstance(r[1], str):
+        return None
+    if r[0] == "ref" and (cpp_scalar(r[1]) or r[1] == "string"):
+        return ("ref", r[1])
+    if r[0] in ("ptr", "cptr") and cpp_scalar(r[1]):
+        return (r[0], r[1])
+    return None
+
+
+def cpp_inexact_relays(model, harness):
+    """Entrées que le harnais nomme dont le relais n'est pas exact : pointeur vers un scalaire en
+    paramètre (un seul élément sans taille connue) ou en retour (copie), référence vers un
+    scalaire rendue (écriture à travers perdue). FONCTION PURE (testée)."""
+    def inexact(entry):
+        refs = [p[0] for p in entry.get("params", [])] + [entry.get("ret")]
+        return any(r is not None and not isinstance(r, str) and len(r) == 2 and isinstance(r[1], str)
+                   and (r[0] in ("ptr", "cptr") or (r[0] == "ref" and r is entry.get("ret")))
+                   for r in refs)
+    entries = [(f["name"], f) for f in model.functions]
+    for t in model.types.values():
+        if t["kind"] != "enum":
+            entries += [(m["name"], m) for m in t["methods"]] + [(t["name"], c) for c in t["ctors"]]
+    return sorted({name for name, e in entries if inexact(e) and harness_mentions(harness, name)})
+
+
+def cpp_param_spell(model, r, tnames):
+    """Type d'un paramètre de BOUCHON : un pointeur vers un scalaire devient moodit::Tab, qui
+    capture la taille d'un tableau du harnais."""
+    target = cpp_scalar_target(r)
+    if target and target[0] in ("ptr", "cptr"):
+        return "::moodit::Tab<%s%s>" % ("const " if target[0] == "cptr" else "",
+                                        cpp_spell(model, target[1], tnames))
+    return cpp_spell(model, r, tnames)
+
+
+def cpp_params_decl(model, params, n, tnames):
+    return ", ".join("%s a%d" % (cpp_param_spell(model, params[i][0], tnames), i) for i in range(n))
+
+
+def cpp_args_list(model, params, n, tnames):
+    """Arguments passés à moodit::appel : une référence vers un scalaire part en moodit::Ref, que
+    l'appel réécrit au retour."""
+    out = []
+    for i in range(n):
+        target = cpp_scalar_target(params[i][0])
+        if target and target[0] == "ref":
+            out.append(", ::moodit::Ref<%s>{&a%d}" % (cpp_spell(model, target[1], tnames), i))
+        else:
+            out.append(", a%d" % i)
+    return "".join(out)
+
+
+def cpp_grader_stubs(model):
+    """Bouchons C++ : déclarations anticipées, classes, puis définitions hors classe."""
+    order = cpp_bases_order(model)
+    out = []
+    # 1. Déclarations anticipées (arguments par défaut des templates ici seulement).
+    for usr in order:
+        t = model.types[usr]
+        if t["outer"]:
+            continue
+        head = cpp_template_head(t)
+        if t["tparams"]:
+            parts = []
+            for p in t["tparams"]:
+                s = ("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
+                if len(p) > 3 and p[3] is not None:
+                    s += " = " + cpp_spell(model, p[3], [])
+                parts.append(s)
+            head = "template <" + ", ".join(parts) + "> "
+        out.append(cpp_ns_wrap(t["ns"], head + ("struct " if t["kind"] == "struct" else "class ") + t["name"] + ";"))
+    # 2. Enums au niveau de leur espace de noms.
+    for usr, t in model.types.items():
+        if t["kind"] == "enum" and not t["outer"]:
+            out.append(cpp_ns_wrap(t["ns"], cpp_enum_def(t)))
+    # 3. Classes.
+    defs = []
+    for usr in order:
+        t = model.types[usr]
+        body = cpp_class_body(model, t)
+        out.append(cpp_ns_wrap(t["ns"], body))
+        defs.extend(cpp_class_member_defs(model, t))
+    # 4. Fonctions libres.
+    fdecls, fdefs = [], []
+    for f in model.functions:
+        for n in f["ar"]:
+            d, b = cpp_free_function(model, f, n)
+            fdecls.append(cpp_ns_wrap(f["ns"], d))
+            fdefs.append(cpp_ns_wrap(f["ns"], b))
+    return "\n".join(out + fdecls + defs + fdefs) + "\n"
+
+
+def cpp_virtual_bases(model, t, args=None, depth=0):
+    """Bases VIRTUELLES, directes et indirectes, de `t` (références dans les paramètres de `t`)."""
+    out = []
+    if depth > 32:
+        return out
+    for b, _access, virtual in t.get("bases_all", []):
+        b = cpp_subst(b, args) if args is not None else b
+        if virtual:
+            out.append(b)
+        if b[1] in model.types:
+            out.extend(cpp_virtual_bases(model, model.types[b[1]], b[2], depth + 1))
+    return out
+
+
+def cpp_ns_wrap(ns, text):
+    if not ns:
+        return text
+    return "".join("namespace %s { " % n for n in ns) + "\n" + text + "\n" + "}" * len(ns)
+
+
+def cpp_enum_def(t):
+    vals = ", ".join("%s = %d" % (n, v) for n, v in t["values"])
+    under = (" : " + t["underlying"]) if t.get("underlying") else ""
+    return "enum %s%s%s { %s };" % ("class " if t["scoped"] else "", t["name"], under, vals)
+
+
+def cpp_class_head_name(model, t):
+    """Nom dans l'en-tête de définition : relatif à l'espace de noms, chaîne des englobants
+    comprise pour une imbriquée (définie hors de l'englobant)."""
+    parts, cur = [], t
+    while cur is not None:
+        parts.insert(0, cur["name"])
+        cur = model.types.get(cur["outer"]) if cur["outer"] else None
+    return "::".join(parts)
+
+
+def cpp_decl_spell(model, t):
+    """Classe dans un DÉCLARATEUR hors classe : sans `::` de tête (après un type de retour,
+    `V ::V::f` se lirait `V::V::f`)."""
+    s = cpp_self_spell(model, t)
+    return s[2:] if s.startswith("::") else s
+
+
+def cpp_class_body(model, t):
+    tn = cpp_tnames(t)
+    me = cpp_self_spell(model, t)
+    # Hiérarchie TELLE QUELLE (accès, virtualité) : la recherche des noms du harnais dans le
+    # noteur est celle du code soumis (losange, domination, `using` sur une base privée).
+    bases = ["public virtual ::moodit::Objet"] + [
+        "%s %s%s" % (access, "virtual " if virtual else "", cpp_spell(model, b, tn))
+        for b, access, virtual in t.get("bases_all", [])]
+    # Base d'exception de la bibliothèque (`class Vide : public std::runtime_error`) : le bouchon
+    # en dérive aussi, pour qu'un `catch (const std::exception &)` du harnais l'attrape ; son
+    # what() est relayé.
+    std_init = ""
+    if t.get("stdbase"):
+        bases.append("public std::" + t["stdbase"])
+        std_init = ", std::%s(%s)" % (t["stdbase"], "" if t["stdbase"] == "exception" else '""')
+    lines = [cpp_template_head(t) + ("struct " if t["kind"] == "struct" else "class ") + cpp_class_head_name(model, t)
+             + " : " + ", ".join(bases) + " {", "public:"]
+    # Types imbriqués EN TÊTE (les membres qui suivent les nomment), définis hors de l'englobant.
+    for usr2, t2 in model.types.items():
+        if t2["outer"] == t["usr"]:
+            if t2["kind"] == "enum":
+                lines.append("    " + cpp_enum_def(t2))
+            else:
+                lines.append("    %s %s;" % ("struct" if t2["kind"] == "struct" else "class", t2["name"]))
+    # Nom sur le fil.
+    if t["tparams"]:
+        pieces = []
+        for p in t["tparams"]:
+            pieces.append("::moodit::nom<%s>()" % p[1] if p[0] == "type" else "::moodit::nom_v<%s>()" % p[1])
+        lines.append('    static std::string moodit_nom() { return std::string("%s<") + %s + ">"; }'
+                     % (model.plain(t["usr"]), ' + "," + '.join(pieces)))
+    else:
+        lines.append('    static std::string moodit_nom() { return "%s"; }' % model.plain(t["usr"]))
+    # Bases directes, puis bases VIRTUELLES indirectes : c'est la classe la plus dérivée qui
+    # initialise une base virtuelle, et le bouchon n'a pas de constructeur par défaut.
+    init_bases = [b for b, _a, _v in t.get("bases_all", [])]
+    direct = {cpp_spell(model, b, tn) for b in init_bases}
+    init_bases += [b for b in cpp_virtual_bases(model, t) if cpp_spell(model, b, tn) not in direct]
+    init_bases = list({cpp_spell(model, b, tn): b for b in init_bases}.values())
+    base_inits = "".join(", %s(r)" % cpp_spell(model, b, tn) for b in init_bases) + std_init
+    base_inits_new = "".join(", %s(::moodit::Rien{})" % cpp_spell(model, b, tn) for b in init_bases) + std_init
+    lines.append("    static %s *moodit_cree(long h);" % t["name"])
+    lines.append("    %s(::moodit::Rien r, long h) : ::moodit::Objet(h)%s {}" % (t["name"], base_inits))
+    lines.append("    explicit %s(::moodit::Rien r)%s {}" % (t["name"], (" : " + base_inits[2:]) if base_inits else ""))
+    # `using Base::membre;` du code soumis, au même accès (puis retour à public).
+    for u in t.get("member_usings", []):
+        lines.append("%s:" % u["access"])
+        lines.append("    using %s::%s;" % (cpp_spell(model, u["base"], tn), u["name"]))
+    if t.get("member_usings"):
+        lines.append("public:")
+    if t.get("stdbase"):
+        lines.append("    mutable std::string moodit_quoi;")
+        lines.append('    const char *what() const noexcept override { moodit_quoi = ::moodit::appel<std::string>("what", moodit_nom(), 0, 0, moodit_h); return moodit_quoi.c_str(); }')
+    # Classe abstraite : marqueur virtuel pur ; concrète sous une base abstraite : redéfini.
+    if cpp_is_abstract(t):
+        lines.append("    virtual void moodit_abstrait() = 0;")
+    elif cpp_any_abstract_base(model, t):
+        lines.append("    void moodit_abstrait() override {}")
+    if t["kind"] != "union":
+        if not cpp_is_abstract(t):
+            copy_deleted = "copy" in t["deleted"]
+            move_deleted = "move" in t["deleted"]
+            if copy_deleted:
+                lines.append("    %s(const %s &) = delete;" % (t["name"], me))
+            else:
+                lines.append(('    %s(const %s &o) : ::moodit::Objet(::moodit::nouveau("copy|" + moodit_nom() + '
+                              '"|0|1|0|" + std::to_string(o.moodit_h)))%s {}') % (t["name"], me, base_inits_new))
+            if not move_deleted and not copy_deleted:
+                lines.append(('    %s(%s &&o) : ::moodit::Objet(::moodit::nouveau("move|" + moodit_nom() + '
+                              '"|0|1|0|" + std::to_string(o.moodit_h)))%s {}') % (t["name"], me, base_inits_new))
+        lines.append(('    %s &operator=(const %s &o) { ::moodit::appel<void>("assign", moodit_nom(), 0, 1, '
+                      'moodit_h, o); return *this; }') % (me, me))
+        lines.append(('    %s &operator=(%s &&o) { ::moodit::appel<void>("massign", moodit_nom(), 0, 1, '
+                      'moodit_h, o); return *this; }') % (me, me))
+    # Constructeurs du code soumis (classe concrète) ; défaut implicite sans constructeur déclaré.
+    if not cpp_is_abstract(t):
+        ctors = [c for c in t["ctors"] if not c["copy"] and not c["move"]]
+        if not t["has_user_ctor"]:
+            ctors = [{"params": [], "implicit": True}]
+            # Agrégat : un constructeur par champs, dans l'ordre (`V{1, 2}`).
+            inst = [f for f in t["fields"] if not f.get("static")]
+            if (inst and not t.get("bases_all") and all(not f.get("const") for f in inst)
+                    and all(cpp_aggregate_field_ok(f["type"]) for f in inst)):
+                ctors.append({"params": [[f["type"], True] for f in inst], "aggregate": True})
+        for k, c in enumerate(ctors):
+            for n in c.get("ar", cpp_arities(c["params"])):
+                if c.get("aggregate") and n == 0:
+                    continue
+                lines.append(('    %s%s(%s) : ::moodit::Objet(::moodit::nouveau("%s|" + moodit_nom() + "|%d|%d|0"%s))%s {}')
+                             % ("explicit " if c.get("explicit") and n == 1 else "", t["name"], cpp_params_decl(model, c["params"], n, tn),
+                                "agg" if c.get("aggregate") else "new", k, n,
+                                "".join(' + "|" + ::moodit::code(a%d)' % i for i in range(n)), base_inits_new))
+    # Méthodes : relais non virtuels ; le serveur appelle virtuellement.
+    for m in t["methods"]:
+        if m["tparams"]:
+            continue
+        for n in m["ar"]:
+            ret = cpp_spell(model, m["ret"], tn)
+            const = " const" if m["const"] else ""
+            if m.get("conversion"):
+                lines.append("    %soperator %s() const;" % ("explicit " if m.get("explicit") else "", ret))
+            elif m["static"]:
+                lines.append("    static %s %s(%s);" % (ret, m["name"], cpp_params_decl(model, m["params"], n, tn)))
+            else:
+                lines.append("    %s %s(%s)%s;" % (ret, m["name"], cpp_params_decl(model, m["params"], n, tn), const))
+    # Champs.
+    for k, f in enumerate(t["fields"]):
+        ft = cpp_spell(model, f["type"], tn)
+        if f.get("static"):
+            lines.append("    inline static ::moodit::ChampStatique<%s> %s{&%s::moodit_nom, %d};"
+                         % (ft, f["name"], me, k))
+        elif cpp_has_tp(f["type"]) and not isinstance(f["type"], str) and f["type"][0] == "tp":
+            lines.append("    ::moodit::ChampDe<%s> %s = ::moodit::champ<%s>(this, &%s::moodit_nom, %d);"
+                         % (ft, f["name"], ft, me, k))
+        elif cpp_object_ref(f["type"]) and cpp_object_ref(f["type"])[0] == "val":
+            lines.append("    %s &%s = ::moodit::sous_objet<%s>(this, &%s::moodit_nom, %d);"
+                         % (ft, f["name"], ft, me, k))
+        else:
+            lines.append("    ::moodit::Champ<%s> %s{this, &%s::moodit_nom, %d};" % (ft, f["name"], me, k))
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def cpp_any_abstract_base(model, t):
+    for b, _a, _v in t.get("bases_all", []):
+        bt = model.types[b[1]]
+        if cpp_is_abstract(bt) or cpp_any_abstract_base(model, bt):
+            return True
+    return False
+
+
+def cpp_class_member_defs(model, t):
+    tn = cpp_tnames(t)
+    me = cpp_decl_spell(model, t)
+    head = cpp_template_head(t)
+    out = []
+    if cpp_is_abstract(t):
+        impl_name = "moodit_impl_" + str(abs(hash(t["usr"])) % 10**9)
+        full = cpp_self_spell(model, t)
+        out.append(head + "struct %s final : %s { %s(long h) : ::moodit::Objet(h), %s(::moodit::Rien{}) {} void moodit_abstrait() override {} };"
+                   % (impl_name, full, impl_name, full))
+        impl = "::" + impl_name + ("<" + ", ".join(tn) + ">" if tn else "")
+        out.append(head + "%s *%s::moodit_cree(long h) { return new %s(h); }" % (full, me, impl))
+    else:
+        out.append(head + "%s *%s::moodit_cree(long h) { return new %s(::moodit::Rien{}, h); }" % (me, me, me))
+    for m in t["methods"]:
+        if m["tparams"]:
+            continue
+        for n in m["ar"]:
+            ret = cpp_spell(model, m["ret"], tn)
+            const = " const" if m["const"] and not m["static"] else ""
+            soi = "0" if m["static"] else "moodit_h"
+            op = "scall" if m["static"] else "call"
+            if m.get("conversion"):
+                out.append(head + '%s::operator %s() const { return ::moodit::appel<%s>("call", moodit_nom(), %d, 0, moodit_h); }'
+                           % (me, ret, ret, m["id"]))
+                continue
+            out.append(head + '%s %s::%s(%s)%s { return ::moodit::appel<%s>("%s", moodit_nom(), %d, %d, %s%s); }'
+                       % (ret, me, m["name"], cpp_params_decl(model, m["params"], n, tn), const, ret, op, m["id"],
+                          n, soi, cpp_args_list(model, m["params"], n, tn)))
+    return out
+
+
+def cpp_free_function(model, f, n):
+    tn = [p[1] for p in f["tparams"]]
+    head = ""
+    ty = '""'
+    if f["tparams"]:
+        head = "template <" + ", ".join(("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
+                                        for p in f["tparams"]) + "> "
+        ty = 'std::string("<") + %s + ">"' % ' + "," + '.join(
+            ("::moodit::nom<%s>()" % p[1]) if p[0] == "type" else ("::moodit::nom_v<%s>()" % p[1])
+            for p in f["tparams"])
+    ret = cpp_spell(model, f["ret"], tn)
+    sig = "%s%s %s(%s)" % (head, ret, f["name"], cpp_params_decl(model, f["params"], n, tn))
+    body = sig + ' { return ::moodit::appel<%s>("fcall", %s, %d, %d, 0%s); }' % (ret, ty, f["id"], n, cpp_args_list(model, f["params"], n, tn))
+    return sig + ";", body
+
+
+# ───────────────────────── Instanciations ─────────────────────────
+def cpp_concrete_types(model, insts):
+    """Types concrets du serveur : classes non templates + instanciations (références "t")."""
+    out = []
+    for usr, t in model.types.items():
+        if t["kind"] != "enum" and not t["tparams"]:
+            out.append(["t", usr, []])
+    seen = {cpp_wire_name(model, r) for r in out}
+    for r in insts:
+        try:
+            w = cpp_wire_name(model, r)
+        except ValueError:
+            continue
+        if w not in seen:
+            seen.add(w)
+            out.append(cpp_full_args(model, r))
+    return out
+
+
+def cpp_full_args(model, r):
+    t = model.types[r[1]]
+    args = list(r[2])
+    for k in range(len(args), len(t["tparams"])):
+        args.append(t["tparams"][k][3])
+    return ["t", r[1], args]
+
+
+def cpp_closure(model, insts, limit=64):
+    """Instanciations atteintes depuis celles du harnais : bases et signatures substituées."""
+    todo = [cpp_full_args(model, r) for r in insts]
+    done, out = set(), []
+    while todo and len(out) < limit:
+        r = todo.pop()
+        w = cpp_wire_name(model, r)
+        if w in done:
+            continue
+        done.add(w)
+        out.append(r)
+        t = model.types[r[1]]
+        refs = [b for b, _a, _v in t.get("bases_all", [])]
+        for m in t["methods"]:
+            refs.append(m["ret"])
+            refs.extend(p[0] for p in m["params"])
+        for f in t["fields"]:
+            refs.append(f["type"])
+        for c in t["ctors"]:
+            refs.extend(p[0] for p in c["params"])
+        for x in refs:
+            for y in cpp_walk_t(cpp_subst(x, r[2])):
+                if model.types[y[1]]["tparams"] and not cpp_has_tp(y):
+                    todo.append(cpp_full_args(model, y))
+    return out
+
+
+def cpp_walk_t(r):
+    if isinstance(r, str):
+        return
+    if r[0] == "t":
+        yield r
+        for a in r[2]:
+            yield from cpp_walk_t(a)
+    elif r[0] in ("cref", "ref", "rref", "ptr"):
+        yield from cpp_walk_t(r[1])
+
+
+def cpp_has_tp(r):
+    if isinstance(r, str):
+        return False
+    if r[0] == "tp":
+        return True
+    if r[0] == "t":
+        return any(cpp_has_tp(a) for a in r[2])
+    if r[0] in ("cref", "ref", "rref", "ptr"):
+        return cpp_has_tp(r[1])
+    return False
+
+
+def cpp_subtypes(model, concrete, k):
+    """Types concrets D tels que D est K ou en dérive, base privée comprise (le plus dérivé
+    d'abord) : la conversion du serveur est vérifiée à la compilation (moodit_vers_*)."""
+    kw = cpp_wire_name(model, k)
+
+    def bases_of(r):
+        t = model.types[r[1]]
+        return [cpp_full_args(model, cpp_subst(b, r[2])) for b, _a, _v in t.get("bases_all", [])]
+
+    def derives(r, depth=0):
+        if cpp_wire_name(model, r) == kw:
+            return depth
+        best = None
+        for b in bases_of(r):
+            d = derives(b, depth + 1)
+            if d is not None and (best is None or d < best):
+                best = d
+        return best
+    found = []
+    for r in concrete:
+        d = derives(r)
+        if d is not None:
+            found.append((d, r))
+    found.sort(key=lambda x: -x[0])
+    return [r for _, r in found]
+
+
+# ───────────────────────── SERVEUR ─────────────────────────
+CPP_SERVER_EXTRA = r'''
+extern "C" long long moodit_strtoll(const char *, char **, int) __asm__("strtoll");
+extern "C" unsigned long long moodit_strtoull(const char *, char **, int) __asm__("strtoull");
+extern "C" long double moodit_strtold(const char *, char **) __asm__("strtold");
+template <class moodit_Z, class moodit_T> struct moodit_d { using moodit_t = moodit_T; };
+// Table des poignées (indice = poignée) et index d'IDENTITÉ haché (adresse, type) -> poignée :
+// même objet, même poignée, en temps constant (une recherche linéaire rendait quadratique un
+// harnais qui crée des milliers d'objets).
+struct moodit_ent { void *moodit_o; const void *moodit_c; const char *moodit_y; void (*moodit_x)(void *); };
+static moodit_ent *moodit_tab;
+static long moodit_n = 1, moodit_cap;
+static long *moodit_index;
+static long moodit_index_cap;
+static unsigned long moodit_hache(const void *moodit_cle, const char *moodit_ty) {
+    unsigned long moodit_x = (unsigned long) moodit_cle * 0x9E3779B97F4A7C15UL
+        ^ (unsigned long) moodit_ty * 0xC2B2AE3D27D4EB4FUL;
+    return moodit_x ^ (moodit_x >> 29);
+}
+static void moodit_indexe(long moodit_h) {
+    unsigned long moodit_i = moodit_hache(moodit_tab[moodit_h].moodit_c, moodit_tab[moodit_h].moodit_y);
+    while (moodit_index[moodit_i & (moodit_index_cap - 1)] > 0) { moodit_i++; }
+    moodit_index[moodit_i & (moodit_index_cap - 1)] = moodit_h;
+}
+static void moodit_reindexe(void) {
+    moodit_index_cap = moodit_index_cap ? moodit_index_cap * 2 : 128;
+    moodit_index = (long *) moodit_realloc(moodit_index, sizeof(long) * moodit_index_cap);
+    for (long moodit_i = 0; moodit_i < moodit_index_cap; moodit_i++) { moodit_index[moodit_i] = 0; }
+    for (long moodit_h = 1; moodit_h < moodit_n; moodit_h++) {
+        if (moodit_tab[moodit_h].moodit_o) { moodit_indexe(moodit_h); }
+    }
+}
+static long moodit_enregistre(const void *moodit_cle, void *moodit_p, const char *moodit_ty,
+                              void (*moodit_del)(void *)) {
+    if (moodit_index_cap) {
+        unsigned long moodit_i = moodit_hache(moodit_cle, moodit_ty);
+        for (;; moodit_i++) {
+            long moodit_h = moodit_index[moodit_i & (moodit_index_cap - 1)];
+            if (moodit_h == 0) { break; }
+            if (moodit_h > 0 && moodit_tab[moodit_h].moodit_o && moodit_tab[moodit_h].moodit_c == moodit_cle
+                && moodit_tab[moodit_h].moodit_y == moodit_ty) {
+                return moodit_h;
+            }
+        }
+    }
+    if (moodit_n >= moodit_cap) {
+        moodit_cap = moodit_cap ? moodit_cap * 2 : 64;
+        moodit_tab = (moodit_ent *) moodit_realloc(moodit_tab, sizeof(moodit_ent) * moodit_cap);
+    }
+    moodit_tab[moodit_n] = moodit_ent{moodit_p, moodit_cle, moodit_ty, moodit_del};
+    long moodit_h = moodit_n++;
+    if (2 * moodit_n >= moodit_index_cap) { moodit_reindexe(); } else { moodit_indexe(moodit_h); }
+    return moodit_h;
+}
+// Objet détruit : retiré de l'index (marque -1, la sonde continue) et de la table.
+static void moodit_oublie(long moodit_h) {
+    unsigned long moodit_i = moodit_hache(moodit_tab[moodit_h].moodit_c, moodit_tab[moodit_h].moodit_y);
+    for (;; moodit_i++) {
+        long *moodit_c = &moodit_index[moodit_i & (moodit_index_cap - 1)];
+        if (*moodit_c == 0) { break; }
+        if (*moodit_c == moodit_h) { *moodit_c = -1; break; }
+    }
+    moodit_tab[moodit_h].moodit_o = 0;
+}
+static moodit_ent *moodit_entree(long moodit_h) {
+    if (moodit_h <= 0 || moodit_h >= moodit_n || !moodit_tab[moodit_h].moodit_o) { return 0; }
+    return &moodit_tab[moodit_h];
+}
+static long long moodit_lit_ll(const char *moodit_x) { return moodit_strtoll(moodit_x, 0, 10); }
+// Un élément de tableau, selon son type (sans <type_traits> : le serveur n'inclut que le code
+// soumis) : entier signé par défaut, non signé et flottant par surcharge.
+template <class moodit_E> static void moodit_lit_un(const char *moodit_d, char **moodit_c, moodit_E *moodit_v) { *moodit_v = (moodit_E) moodit_strtoll(moodit_d, moodit_c, 10); }
+#define moodit_lit_un_def(moodit_T, moodit_F) static void moodit_lit_un(const char *moodit_d, char **moodit_c, moodit_T *moodit_v) { *moodit_v = (moodit_T) moodit_F; }
+moodit_lit_un_def(float, moodit_strtold(moodit_d, moodit_c)) moodit_lit_un_def(double, moodit_strtold(moodit_d, moodit_c))
+moodit_lit_un_def(long double, moodit_strtold(moodit_d, moodit_c))
+moodit_lit_un_def(unsigned char, moodit_strtoull(moodit_d, moodit_c, 10)) moodit_lit_un_def(unsigned short, moodit_strtoull(moodit_d, moodit_c, 10))
+moodit_lit_un_def(unsigned int, moodit_strtoull(moodit_d, moodit_c, 10)) moodit_lit_un_def(unsigned long, moodit_strtoull(moodit_d, moodit_c, 10))
+moodit_lit_un_def(unsigned long long, moodit_strtoull(moodit_d, moodit_c, 10))
+#undef moodit_lit_un_def
+// Tableau `V<n>,e0,e1,…` (moodit::Tab du noteur) : copie dans le tas, nullptr pour « N ».
+template <class moodit_E> static moodit_E *moodit_lit_tab(const char *moodit_x, long *moodit_nb) {
+    *moodit_nb = 0;
+    if (!moodit_x || moodit_x[0] != 'V') { return nullptr; }
+    char *moodit_c = 0;
+    long moodit_l = (long) moodit_strtoll(moodit_x + 1, &moodit_c, 10);
+    if (moodit_l < 0 || moodit_l > (1L << 24) || !moodit_c) { return nullptr; }
+    moodit_E *moodit_p = new moodit_E[moodit_l > 0 ? moodit_l : 1]();
+    for (long moodit_i = 0; moodit_i < moodit_l && *moodit_c == ','; moodit_i++) {
+        moodit_lit_un(moodit_c + 1, &moodit_c, &moodit_p[moodit_i]);
+    }
+    *moodit_nb = moodit_l;
+    return moodit_p;
+}
+static unsigned long long moodit_lit_ull(const char *moodit_x) { return moodit_strtoull(moodit_x, 0, 10); }
+static long double moodit_lit_ld(const char *moodit_x) { return moodit_strtold(moodit_x, 0); }
+static int moodit_hexv(char moodit_c) { return moodit_c <= '9' ? moodit_c - '0' : moodit_c - 'a' + 10; }
+static char *moodit_lit_cstr(const char *moodit_x) {
+    if (moodit_x[0] != 'H') { return 0; }
+    long moodit_l = 0;
+    while (moodit_x[1 + moodit_l]) { moodit_l++; }
+    char *moodit_r = (char *) moodit_realloc(0, moodit_l / 2 + 1);
+    for (long moodit_i = 0; moodit_i < moodit_l / 2; moodit_i++) {
+        moodit_r[moodit_i] = (char) (moodit_hexv(moodit_x[1 + 2 * moodit_i]) * 16 + moodit_hexv(moodit_x[2 + 2 * moodit_i]));
+    }
+    moodit_r[moodit_l / 2] = 0;
+    return moodit_r;
+}
+// Réponse ENTIÈRE `\n<id>|<tete>H<hexa>\n` d'un seul printf (cf. test_every_reply_is_self_framed) :
+// la valeur est lue AVANT (aucun code soumis ne tourne pendant l'écriture), puis mise en
+// hexadécimal dans un tampon du serveur qui ne fait que grandir.
+static char *moodit_tampon = 0;
+static long moodit_capacite = 0;
+static void moodit_rep_hex(const char *moodit_id, const char *moodit_tete, const char *moodit_s, long moodit_l) {
+    if (2 * moodit_l + 2 > moodit_capacite) {
+        moodit_capacite = 2 * moodit_l + 2;
+        moodit_tampon = (char *) moodit_realloc(moodit_tampon, moodit_capacite);
+        if (!moodit_tampon) { moodit_capacite = 0; moodit_printf("\n%s|err|memoire\n", moodit_id); return; }
+    }
+    static const char moodit_chiffres[] = "0123456789abcdef";
+    moodit_tampon[0] = 'H';
+    for (long moodit_i = 0; moodit_i < moodit_l; moodit_i++) {
+        moodit_tampon[1 + 2 * moodit_i] = moodit_chiffres[((unsigned char) moodit_s[moodit_i]) >> 4];
+        moodit_tampon[2 + 2 * moodit_i] = moodit_chiffres[((unsigned char) moodit_s[moodit_i]) & 15];
+    }
+    moodit_tampon[1 + 2 * moodit_l] = 0;
+    moodit_printf("\n%s|%s%s\n", moodit_id, moodit_tete, moodit_tampon);
+}
+static void moodit_err(const char *moodit_id, const char *moodit_m) {
+    moodit_printf("\n%s|err|%s\n", moodit_id, moodit_m);
+}
+'''
+
+CPP_SCALAR_READ = {
+    "bool": "moodit_lit_ll(moodit_jeton()) != 0",
+    "float": "(float) moodit_lit_ld(moodit_jeton())", "double": "(double) moodit_lit_ld(moodit_jeton())",
+    "long double": "moodit_lit_ld(moodit_jeton())",
+    "unsigned long long": "moodit_lit_ull(moodit_jeton())",
+    "unsigned long": "(unsigned long) moodit_lit_ull(moodit_jeton())",
+    "unsigned int": "(unsigned int) moodit_lit_ull(moodit_jeton())",
+    "unsigned short": "(unsigned short) moodit_lit_ull(moodit_jeton())",
+    "unsigned char": "(unsigned char) moodit_lit_ull(moodit_jeton())",
+}
+
+
+class CppServer:
+    def __init__(self, model, concrete):
+        self.writebacks = []
+        self.model = model
+        self.concrete = concrete
+        self.tyvar = {}
+        self.decls = []
+        for k, r in enumerate(concrete):
+            w = cpp_wire_name(model, r)
+            self.tyvar[w] = "moodit_ty_%d" % k
+            self.decls.append('static const char moodit_ty_%d[] = "%s";' % (k, w))
+
+    def cpp(self, r):
+        """Écriture concrète d'un type (aucun paramètre de template)."""
+        return cpp_spell(self.model, r, [])
+
+    def known(self, r):
+        try:
+            return cpp_wire_name(self.model, cpp_full_args(self.model, r)) in self.tyvar
+        except (ValueError, KeyError, IndexError):
+            return False
+
+    def k_index(self, r):
+        return self.tyvar[cpp_wire_name(self.model, cpp_full_args(self.model, r))][len("moodit_ty_"):]
+
+    def read(self, r, var):
+        """Lit un argument de type `r` dans `var` ; renvoie (lignes, expression à passer)."""
+        m = self.model
+        if isinstance(r, str):
+            if r == "string":
+                return (["typename moodit_d<moodit_Z, std::string>::moodit_t %s; { char *moodit_c = moodit_lit_cstr(moodit_jeton()); if (moodit_c) { %s = moodit_c; } }" % (var, var)], var)
+            if r in CPP_SCALAR_READ:
+                return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = %s;" % (r, var, CPP_SCALAR_READ[r])], var)
+            return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = (%s) moodit_lit_ll(moodit_jeton());" % (r, var, r)], var)
+        tag = r[0]
+        if tag == "cstr":
+            return (["typename moodit_d<moodit_Z, const char *>::moodit_t %s = moodit_lit_cstr(moodit_jeton());" % var], var)
+        target = cpp_scalar_target(r)
+        if target and target[0] == "ref":
+            # Référence vers un scalaire : variable locale, réécrite au noteur après l'appel.
+            lines, ex = self.read(target[1], var)
+            self.writebacks.append((target[1], var, None))
+            return lines, ex
+        if target:
+            # Pointeur vers un scalaire : tableau copié (moodit_lit_tab), réécrit s'il n'est pas
+            # const.
+            elem = "typename moodit_d<moodit_Z, %s>::moodit_t" % target[1]
+            lines = ["long %s_n = 0; %s *%s = moodit_lit_tab<%s>(moodit_jeton(), &%s_n);"
+                     % (var, elem, var, elem, var)]
+            if target[0] == "ptr":
+                self.writebacks.append((target[1], var, var + "_n"))
+            return lines, var
+        if tag in ("cref", "ref", "rref") and isinstance(r[1], str):
+            if tag == "cref":
+                return self.read(r[1], var)
+            raise ValueError("référence à un scalaire")
+        if tag == "t" and m.types[r[1]]["kind"] == "enum":
+            return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = (%s) moodit_lit_ll(moodit_jeton());" % (self.cpp(r), var, self.cpp(r))], var)
+        if tag in ("cref", "ref", "rref") and r[1][0] == "t" and m.types[r[1][1]]["kind"] == "enum":
+            return self.read(r[1], var)
+        if tag == "t" or (tag in ("cref", "ref", "rref", "ptr") and r[1][0] == "t"):
+            obj = r if tag == "t" else r[1]
+            if not self.known(obj):
+                raise ValueError("type inconnu")
+            k = self.k_index(obj)
+            lines = ["typename moodit_d<moodit_Z, %s>::moodit_t *%s = moodit_vers_%s(moodit_lit_ll(moodit_jeton()));" % (self.cpp(obj), var, k)]
+            if tag == "ptr":
+                return (lines, var)
+            lines.append("if (!%s) { moodit_err(moodit_id, \"poignee\"); return 1; }" % var)
+            if tag == "rref":
+                return (lines, "static_cast<%s &&>(*%s)" % (self.cpp(obj), var))
+            return (lines, "*" + var)
+        raise ValueError(r)
+
+    def reply(self, r, expr):
+        """Lignes qui écrivent la réponse pour la valeur `expr` du type `r` (déjà calculée)."""
+        m = self.model
+        if r == "void":
+            return ['moodit_printf("\\n%s|ok|\\n", moodit_id);']
+        if isinstance(r, str):
+            if r == "string":
+                return ['{ const auto &moodit_v = %s; moodit_rep_hex(moodit_id, "ok|", moodit_v.data(), (long) moodit_v.size()); }' % expr]
+            if r in ("float", "double", "long double"):
+                return ['moodit_printf("\\n%%s|ok|%%La\\n", moodit_id, (long double) (%s));' % expr]
+            if r.startswith("unsigned"):
+                return ['moodit_printf("\\n%%s|ok|%%llu\\n", moodit_id, (unsigned long long) (%s));' % expr]
+            return ['moodit_printf("\\n%%s|ok|%%lld\\n", moodit_id, (long long) (%s));' % expr]
+        tag = r[0]
+        if tag == "cstr":
+            return ['{ const char *moodit_v = %s; if (!moodit_v) { moodit_printf("\\n%%s|ok|N\\n", moodit_id); } else { long moodit_l = 0; while (moodit_v[moodit_l]) { moodit_l++; } moodit_rep_hex(moodit_id, "ok|", moodit_v, moodit_l); } }' % expr]
+        if tag in ("cref", "ref") and isinstance(r[1], str):
+            return self.reply(r[1], expr)
+        if (tag == "t" and m.types[r[1]]["kind"] == "enum") or (
+                tag in ("cref", "ref") and r[1][0] == "t" and m.types[r[1][1]]["kind"] == "enum"):
+            return ['moodit_printf("\\n%%s|ok|%%lld\\n", moodit_id, (long long) (%s));' % expr]
+        if tag == "t":
+            if not self.known(r):
+                raise ValueError("type inconnu")
+            k = self.k_index(r)
+            return ['{ %s *moodit_n = new %s(%s); moodit_rend_%s(moodit_id, moodit_n, 1); }' % (self.cpp(r), self.cpp(r), expr, k)]
+        if tag in ("cref", "ref", "ptr") and r[1][0] == "t":
+            if not self.known(r[1]):
+                raise ValueError("type inconnu")
+            k = self.k_index(r[1])
+            ptr = expr if tag == "ptr" else "&(%s)" % expr
+            # `const moodit_K *` : la poignée ne porte pas la constance (le noteur la garde, typée).
+            return ['moodit_rend_%s(moodit_id, const_cast<%s *>(%s), 0);' % (k, self.cpp(r[1]), ptr)]
+        raise ValueError(r)
+
+    def writeback_lines(self):
+        """Lignes `wb|<argument>|<indice>|<valeur>` des arguments par référence ou pointeur vers
+        un scalaire, AVANT la réponse : chacune d'un seul printf, valeur lue avant (aucun code
+        soumis ne tourne entre elles)."""
+        out = []
+        for scalar, var, count in self.writebacks:
+            k = int(var.rsplit("a", 1)[1])
+            if count is None:
+                if scalar == "string":
+                    out.append('moodit_rep_hex(moodit_id, "wb|%d|0|", %s.data(), (long) %s.size());'
+                               % (k, var, var))
+                else:
+                    out.append(self.wb_printf(scalar, k, "0L", var))
+            else:
+                out.append("for (long moodit_j = 0; %s && moodit_j < %s; moodit_j++) { %s }"
+                           % (var, count, self.wb_printf(scalar, k, "moodit_j", "%s[moodit_j]" % var)))
+        return out
+
+    @staticmethod
+    def wb_printf(scalar, k, index_expr, value):
+        if scalar in ("float", "double", "long double"):
+            return 'moodit_printf("\\n%%s|wb|%d|%s|%%La\\n", moodit_id, %s, (long double) (%s));' % (
+                k, "%ld", index_expr, value)
+        if scalar.startswith("unsigned"):
+            return 'moodit_printf("\\n%%s|wb|%d|%s|%%llu\\n", moodit_id, %s, (unsigned long long) (%s));' % (
+                k, "%ld", index_expr, value)
+        return 'moodit_printf("\\n%%s|wb|%d|%s|%%lld\\n", moodit_id, %s, (long long) (%s));' % (
+            k, "%ld", index_expr, value)
+
+    def call_block(self, params, n, call_expr_fmt, ret, self_lines=()):
+        """Bloc : lit n arguments, vérifie l'appel par `requires`, appelle, répond."""
+        lines = list(self_lines)
+        names = []
+        self.writebacks = []
+        for i in range(n):
+            ls, ex = self.read(params[i][0], "moodit_a%d" % i)
+            lines.extend(ls)
+            names.append(ex)
+        call = call_expr_fmt % ", ".join(names)
+        wb = ["    " + l for l in self.writeback_lines()]
+        self.writebacks = []
+        lines.append("if constexpr (requires { %s; }) {" % call)
+        target = cpp_scalar_target(ret) if not isinstance(ret, str) else None
+        if not isinstance(ret, str) and ret[0] == "t" and self.model.types[ret[1]]["kind"] != "enum":
+            # Objet rendu PAR VALEUR : construit directement dans le tas (élision), possédé par
+            # le bouchon du noteur.
+            if not self.known(ret):
+                raise ValueError("type inconnu")
+            lines.append("    auto *moodit_n = new %s(%s);" % (self.cpp(ret), call))
+            lines.extend(wb)
+            lines.append("    moodit_rend_%s(moodit_id, moodit_n, 1);" % self.k_index(ret))
+        elif ret == "void":
+            lines.append("    %s;" % call)
+            lines.extend(wb)
+            lines.extend("    " + l for l in self.reply("void", ""))
+        elif target or (not isinstance(ret, str) and ret[0] == "cptr"):
+            # Référence ou pointeur vers un scalaire RENDU : sa valeur (copie au noteur).
+            scalar = ret[1]
+            lines.append("    decltype(auto) moodit_r = %s;" % call)
+            lines.extend(wb)
+            if ret[0] == "ref":
+                lines.extend("    " + l for l in self.reply(scalar, "moodit_r"))
+            else:
+                lines.append('    if (!moodit_r) { moodit_printf("\\n%s|ok|N\\n", moodit_id); } else {')
+                lines.extend("        " + l for l in self.reply(scalar, "*moodit_r"))
+                lines.append("    }")
+        else:
+            lines.append("    decltype(auto) moodit_r = %s;" % call)
+            lines.extend(wb)
+            lines.extend("    " + l for l in self.reply(ret, "moodit_r"))
+        lines.append("} else { moodit_err(moodit_id, \"appel\"); }")
+        lines.append("return 1;")
+        return lines
+
+    def type_block(self, r):
+        """Conversion, enregistrement, destruction et aiguillage d'un type concret."""
+        m = self.model
+        k = self.k_index(r)
+        K = self.cpp(r)
+        subs = cpp_subtypes(m, self.concrete, r)
+        out = []
+        out.append("static void moodit_del_%s(void *moodit_p) { if constexpr (requires (%s *moodit_q) { delete moodit_q; }) { delete (%s *) moodit_p; } }" % (k, K, K))
+        # Conversion vers la base par un cast C, vérifié à la compilation : il franchit une base
+        # privée (le harnais l'atteint par un `using` public) ; une base AMBIGUË (losange non
+        # virtuel) n'a pas de conversion — l'appel est refusé, il ne casse pas le serveur.
+        conv = ["template <class moodit_Z = int> static %s *moodit_vers_%s(long moodit_h) {" % (K, k),
+                "    moodit_ent *moodit_e = moodit_entree(moodit_h);",
+                "    if (!moodit_e) { return 0; }"]
+        for d in subs:
+            conv.append("    if (moodit_e->moodit_y == moodit_ty_%s) { if constexpr (requires (typename moodit_d<moodit_Z, %s>::moodit_t *moodit_x) { (%s *) moodit_x; }) { return (%s *) (%s *) moodit_e->moodit_o; } else { return 0; } }"
+                        % (self.k_index(d), self.cpp(d), K, K, self.cpp(d)))
+        conv.append("    return 0;")
+        conv.append("}")
+        out.extend(conv)
+        out.append("static void moodit_rend_%s(const char *moodit_id, %s *moodit_p, int moodit_neuf);" % (k, K))
+        return out
+
+    def rend_def(self, r):
+        m = self.model
+        t = m.types[r[1]]
+        k = self.k_index(r)
+        K = self.cpp(r)
+        subs = cpp_subtypes(m, self.concrete, r)
+        lines = ["static void moodit_rend_%s(const char *moodit_id, %s *moodit_p, int moodit_neuf) {" % (k, K),
+                 "    if (!moodit_p) { moodit_printf(\"\\n%s|ok|N\\n\", moodit_id); return; }"]
+        if t["polymorphic"]:
+            for d in subs:
+                if cpp_wire_name(m, d) == cpp_wire_name(m, r):
+                    continue
+                kd = self.k_index(d)
+                lines.append("    if (auto *moodit_q = dynamic_cast<%s *>(moodit_p)) { long moodit_h = moodit_enregistre(dynamic_cast<const void *>(moodit_p), moodit_q, moodit_ty_%s, moodit_del_%s); moodit_printf(\"\\n%%s|ok|%%ld:%s\\n\", moodit_id, moodit_h); return; }"
+                             % (self.cpp(d), kd, kd, cpp_wire_name(m, d)))
+            key = "dynamic_cast<const void *>(moodit_p)"
+        else:
+            key = "(const void *) moodit_p"
+        lines.append("    long moodit_h = moodit_enregistre(%s, moodit_p, moodit_ty_%s, moodit_del_%s);" % (key, k, k))
+        lines.append("    moodit_printf(\"\\n%%s|ok|%%ld:%s\\n\", moodit_id, moodit_h);" % cpp_wire_name(m, r))
+        lines.append("    (void) moodit_neuf;")
+        lines.append("}")
+        return lines
+
+    def dispatch(self, r):
+        m = self.model
+        t = m.types[r[1]]
+        k = self.k_index(r)
+        K = self.cpp(r)
+        targs = r[2]
+        L = ["template <class moodit_Z> static int moodit_t_%s(const char *moodit_id, const char *moodit_op, long moodit_m, long moodit_ar, long moodit_soi) {" % k,
+             "    using moodit_K = typename moodit_d<moodit_Z, %s>::moodit_t;" % K]
+
+        def sub(x):
+            return cpp_subst(x, targs)
+        # Constructeurs.
+        ctors = [c for c in t["ctors"] if not c["copy"] and not c["move"]]
+        if not t["has_user_ctor"]:
+            ctors = [{"params": []}]
+            inst = [f for f in t["fields"] if not f.get("static")]
+            if (inst and not t.get("bases_all") and all(not f.get("const") for f in inst)
+                    and all(cpp_aggregate_field_ok(f["type"]) for f in inst)):
+                ctors.append({"params": [[f["type"], True] for f in inst], "aggregate": True})
+        for ci_, c in enumerate(ctors):
+            for n in c.get("ar", cpp_arities(c["params"])):
+                op = "agg" if c.get("aggregate") else "new"
+                try:
+                    ps = [[sub(p[0]), p[1]] for p in c["params"]]
+                    blk = self.ctor_block(ps, n, k, c.get("aggregate"))
+                except ValueError:
+                    continue
+                L.append('    if (moodit_egal(moodit_op, "%s") && moodit_m == %d && moodit_ar == %d) {' % (op, ci_, n))
+                L.extend("        " + x for x in blk)
+                L.append("    }")
+        # Copie, déplacement, affectations.
+        L.append('    if (moodit_egal(moodit_op, "copy") || moodit_egal(moodit_op, "move")) {')
+        L.append("        moodit_K *moodit_s = moodit_vers_%s(moodit_lit_ll(moodit_jeton()));" % k)
+        L.append('        if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }')
+        L.append('        if (moodit_egal(moodit_op, "copy")) {')
+        L.append("            if constexpr (requires { new moodit_K(*moodit_s); }) { moodit_K *moodit_n = new moodit_K(*moodit_s); moodit_rend_%s(moodit_id, moodit_n, 1); } else { moodit_err(moodit_id, \"copie\"); }" % k)
+        L.append("        } else {")
+        L.append("            if constexpr (requires { new moodit_K(static_cast<moodit_K &&>(*moodit_s)); }) { moodit_K *moodit_n = new moodit_K(static_cast<moodit_K &&>(*moodit_s)); moodit_rend_%s(moodit_id, moodit_n, 1); } else { moodit_err(moodit_id, \"deplacement\"); }" % k)
+        L.append("        }")
+        L.append("        return 1;")
+        L.append("    }")
+        L.append('    if (moodit_egal(moodit_op, "assign") || moodit_egal(moodit_op, "massign")) {')
+        L.append("        moodit_K *moodit_d2 = moodit_vers_%s(moodit_soi);" % k)
+        L.append("        moodit_K *moodit_s = moodit_vers_%s(moodit_lit_ll(moodit_jeton()));" % k)
+        L.append('        if (!moodit_d2 || !moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }')
+        L.append('        if (moodit_egal(moodit_op, "assign")) {')
+        L.append('            if constexpr (requires { *moodit_d2 = *moodit_s; }) { *moodit_d2 = *moodit_s; moodit_printf("\\n%s|ok|\\n", moodit_id); } else { moodit_err(moodit_id, "affectation"); }')
+        L.append("        } else {")
+        L.append('            if constexpr (requires { *moodit_d2 = static_cast<moodit_K &&>(*moodit_s); }) { *moodit_d2 = static_cast<moodit_K &&>(*moodit_s); moodit_printf("\\n%s|ok|\\n", moodit_id); } else { moodit_err(moodit_id, "affectation"); }')
+        L.append("        }")
+        L.append("        return 1;")
+        L.append("    }")
+        # Méthodes.
+        for mm in t["methods"]:
+            if mm["tparams"]:
+                continue
+            for n in mm["ar"]:
+                try:
+                    ps = [[sub(p[0]), p[1]] for p in mm["params"]]
+                    ret = sub(mm["ret"])
+                    if mm["static"]:
+                        blk = self.call_block(ps, n, "moodit_K::" + mm["name"] + "(%s)", ret)
+                        op = "scall"
+                    else:
+                        self_lines = ["moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k,
+                                      'if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }']
+                        name = ("operator " + self.cpp(ret)) if mm.get("conversion") else mm["name"]
+                        fmt = ("moodit_s->" + name + "(%s)")
+                        blk = self.call_block(ps, n, fmt, ret, self_lines)
+                        op = "call"
+                except ValueError:
+                    continue
+                L.append('    if (moodit_egal(moodit_op, "%s") && moodit_m == %d && moodit_ar == %d) {' % (op, mm["id"], n))
+                L.extend("        " + x for x in blk)
+                L.append("    }")
+        # Champs.
+        for fi, f in enumerate(t["fields"]):
+            ft = sub(f["type"])
+            # Bloc retiré en entier si un type du champ n'est pas relayable : la réponse levait
+            # ValueError APRÈS l'ouverture du bloc, et l'accolade manquante cassait le serveur
+            # (champ `int *p` d'une classe sans méthode).
+            mark = len(L)
             try:
-                os.unlink(leftover)
-            except OSError:
-                pass
-    C_PREPROCESSED[key] = segment
-    return segment
+                if f.get("static"):
+                    get = self.reply(ft, "moodit_K::" + f["name"])
+                    rd, ex = self.read(ft, "moodit_v")
+                    L.append('    if (moodit_egal(moodit_op, "sget") && moodit_m == %d) {' % fi)
+                    L.extend("        " + x for x in get)
+                    L.append("        return 1;")
+                    L.append("    }")
+                    if not f.get("const"):
+                        L.append('    if (moodit_egal(moodit_op, "sset") && moodit_m == %d) {' % fi)
+                        L.extend("        " + x for x in rd)
+                        L.append("        moodit_K::%s = %s;" % (f["name"], ex))
+                        L.append('        moodit_printf("\\n%s|ok|\\n", moodit_id);')
+                        L.append("        return 1;")
+                        L.append("    }")
+                    continue
+                L.append('    if ((moodit_egal(moodit_op, "get") || moodit_egal(moodit_op, "set") || moodit_egal(moodit_op, "sub")) && moodit_m == %d) {' % fi)
+                L.append("        moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k)
+                L.append('        if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }')
+                if cpp_object_ref(ft) and cpp_object_ref(ft)[0] == "val":
+                    if not self.known(ft):
+                        raise ValueError("type inconnu")
+                    L.append("        moodit_rend_%s(moodit_id, &moodit_s->%s, 0);" % (self.k_index(ft), f["name"]))
+                    L.append("        return 1;")
+                    L.append("    }")
+                    continue
+                get = self.reply(ft, "moodit_s->" + f["name"])
+                L.append('        if (moodit_egal(moodit_op, "get")) {')
+                L.extend("            " + x for x in get)
+                L.append("            return 1;")
+                L.append("        }")
+                if not f.get("const"):
+                    rd, ex = self.read(ft, "moodit_v")
+                    L.extend("        " + x for x in rd)
+                    L.append("        moodit_s->%s = %s;" % (f["name"], ex))
+                    L.append('        moodit_printf("\\n%s|ok|\\n", moodit_id);')
+                L.append("        return 1;")
+                L.append("    }")
+            except ValueError:
+                del L[mark:]
+                continue
+        # what() d'une exception soumise (bouchon dérivé d'une exception de la bibliothèque).
+        L.append('    if (moodit_egal(moodit_op, "what")) {')
+        L.append("        moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k)
+        L.append('        if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }')
+        L.append("        if constexpr (requires { moodit_s->what(); }) {")
+        L.extend("            " + x for x in self.reply(["cstr"], "moodit_s->what()"))
+        L.append('        } else { moodit_err(moodit_id, "what"); }')
+        L.append("        return 1;")
+        L.append("    }")
+        L.append("    (void) moodit_m; (void) moodit_ar; (void) moodit_soi;")
+        L.append("    return 0;")
+        L.append("}")
+        return L
+
+    def exception_helper(self, r):
+        """Copie, dans le tas, d'une exception d'un type soumis attrapée par le serveur : le
+        noteur la relance (bouchon possédé), du même type."""
+        k = self.k_index(r)
+        return ["template <class moodit_Z> static void moodit_exc_%s(const char *moodit_id, const typename moodit_d<moodit_Z, %s>::moodit_t &moodit_e) {" % (k, self.cpp(r)),
+                "    using moodit_K = typename moodit_d<moodit_Z, %s>::moodit_t;" % self.cpp(r),
+                "    if constexpr (requires { new moodit_K(moodit_e); }) {",
+                "        moodit_K *moodit_n = new moodit_K(moodit_e);",
+                "        long moodit_h = moodit_enregistre((const void *) moodit_n, moodit_n, moodit_ty_%s, moodit_del_%s);" % (k, k),
+                '        moodit_printf("\\n%%s|exc|o|%%ld:%s\\n", moodit_id, moodit_h);' % cpp_wire_name(self.model, r),
+                '    } else { moodit_printf("\\n%s|exc|x|\\n", moodit_id); }',
+                "}"]
+
+    def ctor_block(self, params, n, k, aggregate):
+        lines = []
+        names = []
+        for i in range(n):
+            ls, ex = self.read(params[i][0], "moodit_a%d" % i)
+            lines.extend(ls)
+            names.append(ex)
+        args = ", ".join(names)
+        new = ("new moodit_K{%s}" if aggregate else "new moodit_K(%s)") % args
+        lines.append("if constexpr (requires { %s; }) { moodit_K *moodit_n = %s; moodit_rend_%s(moodit_id, moodit_n, 1); } else { moodit_err(moodit_id, \"constructeur\"); }" % (new, new, k))
+        lines.append("return 1;")
+        return lines
+
+    def functions(self, finsts):
+        """Fonctions libres (et instanciations de templates de fonction)."""
+        m = self.model
+        L = ["template <class moodit_Z> static int moodit_fonctions(const char *moodit_id, const char *moodit_ty, long moodit_m, long moodit_ar) {"]
+        for f in m.functions:
+            targ_sets = [None] if not f["tparams"] else [a for (fid, a) in finsts if fid == f["id"]]
+            for targs in targ_sets:
+                name = "::" + "::".join(f["ns"] + [f["name"]])
+                if targs is not None:
+                    tyname = "<" + ",".join(cpp_wire_name(m, a) for a in targs) + ">"
+                    name += "<" + ", ".join(cpp_spell(m, a, []) for a in targs) + ">"
+                else:
+                    tyname = ""
+                for n in f["ar"]:
+                    try:
+                        ps = [[cpp_subst(p[0], targs), p[1]] for p in f["params"]]
+                        blk = self.call_block(ps, n, name + "(%s)", cpp_subst(f["ret"], targs))
+                    except ValueError:
+                        continue
+                    L.append('    if (moodit_egal(moodit_ty, "%s") && moodit_m == %d && moodit_ar == %d) {' % (tyname, f["id"], n))
+                    L.extend("        " + x for x in blk)
+                    L.append("    }")
+        L.append("    (void) moodit_id; (void) moodit_ty; (void) moodit_m; (void) moodit_ar;")
+        L.append("    return 0;")
+        L.append("}")
+        return L
+
+
+def cpp_server_source(model, student_source, insts=(), finsts=()):
+    """Programme ÉTUDIANT C++ : son code (main renommé) + aiguillage typé, après lui, SANS
+    en-tête (cf. C_SERVER_RUNTIME). PURE (testée). Chaque appel est vérifié par `requires` dans
+    un template : un membre que l'inventaire voit mais qui n'est pas appelable tel quel (surcharge
+    ambiguë, membre supprimé) répond une erreur au lieu de faire échouer la compilation."""
+    concrete = cpp_concrete_types(model, cpp_closure(model, insts))
+    srv = CppServer(model, concrete)
+    parts = ["#define main __moodit_student_main", student_source or "", "#undef main"]
+    parts += ["#undef %s" % word for word in CPP_SERVER_KEYWORDS]
+    parts += [C_SERVER_RUNTIME, CPP_SERVER_EXTRA]
+    parts.extend(srv.decls)
+    blocks, rends, disp, excs = [], [], [], []
+    for r in concrete:
+        blocks.extend(srv.type_block(r))
+    for r in concrete:
+        rends.extend(srv.rend_def(r))
+    dispatched = []
+    for r in concrete:
+        try:
+            disp.extend(srv.dispatch(r))
+            dispatched.append(r)
+        except ValueError:
+            pass
+    # Exceptions des types soumis : les plus dérivées d'abord (la première clause qui convient).
+    def depth(r):
+        t, d = model.types[r[1]], 0
+        for b, _a, _v in t.get("bases_all", []):
+            d = max(d, 1 + depth(cpp_full_args(model, cpp_subst(b, r[2]))))
+        return d
+    catchable = sorted((r for r in concrete if not model.types[r[1]]["abstract"]),
+                       key=lambda r: -depth(r))
+    for r in catchable:
+        excs.extend(srv.exception_helper(r))
+    parts += blocks + rends + disp + excs + srv.functions(finsts)
+    parts.append("static void moodit_traite_brut(const char *moodit_id, const char *moodit_op, const char *moodit_ty) {")
+    parts.append('    if (moodit_egal(moodit_op, "del")) {')
+    parts.append("        moodit_ent *moodit_e = moodit_entree(moodit_lit_ll(moodit_ty));")
+    parts.append('        if (moodit_e) { void *moodit_p = moodit_e->moodit_o; moodit_oublie(moodit_lit_ll(moodit_ty)); moodit_e->moodit_x(moodit_p); }')
+    parts.append('        moodit_printf("\\n%s|ok|\\n", moodit_id);')
+    parts.append("        return;")
+    parts.append("    }")
+    parts.append("    long moodit_m = moodit_lit_ll(moodit_jeton());")
+    parts.append("    long moodit_ar = moodit_lit_ll(moodit_jeton());")
+    parts.append("    long moodit_soi = moodit_lit_ll(moodit_jeton());")
+    parts.append('    if (moodit_egal(moodit_op, "fcall")) { if (moodit_fonctions<int>(moodit_id, moodit_ty, moodit_m, moodit_ar)) { return; } }')
+    for r in dispatched:
+        k = srv.k_index(r)
+        parts.append('    else if (moodit_egal(moodit_ty, moodit_ty_%s)) { if (moodit_t_%s<int>(moodit_id, moodit_op, moodit_m, moodit_ar, moodit_soi)) { return; } }' % (k, k))
+    parts.append('    moodit_err(moodit_id, "inconnu");')
+    parts.append("}")
+    # Une exception du code soumis ne termine plus le serveur : relayée au noteur, du même type.
+    parts.append("static void moodit_traite(const char *moodit_id, const char *moodit_op, const char *moodit_ty) {")
+    parts.append("    try {")
+    parts.append("        moodit_traite_brut(moodit_id, moodit_op, moodit_ty);")
+    for r in catchable:
+        parts.append("    } catch (const %s &moodit_e) {" % srv.cpp(r))
+        parts.append("        moodit_exc_%s<int>(moodit_id, moodit_e);" % srv.k_index(r))
+    for name in CPP_STD_EXCEPTIONS:
+        if name in model.std_exceptions:
+            parts.append("    } catch (const std::%s &moodit_e) {" % name)
+            # what() lu AVANT d'écrire : une redéfinition soumise qui imprime ne coupe pas la ligne.
+            parts.append("        const char *moodit_q = moodit_e.what(); long moodit_l = 0;")
+            parts.append("        while (moodit_q && moodit_q[moodit_l]) { moodit_l++; }")
+            parts.append('        moodit_rep_hex(moodit_id, "exc|s|%s|", moodit_q ? moodit_q : "", moodit_l);' % name)
+    parts.append("    } catch (int moodit_e) {")
+    parts.append('        moodit_printf("\\n%s|exc|i|%d\\n", moodit_id, moodit_e);')
+    parts.append("    } catch (const char *moodit_e) {")
+    parts.append('        long moodit_l = 0; while (moodit_e && moodit_e[moodit_l]) { moodit_l++; }')
+    parts.append('        moodit_rep_hex(moodit_id, "exc|c|", moodit_e ? moodit_e : "", moodit_l);')
+    parts.append("    } catch (...) {")
+    parts.append('        moodit_printf("\\n%s|exc|x|\\n", moodit_id);')
+    parts.append("    }")
+    parts.append("}")
+    parts.append(r"""
+int main(void) {
+    while (moodit_fgets(moodit_ligne, (int) sizeof moodit_ligne, moodit_stdin)) {
+        char *moodit_fin = moodit_cherche(moodit_ligne, '\n');
+        if (moodit_fin) { *moodit_fin = 0; }
+        if (!moodit_ligne[0]) { continue; }
+        moodit_reste = moodit_ligne;
+        const char *moodit_i = moodit_jeton();
+        const char *moodit_o = moodit_jeton();
+        const char *moodit_n = moodit_jeton();
+        moodit_traite(moodit_i, moodit_o, moodit_n);
+        moodit_fflush(moodit_stdout);
+    }
+    return 0;
+}
+""")
+    return "\n".join(parts)
+
+
+def cpp_harness_usings(model, harness_code):
+    """Lignes d'en-tête du corps du harnais : les `using` de `std` du code soumis, puis
+    `using ::nom;` pour chaque nom soumis de premier niveau qu'il emploie (déclaration de bloc :
+    trouvée avant la directive, le nom de l'étudiant gagne). FONCTION PURE (testée)."""
+    if not model.std_usings:
+        return ""
+    lines = [("using namespace std;" if kind == "namespace" else "using ::%s;" % "::".join(q))
+             for kind, q in model.std_usings]
+    names = sorted({f["name"] for f in model.functions if not f.get("ns")}
+                   | {t["name"] for t in model.types.values() if not t.get("ns") and t.get("outer") is None})
+    lines += ["using ::%s;" % n for n in names if harness_mentions(harness_code, n)]
+    return "".join(l + "\n" for l in lines)
+
+
+def cpp_grader_source(model, harness_code, nonce, insts=()):
+    """Programme NOTEUR C++ : runtime, bouchons de tout le code soumis (modèle VALIDÉ, aucune
+    ligne du code soumis), harnais booléen et nonce. PURE (testée). `insts` : instanciations de
+    templates qu'emploie le harnais (cpp_instantiations), pour les fabriques du noteur."""
+    concrete = cpp_concrete_types(model, cpp_closure(model, insts))
+    fab = ["namespace moodit {", "Objet *fabrique(const std::string &dyn, long h) {"]
+    throws = ["[[noreturn]] void lance(const std::string &dyn, long h) {"]
+    for r in concrete:
+        t = model.types[r[1]]
+        if t["abstract"]:
+            continue
+        spelled = cpp_spell(model, r, [])
+        fab.append('    if (dyn == "%s") { return new %s(Rien{}, h); }' % (cpp_wire_name(model, r), spelled))
+        throws.append('    if (dyn == "%s") { throw %s(Rien{}, h); }' % (cpp_wire_name(model, r), spelled))
+    fab += ["    return nullptr;", "}"]
+    throws += ["    throw Inconnue{};", "}", "}"]
+    usings = "".join(("using namespace ::%s;\n" if kind == "namespace" else "using ::%s;\n")
+                     % "::".join(q) for kind, q in model.usings)
+    return (c_grader_header(True) + C_RUNTIME + CPP_GRADER_GUARD + CPP_GRADER_RUNTIME + r"""
+void moodit::identifiant(char *sortie) {
+    unsigned char brut[8];
+    FILE *alea = fopen("/dev/urandom", "rb");
+    if (!alea || fread(brut, 1, sizeof brut, alea) != sizeof brut) {
+        fprintf(stderr, "[MOODIT] alea indisponible\n");
+        exit(4);
+    }
+    fclose(alea);
+    for (int i = 0; i < 8; i++) { sprintf(sortie + i * 2, "%02x", brut[i]); }
+    sortie[16] = '\0';
+}
+""" + cpp_grader_stubs(model) + "\n".join(fab + throws) + "\n" + usings + r"""
+static int moodit_harnais(void) {
+""" + cpp_harness_usings(model, harness_code) + harness_verbatim(harness_code) + r"""
+}
+
+int main(void) {
+    const int moodit_ok = moodit_protege(moodit_harnais);
+    ::moodit::fini() = true;
+    if (moodit_ok) {
+        fputc(10, stderr);
+        fputs(""" + '"' + nonce + '"' + r""", stderr);
+        fputc(10, stderr);
+        fflush(stderr);
+        return 0;
+    }
+    return 1;
+}
+""")
+
+
+def cpp_parse_spelling(model, spelling):
+    """Type C++ écrit (canonique, par clang) -> référence du modèle, ou None."""
+    names = {}
+    for t in model.types.values():
+        names[model.plain(t["usr"])] = t["usr"]
+    toks, i = [], 0
+    sp = spelling.replace("std::basic_string<char>", "string").replace("std::string", "string")
+    while i < len(sp):
+        ch = sp[i]
+        if ch.isspace():
+            i += 1
+        elif ch in "<>,*":
+            toks.append(ch); i += 1
+        elif ch.isalnum() or ch in "_:-":
+            j = i
+            while j < len(sp) and (sp[j].isalnum() or sp[j] in "_:-"):
+                j += 1
+            toks.append(sp[i:j]); i = j
+        else:
+            return None
+    # Mots composés (unsigned int, long long…).
+    merged = []
+    for tk in toks:
+        if merged and merged[-1] in ("unsigned", "long", "signed", "unsigned long", "long long") \
+                and tk in ("int", "long", "short", "char", "long long", "double"):
+            merged[-1] = merged[-1] + " " + tk
+        elif merged and merged[-1] == "unsigned long" and tk == "long":
+            merged[-1] = "unsigned long long"
+        else:
+            merged.append(tk)
+    toks = [{"unsigned": "unsigned int", "long int": "long", "unsigned long int": "unsigned long",
+             "long long int": "long long", "short int": "short"}.get(t, t) for t in merged]
+    pos = [0]
+
+    def one():
+        name = toks[pos[0]]; pos[0] += 1
+        if name.lstrip("-").isdigit():
+            return ["v", int(name)]
+        if name in CPP_SCALARS or name == "string":
+            r = name
+        elif name in names:
+            args = []
+            if pos[0] < len(toks) and toks[pos[0]] == "<":
+                pos[0] += 1
+                while True:
+                    args.append(one())
+                    if toks[pos[0]] == ",":
+                        pos[0] += 1
+                        continue
+                    if toks[pos[0]] == ">":
+                        pos[0] += 1
+                        break
+                    raise ValueError
+            r = ["t", names[name], args]
+        else:
+            raise ValueError(name)
+        while pos[0] < len(toks) and toks[pos[0]] == "*":
+            pos[0] += 1
+            r = ["ptr", r]
+        return r
+    try:
+        r = one()
+    except (ValueError, IndexError):
+        return None
+    return r if pos[0] == len(toks) else None
+
+
+def cpp_instantiations(model, found):
+    insts, finsts = [], []
+    for sp in found["types"]:
+        r = cpp_parse_spelling(model, sp)
+        if r and r[0] == "t" and model.types[r[1]]["tparams"]:
+            insts.append(r)
+    for qual, nparams, args in found["funcs"]:
+        refs = [cpp_parse_spelling(model, a) for a in args]
+        if any(x is None for x in refs):
+            continue
+        for f in model.functions:
+            if f["tparams"] and "::".join(f["ns"] + [f["name"]]) == qual and len(f["tparams"]) == len(refs):
+                finsts.append((f["id"], refs))
+                for x in list(cpp_walk_t(cpp_subst(f["ret"], refs))) + [y for p in f["params"] for y in cpp_walk_t(cpp_subst(p[0], refs))]:
+                    if model.types[x[1]]["tparams"]:
+                        insts.append(x)
+    return insts, finsts
+
+
+# Inventaire clang de chaque cas (run_c_rpc), relu par le chemin direct (direct_renames) : gardé
+# en MÉMOIRE du superviseur, pas relu sur disque — le serveur, sous l'UID étudiant, a tourné
+# entre-temps dans le dossier du cas.
+C_INVENTORIES = {}
+
+
+def c_api_functions(inv):
+    """Fonctions C relayables de l'inventaire (cpp_api.py, mode C) : niveau du fichier, types
+    int/long/double (C_TYPES). PURE (testée). (ret, nom, types), noms validés."""
+    out, seen = [], set()
+    functions = inv.get("functions") if isinstance(inv, dict) else None
+    for f in functions if isinstance(functions, list) else ():
+        if not isinstance(f, dict) or f.get("ns") or f.get("tparams") or f.get("variadic"):
+            continue
+        name, ret = f.get("name"), f.get("ret")
+        params = f.get("params") or []
+        if not (isinstance(name, str) and C_NAME.match(name) and name != "main"
+                and not name.startswith("moodit") and isinstance(ret, str) and ret in C_TYPES
+                and isinstance(params, list)):
+            continue
+        types = [p[0] for p in params if isinstance(p, list) and len(p) == 2]
+        if len(types) != len(params) or not all(isinstance(t, str) and t in C_TYPES for t in types):
+            continue
+        key = (name, tuple(types))
+        if key not in seen:
+            seen.add(key)
+            out.append((ret, name, types))
+    return out
+
+
+C_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,200}\Z")
+
+
+def cpp_without_top_level(inv, names):
+    """Copie de l'inventaire sans les types et fonctions de PREMIER NIVEAU nommés `names`, ni
+    les types imbriqués dans ces types. PURE (testée)."""
+    inv = json.loads(json.dumps(inv))
+    types = [t for t in inv.get("types") or [] if isinstance(t, dict)]
+    gone = {t.get("usr") for t in types
+            if not t.get("ns") and not t.get("outer") and t.get("name") in names}
+    changed = True
+    while changed:
+        changed = False
+        for t in types:
+            if t.get("usr") not in gone and t.get("outer") in gone:
+                gone.add(t.get("usr"))
+                changed = True
+    inv["types"] = [t for t in types if t.get("usr") not in gone]
+    inv["functions"] = [f for f in inv.get("functions") or []
+                        if not (isinstance(f, dict) and not f.get("ns") and f.get("name") in names)]
+    return inv
+
+
+def cpp_model_size(model):
+    """(entrées, paramètres) relayés par le modèle C++ : bornés comme ailleurs
+    (check_relayed_params). PURE (testée)."""
+    entries = params = 0
+    for f in model.functions:
+        for n in f["ar"]:
+            entries += 1
+            params += n
+    for t in model.types.values():
+        if t["kind"] == "enum":
+            continue
+        entries += 3 + len(t["fields"])
+        for e in t["methods"] + t["ctors"]:
+            for n in e.get("ar", ()):
+                entries += 1
+                params += n
+    return entries, params
+
+
+def cpp_model_has_api(model):
+    """Au moins une fonction, ou une classe à méthode ou à champ public. PURE (testée)."""
+    return bool(model.functions) or any(
+        t["kind"] != "enum" and (t["methods"] or t["fields"]) for t in model.types.values())
+
+
+def cpp_inventory_aborted_message():
+    """Inventaire clang (cpp_api.py) expiré, tué ou illisible : la plateforme, pas le code
+    soumis (cf. platform_aborted). FONCTION PURE (testée)."""
+    return (TOOL_ABORTED + " : l'inventaire de l'API du code soumis (clang) a dépassé "
+            + str(LIST_TIMEOUT_S) + " s ou a été arrêté (machine de correction chargée). Le "
+            "code soumis n'est pas en cause : la correction est à rejouer.")
+
+
+def read_json_capped(path):
+    """JSON d'un outil (cpp_api.py), ou None s'il est absent, tronqué ou invalide."""
+    try:
+        if os.path.getsize(path) > JAVAP_CAP:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return json.loads(f.read())
+    except (OSError, ValueError):
+        return None
 
 
 def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
@@ -11675,15 +11421,16 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     Le harnais n'est plus inclus dans l'unité de compilation du code étudiant : un
     `#define printf …` ne capture plus rien, et il n'y a plus de nonce à intercepter dans ce
     processus — c'est le résiduel in-process de C/C++ qui disparaît, pas qui se détecte."""
+    cpp = ext == "cpp"
     src = os.path.join(case_dir, "src")
     student_source = ""
     for ident in sorted(os.listdir(src)):
-        if ident.startswith("solution.") :
+        if ident.startswith("solution."):
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
-    # Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est la
-    # seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS — serveur
-    # généré, noteur — va à l'enseignant (needs_review).
+    # 1. Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est
+    #    la seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS —
+    #    serveur généré, noteur — va à l'enseignant (needs_review).
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     alone_src = os.path.join(build_area, "seul." + ext)
@@ -11701,84 +11448,109 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     if expired or code != 0:
         return None, (STUDENT_BUILD_ERROR + " :\n"
                       + read_capped(os.path.join(case_dir, "seul.err"))[:1500])
-
-    def attempt(from_start):
-        if from_start:
-            extraction = blank_code(START_CODE)
-        else:
-            # Lecture du source APRÈS les directives (branches `#if` écartées, macros intactes) :
-            # une fonction, une méthode ou une surcharge sous `#ifdef DEBUG` figurait dans le
-            # texte, absente du code compilé — le serveur l'appelait, « implicit declaration »,
-            # « has no member », 0 sur une réponse juste.
-            directives_done = c_directives_only_source(student_source, compiler, std, case_dir, ext)
-            extraction = blank_code(directives_done if directives_done is not None
-                                    else student_source)
-        return c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext,
-                             student_source, extraction)
-
-    return run_with_api_sources(attempt, case_dir)
-
-
-def c_rpc_attempt(case_dir, env, timeout_s, case_index, compiler, std, ext, student_source,
-                  extraction):
-    """run_c_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, déjà blanchi)."""
-    method_list, obj_list, scopes = c_extract_api(extraction, ext == "cpp")
-    check_relayed_params(method_list, obj_list)
+    # 2. Inventaire de l'API par clang, sous l'UID étudiant (rien du code soumis n'y tourne).
+    api_out = os.path.join(case_dir, "api.json")
+    code, expired = run_proc(["python3", "-I", CPP_API, "--api", alone_src, ext], build_area,
+                             student_build_env(build_area), LIST_TIMEOUT_S, api_out,
+                             os.path.join(case_dir, "api.err"), preexec_student_compile)
+    inv = read_json_capped(api_out) if not expired and code == 0 else None
+    if not isinstance(inv, dict):
+        return None, cpp_inventory_aborted_message()
+    C_INVENTORIES[case_index] = inv
     harness = harness_rpc_body(case_dir) or ""
-    # Retour DÉDUIT (`auto f(int n) {`) d'une fonction que le harnais appelle : refus qui nomme
-    # la forme, avant « aucune fonction exploitable » qui ne dirait pas quoi corriger.
-    deduced = (cpp_deduced_return_refusal(extraction, harness, method_list, obj_list)
-               if ext == "cpp" else None)
-    if deduced:
-        return None, deduced
-    if not (method_list or obj_list):
-        return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
-                      "code soumis ; types acceptés : int, long, double).")
-    # Le noteur ne recoit que les bouchons que le HARNAIS EMPLOIE : un bouchon que le harnais
-    # ne nomme pas ne sert a rien, et son #define y detournerait un outil de la bibliotheque.
-    # En C, une fonction d'aide `abs` que le harnais n'appelle pas n'est donc plus refusee
-    # (0 sur une reponse juste). Le nombre de sondes, lui, est borne par c_probe_plan : des
-    # milliers de fonctions soumises tenaient le conteneur jusqu'au mur.
-    grader_methods = [m for m in method_list if harness_mentions(harness, m[1])]
-    # Refus AVANT toute compilation : une fonction soumise au nom d'une fonction ou d'une macro
-    # de la bibliotheque standard fournie au harnais (fabs, sqrt, isnan, abs, true…) prendrait
-    # sa place dans le harnais (voir c_grader_source).
-    # Seuls les noms que le HARNAIS emploie sont sondes, en C comme en C++. Le C++ les sondait
-    # tous tant que le serveur incluait <stdlib.h> apres le code soumis (une `int abs(int)` de
-    # liaison C++ y heurtait la declaration de liaison C) ; il n'inclut plus aucun en-tete
-    # (C_SERVER_RUNTIME), et une fonction d'aide `abs` ou `index` y est du code ordinaire.
-    probed = grader_methods
-    # Même règle pour les CLASSES (C++) : seules celles que le harnais nomme reçoivent un
-    # bouchon, et leur nom est sondé avec ceux des fonctions. Un bouchon `class remove` ou
-    # `class time` heurtait la fonction du même nom des en-têtes du noteur — « le harnais ne
-    # compile pas », sans que le prof ni l'étudiant puissent en deviner la cause.
-    grader_objects = [o for o in obj_list if harness_mentions(harness, o[0])]
-    harness_names = [ident for _, ident, _ in probed] + [o[0] for o in grader_objects]
-    classes = {o[0] for o in grader_objects}
-    # Noms RÉSERVÉS AU COMPILATEUR (`__…`, `_Majuscule`…) : seulement ceux que le harnais
-    # emploie — le détournement passe par le #define (ou le bouchon de classe) du noteur. Une
-    # fonction d'aide `aide__calc` que le harnais n'appelle pas était refusée, avec un message
-    # qui accusait la bibliothèque standard.
+    if cpp:
+        model = CppModel(json.loads(json.dumps(inv)))
+        entries, params = cpp_model_size(model)
+        check_relayed_params(extra=params, extra_entries=entries)
+        if not cpp_model_has_api(model):
+            return None, ("Aucune fonction ni classe exploitable dans le code soumis (types "
+                          "acceptés : scalaires, std::string, const char *, classes, templates "
+                          "et enums du code soumis).")
+        global_functions = [f["name"] for f in model.functions if not f["ns"]]
+        global_classes = [t["name"] for t in model.types.values() if not t["ns"] and not t["outer"]]
+        # Relais INEXACT qu'emploie le harnais (pointeur vers un scalaire passé ou rendu,
+        # référence vers un scalaire rendue) : ses réussites sont contre-vérifiées.
+        if cpp_inexact_relays(model, harness):
+            EXIT_STATE.verify_pass = True
+    else:
+        model, methods = None, c_api_functions(inv)
+        check_relayed_params(methods)
+        if not methods:
+            return None, ("Aucune fonction exploitable dans le code soumis (types acceptés : int, "
+                          "long, double).")
+        global_functions, global_classes = [ident for _, ident, _ in methods], []
+    # 3. Noms que le HARNAIS emploie parmi ceux que le noteur déclare au niveau global : sondés
+    #    contre les en-têtes du noteur (une `fabs` soumise y prendrait la place de l'outil).
+    #    Les noms RÉSERVÉS AU COMPILATEUR (`__…`, `_Majuscule`…), écartés du modèle C++
+    #    (cpp_name_ok), sont refusés avec un message qui les nomme plutôt que « le harnais ne
+    #    compile pas » : l'inventaire brut les donne.
+    raw = [x.get("name") for x in (inv.get("functions") or []) + (inv.get("types") or [])
+           if isinstance(x, dict) and not x.get("ns") and isinstance(x.get("name"), str)]
+    harness_names = [n for n in dict.fromkeys(raw + global_functions + global_classes)
+                     if harness_mentions(harness, n)]
+    classes = {n for n in global_classes if n in harness_names}
     refusal = c_implementation_refusal(harness_names, ext == "cpp", classes)
     if refusal:
         return None, refusal
-    reserved = c_reserved_names(harness_names, compiler, std, case_dir, env, classes)
+    # UNE échéance pour les sondes du cas (budget C_PROBE_BUDGET_S de DockerEvaluator).
+    probe_deadline = time.monotonic() + C_PROBE_BUDGET_S
+    reserved = c_reserved_names(harness_names, compiler, std, case_dir, env, classes,
+                                deadline=probe_deadline)
     if reserved:
         return None, reserved_name_message(
             reserved, "la bibliothèque standard (%s)" % ", ".join(c_harness_headers(ext == "cpp")),
             classes)
+    if cpp:
+        # Noms de premier niveau que le harnais n'emploie PAS mais que les en-têtes du noteur
+        # déclarent (`class remove` d'aide, contre remove() de <stdio.h>) : leur bouchon ne
+        # compilerait pas dans le noteur. Écartés du modèle (le harnais ne les nomme pas ; une
+        # entrée qui s'en sert est écartée avec eux), jamais refusés.
+        others = [n for n in dict.fromkeys(global_functions + global_classes)
+                  if n not in harness_names and cpp_name_ok(n)]
+        hidden = set(c_reserved_names(others, compiler, std, case_dir, env,
+                                      {n for n in global_classes if n in others},
+                                      deadline=probe_deadline)) if others else set()
+        if hidden:
+            model = CppModel(cpp_without_top_level(inv, hidden))
+    else:
+        return c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source,
+                          harness, methods)
+    # 4. Instanciations de templates qu'emploie le harnais : clang lit un premier noteur (sans
+    #    nonce), dans le dossier privé du noteur.
+    private = grader_private_dir(case_dir)
+    discover_src = os.path.join(private, "decouverte.cpp")
+    write_private(discover_src, cpp_grader_source(model, harness, "0"))
+    found_out = os.path.join(private, "decouverte.json")
+    code, expired = run_proc(["python3", "-I", CPP_API, "--discover", discover_src], private,
+                             grader_build_env(case_dir, env), LIST_TIMEOUT_S, found_out,
+                             os.path.join(private, "decouverte.err"), preexec_compile)
+    found = read_json_capped(found_out) if not expired and code == 0 else None
+    if found is None:
+        return None, cpp_inventory_aborted_message()
+    insts, finsts = cpp_instantiations(model, found)
+    return c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source,
+                      harness, None, model=model, insts=insts, finsts=finsts)
 
+
+def c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source, harness,
+               methods, model=None, insts=(), finsts=()):
+    """Serveur et noteur C (`methods`) ou C++ (`model`) : génération, compilation des deux
+    programmes, symboles liés, puis la paire."""
+    cpp = model is not None
+    ext = "cpp" if cpp else "c"
+    methods_used = [m for m in methods or () if harness_mentions(harness, m[1])]
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     student_src = os.path.join(build_area, "etu." + ext)
     private = grader_private_dir(case_dir)      # hors de la vue du code soumis (GRADER_PRIVATE)
     grader_src = os.path.join(private, "noteur." + ext)
     with open(student_src, "w", encoding="utf-8") as f:
-        f.write(c_server_source(method_list, student_source, cpp=(ext == "cpp"), obj_list=obj_list,
-                                scopes=scopes))
+        f.write(cpp_server_source(model, student_source, insts, finsts) if cpp
+                else c_server_source(methods, student_source))
     set_owner_mode(student_src, STUDENT_UID, STUDENT_GID, 0o600)
-    write_private(grader_src, c_grader_source(grader_methods, harness, TOKENS.get(case_index) or "",
-                                          cpp=(ext == "cpp"), obj_list=grader_objects))
+    nonce = TOKENS.get(case_index) or ""
+    write_private(grader_src, cpp_grader_source(model, harness, nonce, insts) if cpp
+                  else c_grader_source(methods_used, harness, nonce))
     student_bin = os.path.join(build_area, "etu_bin")
     grader_bin = os.path.join(private, "noteur_bin")
     # Le code soumis est compile SOUS L'UID ETUDIANT, dans un chantier qui ne contient que
@@ -11870,8 +11642,76 @@ def drop_new_cache_files(root, before):
             pass
 
 
+def go_inventory_aborted_message():
+    """Inventaire go/types (go_api) expiré, tué ou illisible : la plateforme, pas le code soumis
+    (cf. platform_aborted). FONCTION PURE (testée)."""
+    return (TOOL_ABORTED + " : l'inventaire de l'API du code soumis (go/types) a dépassé "
+            + str(LIST_TIMEOUT_S) + " s ou a été arrêté (machine de correction chargée). Le "
+            "code soumis n'est pas en cause : la correction est à rejouer.")
+
+
+def go_excluded_message():
+    """Code soumis écarté de la compilation Go. FONCTION PURE (testée)."""
+    return (STUDENT_BUILD_ERROR + " :\nle fichier soumis est écarté de la compilation (contrainte "
+            "`//go:build`, ou `import \"C\"` : cgo est désactivé). Retirez-la.")
+
+
+def go_refusal(model, harness):
+    """Refus avant génération, ou None. FONCTION PURE (testée).
+
+    Le noteur déclare les MÊMES noms de premier niveau que le code soumis (miroirs, bouchons).
+    Sont refusés : un nom de TYPE prédéclaré redéclaré (`type int …`, le code généré écrit ses
+    signatures avec eux), un autre identifiant prédéclaré que le HARNAIS emploie (`func max`
+    soumise : le harnais qui compte sur l'intégrée serait détourné), un nom qu'un paquet du
+    harnais porte et que le harnais emploie (`var strings`), et un nom `moodit…`, réservé au code
+    généré."""
+    reserved = [n for n in model.top_names if n in GO_PREDECLARED_TYPES
+                or (n in GO_PREDECLARED and harness_mentions(harness, n))]
+    if reserved:
+        return go_predeclared_message(reserved)
+    packages = [n for n in model.top_names
+                if n in GO_HARNESS_PACKAGES and harness_mentions(harness, n)]
+    if packages:
+        return go_package_message(packages)
+    ours = [n for n in model.top_names if n.lower().startswith("moodit")]
+    if ours:
+        return reserved_name_message(ours, "le programme de correction", neutral=True,
+                                     recipient="programme de correction")
+    return None
+
+
+def go_write_module(directory, module, files, private=True):
+    """Module Go : go.mod, fichiers générés, runtime moodit_rt (go_rt.go). `private` : écrits
+    par write_private (module du noteur) ; sinon simplement écrits (module de l'étudiant, cédé
+    ensuite par chown_tree)."""
+    with open(GO_RT, "r", encoding="utf-8") as f:
+        runtime = f.read()
+    rt_dir = os.path.join(directory, "moodit_rt")
+    os.makedirs(rt_dir, exist_ok=True)
+    texts = dict(files)
+    texts["go.mod"] = "module %s\n\ngo 1.23\n" % module
+    for name, text in texts.items():
+        path = os.path.join(directory, name)
+        if private:
+            write_private(path, text)
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+    rt_path = os.path.join(rt_dir, "rt.go")
+    if private:
+        write_private(rt_path, runtime)
+    else:
+        with open(rt_path, "w", encoding="utf-8") as f:
+            f.write(runtime)
+
+
 def run_go_rpc(case_dir, env, timeout_s, case_index):
-    """Notation NON FALSIFIABLE d'un cas Go : harnais booléen, deux binaires, deux UID."""
+    """Notation NON FALSIFIABLE d'un cas Go : harnais booléen, deux binaires, deux UID.
+
+    API lue par go/types (go_api.go) dans le code soumis : le noteur en déclare les miroirs
+    (mêmes types, mêmes champs, mêmes génériques), dont chaque méthode et chaque fonction est un
+    bouchon ; le serveur, dans le paquet du code soumis, n'est qu'une table d'entrées. Valeurs,
+    pointeurs, slices et maps voyagent par le runtime moodit_rt (go_rt.go)."""
     src = os.path.join(case_dir, "src")
     student_mod = os.path.join(case_dir, "etu")
     # Module, binaire et sorties de compilation du noteur : dans son dossier privé, hors de la
@@ -11888,8 +11728,8 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
                 body_text = f.read()
             if "__MOODIT_HARNAIS__" not in body_text and "_test.go" not in ident:
                 student_source = body_text
-    # Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son `main` retiré comme dans le
-    # serveur, un `main` vide à la place (`go build` exige un main dans le paquet main).
+    # 1. Le code soumis compilé SEUL d'abord (cf. run_c_rpc) : son `main` retiré comme dans le
+    #    serveur, un `main` vide à la place (`go build` exige un main dans le paquet main).
     lock_src_dir(case_dir)
     build_area = student_build_dir(case_dir)
     alone_mod = os.path.join(case_dir, "etu_seul")
@@ -11909,91 +11749,65 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     if expired or code != 0:
         return None, (STUDENT_BUILD_ERROR + " :\n"
                       + read_capped(os.path.join(case_dir, "seul.err"))[:1500])
-    student_extraction = blank_code(student_source, backticks=True)
-    return run_with_api_sources(lambda from_start: go_rpc_attempt(
-        case_dir, env, timeout_s, case_index, student_source, student_extraction,
-        blank_code(START_CODE, backticks=True) if from_start else student_extraction),
-        case_dir)
-
-
-def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student_extraction,
-                   extraction):
-    """run_go_rpc avec l'API lue dans `extraction` (énoncé ou code soumis, blanchi)."""
-    src = os.path.join(case_dir, "src")
-    student_mod = os.path.join(case_dir, "etu")
-    # Recréé par root dans case_dir (root, 0755) s'il manque : reset_student_areas l'a retiré
-    # avant une seconde tentative (la première l'avait cédé à l'étudiant).
-    os.makedirs(student_mod, exist_ok=True)
-    private = grader_private_dir(case_dir)
-    grader_src_dir = os.path.join(private, "noteur")
-    method_list = go_signatures(extraction)
-    obj_list = go_object_api(extraction)
-    check_relayed_params(method_list, obj_list)
-    # Source NETTOYEE : commentaires et etiquettes `json:"x"` effaces, comme pour les
-    # signatures — lue brute, une etiquette faisait perdre toute la structure.
-    # Disposition des structures lue dans le CODE SOUMIS, pas dans l'API : un littéral Go accepte
-    # un sous-ensemble des champs, donc le serveur compile même si l'étudiant en ajoute — mais
-    # l'objet, reconstruit à chaque appel depuis les champs capturés, perdait les siens (0 faux).
-    # Un type que le code soumis ne déclare pas en structure (alias `type Point = Base`) garde la
-    # disposition de l'API : sans elle, `Point{X: 1}` ne compilait plus dans le noteur.
-    field_list = go_merged_capture_fields(extraction, student_extraction)
-    # Borne recomptée sur les champs FUSIONNÉS, ceux que le code généré recopie : go_object_api
-    # ne l'a vérifiée que sur l'API (code de départ en première tentative), et un code soumis à
-    # 20 000 champs y échappait — noteur démesuré, compilation interrompue, essai rejoué.
-    check_field_copies(obj_list, field_list)
+    # 2. Inventaire go/types, sous l'UID étudiant (rien du code soumis n'y tourne : go/types
+    #    analyse le texte, sans le compiler ni le lancer).
+    api_out = os.path.join(case_dir, "api.json")
+    code, expired = run_proc([GO_API, "--api", alone_mod], build_area,
+                             student_build_env(build_area), LIST_TIMEOUT_S, api_out,
+                             os.path.join(case_dir, "api.err"), preexec_student_compile)
+    inv = read_json_capped(api_out) if not expired and code == 0 else None
+    # Erreur de typage alors que le code compile seul : l'outil s'est trompé d'environnement
+    # (bibliothèque standard introuvable…), son inventaire n'est pas fiable — à rejouer.
+    if not isinstance(inv, dict) or inv.get("errors"):
+        return None, go_inventory_aborted_message()
+    # Fichier soumis écarté par `go build` (contrainte `//go:build`, `import "C"` avec cgo
+    # coupé) : le `main` vide compilait seul, sans une ligne du code soumis.
+    if "solution.go" in (inv.get("excluded") or []):
+        return None, go_excluded_message()
+    model = GoModel(inv)
+    check_relayed_params(
+        extra=sum(len(f["params"]) for f in model.functions)
+        + sum(len(m["params"]) for t in model.types for m in t["methods"]),
+        extra_entries=len(model.functions) + sum(len(t["methods"]) for t in model.types))
+    if not model.has_api():
+        return None, ("Aucune fonction ni méthode exploitable dans le code soumis.")
     harness = harness_rpc_body(case_dir) or ""
-    # Avant « Aucune fonction exploitable » : une pile sans constructeur est souvent le seul type
-    # du code soumis, et ce message-là ne disait pas quoi écrire.
-    check_go_uncapturable_types(student_extraction, harness)
-    if not (method_list or obj_list):
-        return None, ("Aucune fonction exploitable dans l'API (code de départ de l'énoncé, ou "
-                      "code soumis ; types acceptés : int, int64, float64, bool, string).")
-    # Les bouchons du noteur portent le nom exact des fonctions soumises, au niveau du paquet :
-    # une `func max(a, b int) int` soumise y masquait la fonction INTEGREE `max` du harnais.
-    # Meme chose pour les NOMS DE TYPE et les CONSTRUCTEURS de l'API objet, eux aussi declares
-    # au niveau du paquet du noteur (`type string struct{}`, `func recover() *T`). Les methodes,
-    # rattachees a leur type, ne masquent rien.
-    # Refus SEULEMENT si le harnais emploie le nom (ou si le serveur genere en a besoin) : une
-    # fonction d'aide `max` que le harnais ne nomme pas ne detourne rien, et la refuser mettait
-    # 0 a une reponse juste. Son bouchon est simplement omis du noteur (go_hidden_names).
-    submitted = ([ident for _, ident, _ in method_list]
-                 + [name for type_name, ctors, _ in obj_list
-                    for name in [type_name] + [c[0] for c in ctors]])
-    reserved, packages, hidden = go_hidden_names(submitted, harness)
-    # Toute déclaration de paquet compte pour le serveur, pas seulement celles qui reçoivent un
-    # bouchon : variables, constantes, types sans méthode, fonctions non transportables.
-    # Déclarations du CODE SOUMIS, quelle que soit l'API : c'est son paquet que le serveur partage.
-    reserved = list(dict.fromkeys(reserved + go_server_hidden(student_extraction)))
-    if reserved:
-        return None, go_predeclared_message(reserved)
-    if packages:
-        return None, go_package_message(packages)
-    grader_methods, grader_objects = go_without_hidden(method_list, obj_list, hidden)
-    # Type relayé PAR POIGNÉE (champs non capturés) que le harnais peut comparer (`==`, `!=`,
-    # reflect.DeepEqual) : deux bouchons se comparent par poignée, pas par valeur — `a != b`
-    # réussissait pour toute soumission. Les réussites sont contre-vérifiées (verify_pass).
-    if go_compares_handles(grader_objects, field_list, harness) or harness_catches(harness, "go"):
+    refusal = go_refusal(model, harness)
+    if refusal:
+        return None, refusal
+    # Un harnais qui ATTRAPE une panique du code soumis : le message relayé n'est pas la valeur
+    # d'origine (panic(err)), ses réussites sont contre-vérifiées.
+    if harness_catches(harness, "go"):
         EXIT_STATE.verify_pass = True
+    # 3. Instanciations des génériques qu'emploie le harnais : go/types lit un premier noteur
+    #    (sans nonce ni runtime), dans le dossier privé du noteur.
+    discover_dir = os.path.join(private, "decouverte")
+    os.makedirs(discover_dir, exist_ok=True)
+    discover_src = os.path.join(discover_dir, "noteur.go")
+    write_private(discover_src, go_grader_text(model, harness, "0", discover=True))
+    found_out = os.path.join(private, "decouverte.json")
+    code, expired = run_proc([GO_API, "--discover", discover_src], private,
+                             grader_build_env(case_dir, env), LIST_TIMEOUT_S, found_out,
+                             os.path.join(private, "decouverte.err"), preexec_compile)
+    found = read_json_capped(found_out) if not expired and code == 0 else None
+    if not isinstance(found, dict):
+        return None, go_inventory_aborted_message()
+    insts, finsts = go_instantiations(model, found)
 
-    # Deux modules Go indépendants : le harnais n'est NI compilé avec le code étudiant, NI
-    # présent dans l'arborescence que son processus peut lire.
-    with open(os.path.join(student_mod, "go.mod"), "w", encoding="utf-8") as f:
-        f.write("module moodit_etu\n\ngo 1.23\n")
-    with open(os.path.join(student_mod, "solution.go"), "w", encoding="utf-8") as f:
-        f.write(go_student_without_main(student_source))
-    with open(os.path.join(student_mod, "serveur.go"), "w", encoding="utf-8") as f:
-        f.write(go_server_source(method_list, obj_list, field_list))
-    write_private(os.path.join(grader_src_dir, "go.mod"), "module moodit_noteur\n\ngo 1.23\n")
-    write_private(os.path.join(grader_src_dir, "noteur.go"),
-                 go_grader_source(grader_methods, harness, TOKENS.get(case_index) or "",
-                                  grader_objects, field_list, go_pointer_methods(student_extraction)))
+    # 4. Deux modules Go indépendants : le harnais n'est NI compilé avec le code étudiant, NI
+    #    présent dans l'arborescence que son processus peut lire.
+    go_write_module(student_mod, "moodit_etu",
+                    [("solution.go", go_student_without_main(student_source)),
+                     ("serveur.go", go_server_text(model, insts, finsts))], private=False)
+    go_write_module(grader_src_dir, "moodit_noteur",
+                    [("noteur.go", go_grader_text(model, harness, TOKENS.get(case_index) or "",
+                                                  insts))])
     os.chmod(grader_src_dir, 0o700)
 
     # Le module ETUDIANT lui appartient, et son build tourne sous SON UID avec CGO coupe : en
     # root avec cgo actif (la parade du Dockerfile etait perdue par le env= de Popen), un
     # preambule cgo embarquait ../noteur/noteur.go — harnais et nonce — dans le binaire note.
     lock_src_dir(case_dir)
-    build_area = student_build_dir(case_dir)
     chown_tree(student_mod, STUDENT_UID, STUDENT_GID)
     os.chmod(student_mod, 0o700)
     student_bin = os.path.join(student_mod, "etu_bin")
@@ -12010,7 +11824,8 @@ def go_rpc_attempt(case_dir, env, timeout_s, case_index, student_source, student
         if label == "code soumis":
             code, expired = compile_student(
                 cmd, directory, env_c, case_dir,
-                [os.path.join(student_mod, name) for name in ("go.mod", "solution.go", "serveur.go")],
+                [os.path.join(student_mod, name) for name in
+                 ("go.mod", "solution.go", "serveur.go", os.path.join("moodit_rt", "rt.go"))],
                 *outputs, out_value)
         else:
             # Cache du NOTEUR, partagé par les cas : seule la bibliothèque standard y sert d'un
@@ -12414,135 +12229,52 @@ def direct_plan(language, area, student_name, student_source, harness, renames=(
     raise ValueError("langage sans contre-vérification : " + language)
 
 
-# Mots-clés C et C++ : jamais des noms DÉCLARÉS (c_top_level_names).
-C_CPP_KEYWORDS = frozenset("""
-    auto break case char const continue default do double else enum extern float for goto if
-    inline int long register restrict return short signed sizeof static struct switch typedef
-    union unsigned void volatile while _Bool _Complex _Imaginary _Alignas _Alignof _Atomic
-    _Generic _Noreturn _Static_assert _Thread_local bool true false alignas alignof asm catch
-    class constexpr consteval constinit const_cast decltype delete dynamic_cast explicit export
-    friend mutable namespace new noexcept nullptr operator private protected public
-    reinterpret_cast static_assert static_cast template this thread_local throw try typeid
-    typename using virtual wchar_t char8_t char16_t char32_t concept requires co_await
-    co_return co_yield final override
-    typeof __typeof__ __typeof __attribute__ __attribute __asm__ __asm asm __extension__
-    __declspec _Pragma __inline __inline__ __restrict __restrict__ __volatile__ __thread
-    __auto_type __int128 __alignof__ __label__ __const __signed__ __complex__ __real__ __imag__
-""".split())
-C_DECL_TOKEN = re.compile(r"[A-Za-z_]\w*|::|->|[{}()\[\];,=:<>]")
-
-
-def c_top_level_names(source, cpp=False):
-    """Noms DÉCLARÉS au premier niveau du code soumis C/C++ — variables, fonctions, types
-    (struct, union, enum, typedef, classe) —, pour le renommage du programme direct
-    (direct_renames). FONCTION PURE (testée).
-
-    Lecture volontairement simple : dans une déclaration, le nom déclaré est le dernier
-    identifiant avant `;` `,` `=` `(` `[` `{` (ou `:` d'une classe dérivée), hors accolades,
-    parenthèses, crochets, arguments de gabarit et initialiseurs ; un nom qualifié (`A::f`)
-    ou qui suit `namespace`/`using` n'en est pas un. Une erreur ne coûte qu'une relecture : un
-    nom n'est renommé que si un en-tête du harnais le déclare aussi (sonde), et le renommage
-    n'est qu'un SECOND essai, après un programme direct qui n'a pas compilé."""
-    text = blank_code(source or "")
-    text = text.replace("\\\n", "  ")
-    text = re.sub(r"(?m)^[ \t]*#[^\n]*", " ", text)
-    text = re.sub(r"\boperator\b\s*(?:\(\s*\)|[^\s(]+)", " operator ", text)
-    names = []
-    depth = 0          # accolades, parenthèses et crochets
-    angle = 0          # arguments de gabarit (C++)
-    skip = False       # initialiseur ou liste de bases : jusqu'à `,` `;` (ou `{`)
-    last = None
-    prev = None
-    for match in C_DECL_TOKEN.finditer(text):
-        tok = match.group(0)
-        if tok in "{([":
-            if depth == 0 and angle == 0 and not skip and last:
-                names.append(last)
-            if depth == 0 and tok == "{":
-                skip = False
-            depth += 1
-            last = None
-        elif tok in "})]":
-            depth = max(0, depth - 1)
-            last = None
-        elif depth:
-            pass
-        elif (cpp and not skip and tok == "<" and prev is not None
-              and (prev == ">" or prev[0].isalpha() or prev[0] == "_")):
-            angle += 1
-        elif cpp and tok == ">" and angle:
-            angle -= 1
-        elif angle and tok != ";":
-            pass
-        elif tok == "->":
-            # Type de retour placé après la liste des paramètres (`auto f() -> size_t {`) : un
-            # type, pas un nom déclaré — ignoré jusqu'au corps ou au `;`.
-            last = None
-            skip = True
-        elif tok in ";,=:":
-            angle = 0  # un `<` sans `>` ne court pas au-delà de la déclaration
-            if not skip and last:
-                names.append(last)
-            last = None
-            skip = tok in "=:"
-            if tok == ";":
-                skip = False
-        elif tok == "::":
-            last = None
-        elif tok in C_CPP_KEYWORDS:
-            last = None
-        elif not skip:
-            last = None if prev in ("::", "namespace", "using") else tok
-        prev = tok
-    return list(dict.fromkeys(n for n in names if n != "main"))
-
-
-def direct_renames(language, student_source, harness, case_dir, env):
+def direct_renames(language, inventory, harness, case_dir, env):
     """C/C++ : noms soumis de premier niveau que le harnais ne nomme pas et que ses en-têtes
     déclarent déjà — à renommer dans le programme direct (direct_c_source). → (fonctions,
-    tous) : d'abord les seules fonctions lues par c_signatures (le repli d'avant), puis tout nom
-    déclaré (c_top_level_names : variables, types…), essayé seulement si le premier ne compile
-    pas — une lecture large erronée (`typedef unsigned long size_t;`, redéclaration permise,
-    renommée, cassait les en-têtes du code soumis) n'est essayée qu'en dernier. Les deux listes
-    sortent d'UNE sonde : un groupe refusé (au-delà de C_PROBE_MAX noms) peut y entraîner une
-    fonction innocente, renommée alors de façon cohérente — sans effet sur le verdict.
+    tous) : d'abord les seules fonctions, puis tout nom déclaré (variables, types…), essayé
+    seulement si le premier ne compile pas — une lecture large erronée (`typedef unsigned long
+    size_t;`, redéclaration permise, renommée, cassait les en-têtes du code soumis) n'est essayée
+    qu'en dernier. Les noms viennent de l'inventaire clang du cas (C_INVENTORIES, cpp_api.py) :
+    sans lui (code soumis qui ne compilait pas seul), rien de renommé. Les deux listes sortent
+    d'UNE sonde : un groupe refusé (au-delà de C_PROBE_MAX noms) peut y entraîner une fonction
+    innocente, renommée alors de façon cohérente — sans effet sur le verdict.
     Même sonde que les noms réservés du noteur (c_reserved_names, root, dossier privé du noteur,
     budget C_PROBE_BUDGET_S), UNE fois pour les deux. Une sonde interrompue ne renomme rien : le
     programme direct reste celui qui ne compilait pas (DIRECT_NOBUILD). Le harnais avait rendu
-    faux en RPC : relecture, jamais un 0 (cross_check). Le code soumis ne compilait pas seul : le
-    0 de cette compilation reste — il ne vient pas de la sonde. Autres langages : ((), ())."""
-    if language not in ("c", "cpp"):
+    faux en RPC : relecture, jamais un 0 (cross_check). Autres langages : ((), ())."""
+    if language not in ("c", "cpp") or not isinstance(inventory, dict):
         return (), ()
     cpp = language == "cpp"
     used = set(re.findall(r"[A-Za-z_]\w*", blank_code(harness or "")))
-    try:
-        signatures = c_signatures(blank_code(student_source or ""), cpp=cpp)
-    except SubmissionRefused:
-        # Lecture refusée (trop de paramètres par défaut…) : sans noms, rien de renommé — même
-        # issue qu'une sonde interrompue (cf. docstring). Levée, elle traversait le cas :
-        # « erreur interne », sans verdict.
-        return (), ()
-    # Fonctions lues par c_signatures, puis tout nom DÉCLARÉ au premier niveau (variable,
-    # type, fonction d'un autre type) : `int y1;` heurtait <math.h> du harnais (y1 de Bessel).
-    # Noms RÉSERVÉS À L'IMPLÉMENTATION écartés d'office : c_reserved_names les rend sans sonde
-    # (`__attribute__`, lu comme un nom, était renommé par #define et cassait le programme).
-    top = c_top_level_names(student_source, cpp=cpp)
+
+    def names_of(key, entries):
+        out = []
+        for x in entries if isinstance(entries, list) else ():
+            name = x.get("name") if key and isinstance(x, dict) and not x.get("ns") else (
+                None if key else x)
+            if isinstance(name, str) and C_NAME.match(name):
+                out.append(name)
+        return out
+    functions = names_of(True, inventory.get("functions"))
+    top = names_of(False, inventory.get("top_names"))
+    types = set(names_of(False, inventory.get("top_types")))
+    # Noms RÉSERVÉS À L'IMPLÉMENTATION écartés d'office : c_reserved_names les rend sans sonde.
     impl = set(c_implementation_reserved(top, cpp=cpp))
-    functions = [name for _, name, _ in signatures]
     declared = functions + [n for n in top if n not in impl]
     names = [name for name in dict.fromkeys(declared) if name != "main" and name not in used]
     if not names:
         return (), ()
     compiler, std = ("g++", "-std=c++20") if cpp else ("gcc", "-std=gnu17")
+    function_names = set(functions)
     try:
         # Types et autres noms non fonctions sondés AUSSI comme structure : une `struct timeval`
         # soumise heurte celle de <sys/select.h> (que <stdlib.h> amène) en C comme en C++, et
         # `int timeval;` ne le voit pas (espace des étiquettes à part, ou masquage C++).
-        found = tuple(dict.fromkeys(c_reserved_names(names, compiler, std, case_dir, env,
-                                                     set(names) - set(functions))))
+        found = tuple(dict.fromkeys(c_reserved_names(
+            names, compiler, std, case_dir, env, (set(names) - function_names) | (types & set(names)))))
     except ToolAborted:
         return (), ()
-    function_names = set(functions)
     return tuple(n for n in found if n in function_names), found
 
 
@@ -12633,7 +12365,8 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
                 # La sonde des noms a son propre budget (C_TOOLS_BUDGET_MS) : hors de l'échéance
                 # des compilations.
                 probe_start = time.monotonic()
-                narrow, broad = direct_renames(language, student_source, harness, case_dir, env)
+                narrow, broad = direct_renames(language, C_INVENTORIES.get(case_index), harness,
+                                               case_dir, env)
                 compile_deadline[0] += time.monotonic() - probe_start
                 if not broad:
                     return nobuild(diag)

@@ -577,10 +577,11 @@ class DockerEvaluatorTest {
         supervisorReturns("{\"v\":1,\"results\":[],\"events\":[],\"canaries\":\"ok\"}");
         evaluator.evaluate("C++", "code",
                 List.of(new TestCaseInput("t", "return doubler(5) == 10;", 1)), 5000);
-        // 30 s de base + 10 s de préprocesseur et 90 s de compilation seule par job + (1 cas +
-        // 2 canaris) × (10 s de marge + DEUX tentatives × (5 s + DEUX compilations de 90 s — le
-        // noteur et le code soumis sont deux programmes — + 5 s d'inventaire + 30 s d'outils
-        // C/C++ : sondes des noms réservés et nm)) = 1 480 s, PLAFONNÉ au mur de 15 min.
+        // 30 s de base + 90 s de compilation seule par job + (1 cas + 2 canaris) × (10 s de marge
+        // + UNE tentative × (5 s + DEUX compilations de 90 s — le noteur et le code soumis sont
+        // deux programmes — + 2 × 5 s de lecture clang + 30 s d'outils C/C++ : sondes des noms
+        // réservés et nm) + contre-vérification directe (5 s + 2 × 90 s + 30 s)) = 1 470 s,
+        // PLAFONNÉ au mur de 15 min.
         verify(sandbox).run(eq("moodit-runner-c:latest"), anyMap(), eq(15 * 60_000L));
         // Ce que le SUPERVISEUR reçoit : le temps limite par cas tel quel, et le budget du job
         // dérivé du même mur (sans lui, le superviseur ne s'arrête pas avant le mur et le démon
@@ -698,10 +699,16 @@ class DockerEvaluatorTest {
         assertThat(DockerEvaluator.compilesPerCase("cpp")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("go")).isEqualTo(2);
         assertThat(DockerEvaluator.compilesPerCase("java")).isEqualTo(3);
-        // En C, C++, Go et Rust, le repli sur l'API du code soumis (#116) rejoue le cas entier,
-        // et le code soumis est compilé seul une fois par job : le mur compte les deux. Java et C#
-        // lisent l'API sur le code soumis compilé : une seule tentative.
-        assertThat(DockerEvaluator.attemptsPerCase("go")).isEqualTo(2);
+        // En Rust, le repli sur l'API du code soumis (#116) rejoue le cas entier, et hors Java le
+        // code soumis est compilé seul une fois par job : le mur compte les deux. Java, C#, C,
+        // C++ et Go lisent l'API sur le code soumis (javap, réflexion, clang, go/types) : une
+        // tentative ; Go y lit deux fois (code soumis, instanciations du noteur).
+        assertThat(DockerEvaluator.attemptsPerCase("go")).isEqualTo(1);
+        assertThat(DockerEvaluator.toolsPerCaseMs("go")).isEqualTo(2 * DockerEvaluator.LIST_BUDGET_MS);
+        assertThat(DockerEvaluator.toolsPerCaseMs("rust")).isEqualTo(DockerEvaluator.LIST_BUDGET_MS);
+        assertThat(DockerEvaluator.attemptsPerCase("rust")).isEqualTo(2);
+        assertThat(DockerEvaluator.attemptsPerCase("c")).isEqualTo(1);
+        assertThat(DockerEvaluator.attemptsPerCase("cpp")).isEqualTo(1);
         assertThat(DockerEvaluator.attemptsPerCase("csharp")).isEqualTo(1);
         assertThat(DockerEvaluator.attemptsPerCase("java")).isEqualTo(1);
         assertThat(DockerEvaluator.toolsPerJobMs("go")).isEqualTo(90_000);
@@ -710,24 +717,23 @@ class DockerEvaluatorTest {
 
     @Test
     void wall_covers_c_and_cpp_tools_around_the_compilations() {
-        // run_c_rpc lance aussi, par cas, les sondes des noms réservés (C_PROBE_BUDGET_S, 20 s
-        // en tout) et `nm` sur le binaire soumis (NM_TIMEOUT_S, 10 s), et une fois par job le
-        // préprocesseur seul (C_PREPROCESS_TIMEOUT_S, 10 s). Le mur ne les comptait pas : un
-        // cas lancé juste avant l'échéance pouvait le dépasser (#216).
-        assertThat(DockerEvaluator.toolsPerCaseMs("c")).isEqualTo(5_000 + 30_000);
-        assertThat(DockerEvaluator.toolsPerCaseMs("cpp")).isEqualTo(5_000 + 30_000);
-        assertThat(DockerEvaluator.toolsPerCaseMs("go")).isEqualTo(5_000);
+        // run_c_rpc lance aussi, par cas, deux lectures clang (LIST_TIMEOUT_S, 5 s chacune), les
+        // sondes des noms réservés (C_PROBE_BUDGET_S, 20 s en tout) et `nm` sur le binaire
+        // soumis (NM_TIMEOUT_S, 10 s). Le mur ne les comptait pas : un cas lancé juste avant
+        // l'échéance pouvait le dépasser (#216).
+        assertThat(DockerEvaluator.toolsPerCaseMs("c")).isEqualTo(2 * 5_000 + 30_000);
+        assertThat(DockerEvaluator.toolsPerCaseMs("cpp")).isEqualTo(2 * 5_000 + 30_000);
+        assertThat(DockerEvaluator.toolsPerCaseMs("go")).isEqualTo(2 * 5_000);
         assertThat(DockerEvaluator.toolsPerCaseMs("java")).isEqualTo(5_000);
-        // Par job : préprocesseur (10 s) + compilation seule du code soumis (90 s).
-        assertThat(DockerEvaluator.toolsPerJobMs("cpp")).isEqualTo(10_000 + 90_000);
+        // Par job : compilation seule du code soumis (90 s).
+        assertThat(DockerEvaluator.toolsPerJobMs("cpp")).isEqualTo(90_000);
         assertThat(DockerEvaluator.toolsPerJobMs("rust")).isEqualTo(90_000);
-        // Un cas : le pire cas compte DEUX tentatives (outils compris, leur budget repart à
-        // zéro au repli), le mur est plafonné, et l'invariant « budget + pireCas + marge de
-        // clôture ≤ mur » exact.
+        // Un cas : le pire cas compte UNE tentative (outils compris), le mur est plafonné, et
+        // l'invariant « budget + pireCas + marge de clôture ≤ mur » exact.
         // + la contre-vérification directe d'un cas en échec : une compilation, un run, et en
         // repli la sonde des noms soumis qui heurtent un en-tête du harnais et une seconde
         // compilation (les essais du repli se partagent ces deux délais).
-        long worstCaseCpp = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000 + 30_000) + 10_000 + 2 * 90_000
+        long worstCaseCpp = 10_000 + (10_000 + 2 * 90_000 + 2 * 5_000 + 30_000) + 10_000 + 2 * 90_000
                 + 30_000;
         DockerEvaluator.Walls cpp = DockerEvaluator.walls("cpp", 1, 10_000, Long.MAX_VALUE);
         assertThat(cpp.wallMs()).isEqualTo(15 * 60_000);
@@ -918,8 +924,10 @@ class DockerEvaluatorTest {
         assertThat((supervisorLong(supervisor, "C_PROBE_BUDGET_S")
                 + supervisorLong(supervisor, "NM_TIMEOUT_S")) * 1000)
                 .isEqualTo(DockerEvaluator.C_TOOLS_BUDGET_MS);
-        assertThat(supervisorLong(supervisor, "C_PREPROCESS_TIMEOUT_S") * 1000)
-                .isEqualTo(DockerEvaluator.C_PREPROCESS_BUDGET_MS);
+        // Deux lectures clang par cas en C/C++ (toolsPerCaseMs) : le code soumis, puis les
+        // instanciations du noteur, chacune sous LIST_TIMEOUT_S.
+        assertThat(supervisor).contains("[\"python3\", \"-I\", CPP_API, \"--api\"",
+                "[\"python3\", \"-I\", CPP_API, \"--discover\"");
         // Mode exec : le surcoût du mur (démarrage du conteneur + compilation ; le temps limite
         // d'exécution s'y AJOUTE dans RunnerExec) doit COUVRIR la compilation du superviseur,
         // la seconde de PLANCHER de son temps limite d'exécution (max(1, timeout_ms // 1000),
@@ -1115,10 +1123,14 @@ class DockerEvaluatorTest {
         assertThat(javaLong.budgetMs() + worstCaseJavaLong + 20_000)
                 .isLessThanOrEqualTo(javaLong.wallMs());
         // Le plus petit job possible (un cas) : budget = mur − pireCas − marge de clôture,
-        // exactement — sans plancher proportionnel. Pire cas hors Java : DEUX tentatives.
+        // exactement — sans plancher proportionnel. Pire cas Rust : DEUX tentatives.
+        DockerEvaluator.Walls rust = DockerEvaluator.walls("rust", 1, 10_000, Long.MAX_VALUE);
+        long worstCaseRust = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000) + 10_000 + 2 * 90_000;
+        assertThat(rust.budgetMs() + worstCaseRust).isLessThanOrEqualTo(rust.wallMs());
+        assertThat(rust.budgetMs()).isEqualTo(rust.wallMs() - worstCaseRust - 20_000);
+        // Go : une tentative, deux lectures go/types (code soumis, instanciations du noteur).
         DockerEvaluator.Walls go = DockerEvaluator.walls("go", 1, 10_000, Long.MAX_VALUE);
-        long worstCaseGo = 10_000 + 2 * (10_000 + 2 * 90_000 + 5_000) + 10_000 + 2 * 90_000;
-        assertThat(go.budgetMs() + worstCaseGo).isLessThanOrEqualTo(go.wallMs());
+        long worstCaseGo = 10_000 + (10_000 + 2 * 90_000 + 2 * 5_000) + 10_000 + 2 * 90_000;
         assertThat(go.budgetMs()).isEqualTo(go.wallMs() - worstCaseGo - 20_000);
     }
 

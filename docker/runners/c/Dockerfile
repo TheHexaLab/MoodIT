@@ -11,7 +11,7 @@ FROM gcc:14-bookworm@sha256:5e927c284bf55a7dc796262e311a0703344f62f41f5621eb5684
 # qu'il n'a RIEN telecharge, le repli ne se declenche jamais, et l'echec ressort plus loin
 # en « Unable to locate package » — un message qui accuse le paquet au lieu du reseau.
 RUN (apt-get -o APT::Update::Error-Mode=any update || (sleep 5 && apt-get -o APT::Update::Error-Mode=any update) || (sleep 15 && apt-get -o APT::Update::Error-Mode=any update)) \
- && apt-get install -y --no-install-recommends python3 \
+ && apt-get install -y --no-install-recommends python3 python3-clang-19 libclang1-19 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 1300 --no-create-home --shell /usr/sbin/nologin student && chmod 755 /var/tmp /run/lock
 
@@ -23,5 +23,9 @@ RUN mkdir -p -m 0700 /opt/moodit/prive && chmod 0700 /opt/moodit/prive \
  && mkdir -m 0700 /opt/moodit/prive/noteur
 
 COPY common/supervisor.py /opt/moodit/supervisor.py
+# Inventaire de l'API C/C++ par clang (#116) : libclang lit le code soumis (hiérarchie, templates,
+# surcharges, valeurs par défaut) au lieu d'une lecture du texte. Seulement pour l'analyse :
+# g++ reste le compilateur.
+COPY common/cpp_api.py /opt/moodit/cpp_api.py
 
 CMD ["python3", "/opt/moodit/supervisor.py"]

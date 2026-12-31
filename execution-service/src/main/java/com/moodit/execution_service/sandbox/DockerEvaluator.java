@@ -44,7 +44,8 @@ public class DockerEvaluator {
     /**
      * Budget de la LECTURE DES SIGNATURES du superviseur — miroir de son LIST_TIMEOUT_S.
      * C'est un processus de plus dans le même cas ({@code javap -p} sur les classes du code
-     * soumis, pour générer les bouchons typés) : sans ce terme, le pire cas dépassait ce que
+     * soumis, inventaire par réflexion en C#, clang en C/C++ — deux lectures là : le code soumis,
+     * puis les instanciations de templates du noteur) : sans ce terme, le pire cas dépassait ce que
      * l'invariant ci-dessous budgète, et un cas lancé juste avant l'échéance se faisait tuer au
      * mur — tous les verdicts du job perdus.
      */
@@ -57,11 +58,6 @@ public class DockerEvaluator {
      * aussi, sans que le mur les compte.
      */
     static final long C_TOOLS_BUDGET_MS = 30_000;
-    /**
-     * Préprocesseur seul ({@code gcc -E -fdirectives-only}), UNE fois par job en C/C++ — miroir
-     * de {@code C_PREPROCESS_TIMEOUT_S} du superviseur (10 s).
-     */
-    static final long C_PREPROCESS_BUDGET_MS = 10_000;
     static final long DEFAULT_RUN_TIMEOUT_MS = 10_000;
     /**
      * Plancher du temps limite par cas des langages à machine virtuelle (Java, C#) — miroir de
@@ -277,17 +273,17 @@ public class DockerEvaluator {
     }
 
     /**
-     * Nombre de TENTATIVES complètes d'un cas : deux en C, C++, Go et Rust (#116). L'API y est lue
+     * Nombre de TENTATIVES complètes d'un cas : deux en Rust (#116). L'API y est lue
      * d'abord dans le code de départ ; si elle ne permet pas de faire tourner le harnais
      * ({@code run_with_api_sources}), le cas est rejoué avec celle du code soumis — compilations
-     * et outils C/C++ (le budget des sondes repart à zéro) compris. Le code soumis décide de ce
-     * repli (il n'a qu'à ne pas fournir l'API de l'énoncé) : ne compter qu'une tentative rendait
-     * le mur plus court que le pire cas (#216). Une seule en Java et en C#, dont l'API est lue
-     * sur le code soumis COMPILÉ (javap ; inventaire par réflexion, dans le délai
-     * {@link #LIST_BUDGET_MS}).
+     * comprises. Le code soumis décide de ce repli (il n'a qu'à ne pas fournir l'API de
+     * l'énoncé) : ne compter qu'une tentative rendait le mur plus court que le pire cas (#216).
+     * Une seule en Java, C#, C, C++ et Go, dont l'API est lue sur le code soumis lui-même (javap
+     * sur ses classes, inventaire par réflexion, clang, go/types), dans le délai
+     * {@link #LIST_BUDGET_MS}.
      */
     static long attemptsPerCase(String runnerLanguage) {
-        return "java".equals(runnerLanguage) || "csharp".equals(runnerLanguage) ? 1 : 2;
+        return "rust".equals(runnerLanguage) ? 2 : 1;
     }
 
     /**
@@ -312,25 +308,28 @@ public class DockerEvaluator {
 
     /**
      * Délais des OUTILS que le superviseur lance pour UN cas, hors compilations : l'inventaire
-     * {@code javap} ({@link #LIST_BUDGET_MS}, compté pour tous les langages — surestimer est sans
-     * danger), plus en C/C++ les sondes des noms réservés et {@code nm} ({@link #C_TOOLS_BUDGET_MS}).
+     * de l'API ({@link #LIST_BUDGET_MS}, compté pour tous les langages — surestimer est sans
+     * danger ; DEUX fois en C/C++ et en Go, code soumis puis instanciations du noteur), plus en
+     * C/C++ les
+     * sondes des noms réservés et {@code nm} ({@link #C_TOOLS_BUDGET_MS}).
      * Chaque terme est multiplié par le nombre de cas : en oublier un rendait le mur plus court
      * que le pire cas réel (#216).
      */
     static long toolsPerCaseMs(String runnerLanguage) {
-        return LIST_BUDGET_MS + (cFamily(runnerLanguage) ? C_TOOLS_BUDGET_MS : 0);
+        if (cFamily(runnerLanguage)) {
+            return 2 * LIST_BUDGET_MS + C_TOOLS_BUDGET_MS;
+        }
+        return "go".equals(runnerLanguage) ? 2 * LIST_BUDGET_MS : LIST_BUDGET_MS;
     }
 
     /**
-     * Délais des outils lancés UNE fois par job : le préprocesseur seul en C/C++, et hors Java
-     * la compilation SEULE du code soumis (#116, {@code seul.*}, mémorisée pour le job ; un artefact
+     * Délais des outils lancés UNE fois par job : hors Java, la compilation SEULE du code soumis (#116, {@code seul.*}, mémorisée pour le job ; un artefact
      * trop gros pour être gardé, au-delà de {@code STUDENT_ARTIFACT_CAP}, se recompile à chaque cas
      * — la marge des compilations du noteur, que le code soumis ne ralentit pas, l'absorbe). En Java,
      * cette compilation est déjà l'une des trois de {@link #compilesPerCase}.
      */
     static long toolsPerJobMs(String runnerLanguage) {
-        return (cFamily(runnerLanguage) ? C_PREPROCESS_BUDGET_MS : 0)
-                + ("java".equals(runnerLanguage) ? 0 : COMPILE_BUDGET_MS);
+        return "java".equals(runnerLanguage) ? 0 : COMPILE_BUDGET_MS;
     }
 
     private static boolean cFamily(String runnerLanguage) {
@@ -435,8 +434,9 @@ public class DockerEvaluator {
      * <p>Le budget porte un plancher PROPORTIONNEL (60 % du mur), en plus de la formule
      * stricte. Dériver le budget du seul pire cas THÉORIQUE (compilations au plafond de 90 s)
      * le faisait tomber à 1 s sous le plafond public de 4 min — le pire cas d'un SEUL cas y
-     * dépasse le mur entier (485 s en Java, 395 s en C#, 590 s en Go et Rust, au temps limite par
-     * défaut, depuis les deux tentatives d'API hors Java/C# et la contre-vérification directe) : le « Tester » du prof
+     * dépasse le mur entier (485 s en Java, 395 s en C#, 460 s en C et C++, 590 s en Rust,
+     * au temps limite par défaut, depuis les deux tentatives d'API en Rust et la
+     * contre-vérification directe) : le « Tester » du prof
      * ne notait qu'un cas, voire
      * aucun quand un canari passait en premier, sur les six langages compilés.
      *
@@ -451,8 +451,8 @@ public class DockerEvaluator {
                 * (perRunMs + compilesPerCase(runnerLanguage) * COMPILE_BUDGET_MS
                 + toolsPerCaseMs(runnerLanguage))
                 + crossCheckMs(runnerLanguage, perRunMs);
-        // Le préprocesseur du job tourne au PREMIER cas, pas à l'échéance : il entre dans le mur
-        // (travail total), pas dans le pire cas d'un cas lancé juste avant l'échéance.
+        // La compilation seule du job tourne au PREMIER cas, pas à l'échéance : elle entre dans le
+        // mur (travail total), pas dans le pire cas d'un cas lancé juste avant l'échéance.
         long wallCandidate = BASE_OVERHEAD_MS + toolsPerJobMs(runnerLanguage)
                 + (caseCount + 2L) * perCase;
         long cap = Math.min(maxWallMs, MAX_WALL_MS);

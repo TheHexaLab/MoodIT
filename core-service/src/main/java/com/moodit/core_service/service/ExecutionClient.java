@@ -143,9 +143,12 @@ public class ExecutionClient {
      *   <li><b>Compilés</b> — UN conteneur pour tout le job : une seule attente de file, puis le
      *       miroir du mur de DockerEvaluator (30 s + (N+2) × (run planché VM + 10 s + compilations
      *       × 90 s + 5 s d'inventaire {@code javap}) par tentative, 3 compilations par cas en
-     *       Java et 2 ailleurs, 1 tentative en Java et 2 ailleurs (API de l'énoncé, puis celle du
-     *       code soumis) ; en C/C++, + 30 s d'outils par tentative — sondes des noms réservés et
-     *       {@code nm} — et + 10 s de préprocesseur par job ; hors Java, + 90 s de compilation
+     *       Java et 2 ailleurs, 1 tentative en Java et 2 ailleurs (Rust : API de l'énoncé, puis
+     *       celle du code soumis ; C#, C, C++ et Go n'en font qu'une — surestimation assumée, qui
+     *       couvre aussi la seconde lecture go/types d'un cas Go) ;
+     *       en C/C++, + 30 s d'outils par tentative — sondes des noms réservés et {@code nm} ; la
+     *       seconde lecture clang du cas tient dans la seconde tentative — et + 10 s de marge par
+     *       job ; hors Java, + 90 s de compilation
      *       seule du code soumis par job ; et par cas la contre-vérification directe, un run et
      *       une compilation, plus une seconde compilation en repli, + 30 s de sonde en C/C++), plafonné à 15 min, plus UNE fois le
      *       cycle de vie du conteneur hors mur (485 s).</li>
@@ -186,12 +189,15 @@ public class ExecutionClient {
             boolean javaRunner = "java".equals(language == null ? ""
                     : language.trim().toLowerCase(java.util.Locale.ROOT));
             long compiles = javaRunner ? 3 : 2;
-            // Hors Java (#116) : DEUX tentatives par cas (API du code de départ, puis repli sur
-            // celle du code soumis, que l'étudiant peut forcer) et une compilation SEULE du code
-            // soumis par job — miroir de attemptsPerCase/toolsPerJobMs de DockerEvaluator.
+            // Hors Java (#116) : DEUX tentatives par cas (Rust : API du code de départ, puis repli
+            // sur celle du code soumis, que l'étudiant peut forcer ; C#, C, C++ et Go n'en font
+            // qu'une, le double est une SURESTIMATION, sans danger, qui couvre aussi la seconde
+            // lecture go/types d'un cas Go) et une compilation SEULE du
+            // code soumis par job — miroir de attemptsPerCase/toolsPerJobMs de DockerEvaluator.
             long attempts = javaRunner ? 1 : 2;
-            // C/C++ : les OUTILS autour des compilations (sondes des noms réservés et `nm` par
-            // cas, préprocesseur seul une fois par job), miroir de toolsPerCaseMs/toolsPerJobMs.
+            // C/C++ : les OUTILS autour des compilations (sondes des noms réservés, `nm` et deux
+            // lectures clang par cas), miroir de toolsPerCaseMs : la seconde lecture clang (5 s)
+            // tient dans la seconde tentative comptée ici, et C_PREPROCESS_SLACK_MS reste une marge.
             boolean cTools = cFamily(language);
             long serverWall = Math.min(EVAL_BASE_MS + (cTools ? C_PREPROCESS_SLACK_MS : 0)
                     + (javaRunner ? 0 : COMPILE_SLACK_MS)
@@ -298,7 +304,10 @@ public class ExecutionClient {
      */
     private static final long C_TOOLS_SLACK_MS = 30_000;
 
-    /** Préprocesseur seul, UNE fois par job C/C++ — miroir de {@code C_PREPROCESS_BUDGET_MS}. */
+    /**
+     * Marge UNE fois par job C/C++ (le préprocesseur seul d'avant #116, retiré du superviseur :
+     * gardée, surestimer est sans danger).
+     */
     private static final long C_PREPROCESS_SLACK_MS = 10_000;
 
     /** C ou C++ : langages dont le superviseur lance des outils autour des compilations. */

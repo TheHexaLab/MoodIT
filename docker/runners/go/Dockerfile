@@ -29,5 +29,13 @@ RUN mkdir -p -m 0700 /opt/moodit/prive && chmod 0700 /opt/moodit/prive \
  && mkdir -m 0700 /opt/moodit/prive/noteur
 
 COPY common/supervisor.py /opt/moodit/supervisor.py
+# Inventaire go/types de l'API du code soumis (go_api, compilé ici) et runtime du transport
+# (go_rt.go, copié par le superviseur dans les modules du noteur et du serveur).
+COPY common/go_rt.go /opt/moodit/go_rt.go
+COPY common/go_api.go /tmp/go_api/go_api.go
+# Sans -trimpath : l'importeur « source » de go_api trouve la bibliothèque standard par la
+# racine GOROOT inscrite au binaire (l'environnement des cas ne définit pas GOROOT).
+RUN cd /tmp/go_api && go build -o /opt/moodit/go_api go_api.go \
+ && rm -rf /tmp/go_api /root/.cache/go-build
 
 CMD ["python3", "/opt/moodit/supervisor.py"]

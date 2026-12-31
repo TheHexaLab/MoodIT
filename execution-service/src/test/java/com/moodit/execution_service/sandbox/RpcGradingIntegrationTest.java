@@ -756,8 +756,7 @@ class RpcGradingIntegrationTest {
                 impl From<i32> for P { fn from(x: i32) -> Self { P { x } } }
                 impl From<f64> for P { fn from(x: f64) -> Self { P { x: x as i32 } } }
                 """, "pub fn get(&self) -> i32 { self.x }", "pub fn get(&self) -> i32 { self.x + 1 }");
-        // Go : pile à champ non transportable et récepteur pointeur, sans constructeur. Refus
-        // explicite (elle sortait « Aucune fonction exploitable ») ; avec un constructeur, notée.
+        // Go : la même pile, avec un constructeur, notée aussi.
         String pile = """
                 package main
 
@@ -769,10 +768,11 @@ class RpcGradingIntegrationTest {
 
                 func (p Pile) Taille() int { return len(p.elems) }
                 """;
-        TestResult refused = grade("Go", "p := Pile{}\np.Empiler(3)\nreturn p.Taille() == 1", pile);
-        assertThat(refused.passed()).isFalse();
-        assertThat(refused.detail()).contains("Type non notable").contains("`Pile`")
-                .contains("func NewPile() *Pile");
+        // Depuis go/types (#116), le type est miroité tel quel : littéral et récepteur pointeur
+        // notés sans constructeur.
+        gradedThenWrong("Go", "p := Pile{}\np.Empiler(3)\nreturn p.Taille() == 1", pile,
+                "func (p Pile) Taille() int { return len(p.elems) }",
+                "func (p Pile) Taille() int { return 0 }");
         gradedThenWrong("Go", "p := NewPile()\np.Empiler(3)\nreturn p.Empiler(4) == 2 && p.Taille() == 2",
                 pile + "\nfunc NewPile() *Pile { return &Pile{} }\n",
                 "return len(p.elems) }\n\nfunc (p Pile)", "return 0 }\n\nfunc (p Pile)");
@@ -916,11 +916,9 @@ class RpcGradingIntegrationTest {
                     auto aire() const -> int { return l * h; }
                 };
                 """, "l * h", "l + h");
-        // C++ : retour DÉDUIT, refusé avec un message qui dit quoi écrire.
-        TestResult deduced = grade("C++", "return doubler(4) == 8;",
-                "auto doubler(int n) { return n * 2; }\n");
-        assertThat(deduced.passed()).isFalse();
-        assertThat(deduced.detail()).contains("auto").contains("int doubler(int n)");
+        // C++ : retour DÉDUIT, lu par clang sur la définition (#116 : il était refusé).
+        gradedThenWrong("C++", "return doubler(4) == 8;",
+                "auto doubler(int n) { return n * 2; }\n", "n * 2", "n * 3");
         // Java : statique héritée appelée par la sous-classe.
         gradedThenWrong("Java", "return D.util(2) == 4;", """
                 class Base {
@@ -1181,8 +1179,7 @@ class RpcGradingIntegrationTest {
     void go_legitimate_forms_round_58() {
         // Revue #246 : deux formes Go légitimes, « undefined: Rect » dans le harnais (0).
         String harness = "return Rect{L: 3, H: 4}.Aire() == 12";
-        // 1. Champ NON TRANSPORTABLE : seuls les champs transportables sont miroités, `histo`
-        //    reste à sa valeur zéro chez l'étudiant, comme dans le littéral du harnais.
+        // 1. Champ slice : tous les champs sont miroités (go/types), `histo` voyage avec la valeur.
         String extraField = """
                 package main
 
@@ -1194,11 +1191,9 @@ class RpcGradingIntegrationTest {
                 func (r Rect) Aire() int { return r.L*r.H + len(r.histo) }
                 """;
         gradedThenWrong("Go", harness, extraField, "r.L*r.H", "r.L+r.H");
-        // Le harnais qui nomme le champ omis ne compile pas : échec explicite, jamais forgé.
-        TestResult named = grade("Go", "return Rect{L: 3, H: 4, histo: nil}.Aire() == 12",
-                extraField);
-        assertThat(named.passed()).isFalse();
-        assertThat(named.detail()).contains("histo");
+        // Le harnais peut nommer le champ non exporté, comme dans le programme direct.
+        gradedThenWrong("Go", "return Rect{L: 3, H: 4, histo: []int{1}}.Aire() == 13",
+                extraField, "r.L*r.H", "r.L+r.H");
         // 2. Types déclarés dans un GROUPE `type ( … )` (forme gofmt), récepteur pointeur compris.
         gradedThenWrong("Go", harness + " && (&Carre{C: 2}).Aire() == 4", """
                 package main
@@ -4412,6 +4407,73 @@ class RpcGradingIntegrationTest {
 
     // C# : la même POO, plus les structures en vraie sémantique de valeur (le bouchon porte
     // l'état sérialisé : `var b = a;` copie), opérateurs, propriétés et génériques réifiés.
+    /** Code C++ soumis à POO complète (#116) : API lue par clang, tout relayé au noteur. */
+    private static final String CPP_POO = """
+            #include <string>
+            #include <stdexcept>
+            #include <vector>
+            using namespace std;
+            class Forme {
+            public:
+                virtual ~Forme() {}
+                virtual double aire() const = 0;
+                virtual string nom() const { return "forme"; }
+            };
+            class Carre : public Forme {
+                double c;
+            public:
+                explicit Carre(double c) : c(c) {}
+                double aire() const override { return c * c; }
+            };
+            class Cercle : public Forme {
+                double r;
+            public:
+                Cercle(double r) : r(r) {}
+                double aire() const override { return 3 * r * r; }
+                string nom() const override { return "cercle"; }
+            };
+            Forme *fabrique(int n) { if (n < 0) return new Cercle(1); return new Carre(n); }
+            template <class T> class Pile {
+                vector<T> e;
+            public:
+                void empiler(const T &x) { e.push_back(x); }
+                T depiler() { if (e.empty()) throw out_of_range("pile vide"); T x = e.back(); e.pop_back(); return x; }
+                int taille() const { return (int) e.size(); }
+            };
+            template <class T> T plus_grand(T a, T b) { return a < b ? b : a; }
+            struct Vec {
+                int x, y;
+                Vec operator+(const Vec &o) const { return {x + o.x, y + o.y}; }
+                bool operator==(const Vec &o) const { return x == o.x && y == o.y; }
+                void doubler() { x *= 2; y *= 2; }
+            };
+            class Compte {
+                int solde = 0;
+            public:
+                void deposer(int m) { if (m <= 0) throw invalid_argument("montant"); solde += m; }
+                int lire() const { return solde; }
+            };
+            """;
+
+    @Test
+    void cpp_polymorphism_templates_copies_and_exceptions_are_graded() {
+        for (String h : List.of(
+                "Carre k(2); Cercle c(1); Forme &f = k; return f.aire() + c.aire() == 7 && c.nom() == \"cercle\" && k.nom() == \"forme\";",
+                "Forme *f = fabrique(-1); bool ok = dynamic_cast<Cercle *>(f) != nullptr && f->aire() == 3; delete f; return ok;",
+                "Pile<int> p; p.empiler(3); p.empiler(4); Pile<string> q; q.empiler(\"a\"); return p.depiler() == 4 && p.taille() == 1 && q.depiler() == \"a\";",
+                "return plus_grand(3, 9) == 9 && plus_grand<double>(2.5, 1.0) == 2.5;",
+                "Vec a{1, 2}; Vec b = a; b.doubler(); return a.x == 1 && b.x == 2 && a + a == b;",
+                "Pile<int> p; try { p.depiler(); return false; } catch (const std::out_of_range &e) { return std::string(e.what()) == \"pile vide\"; }",
+                "Compte c; try { c.deposer(-1); } catch (const std::invalid_argument &) { c.deposer(5); } return c.lire() == 5;")) {
+            TestResult r = grade("C++", h, CPP_POO);
+            assertThat(r.passed()).as(h + " → " + r.detail()).isTrue();
+        }
+        // Mauvaise réponse : le harnais a tourné et rendu faux (pas une relecture).
+        TestResult wrong = grade("C++", "Vec a{1, 2}; Vec b = a; b.doubler(); return a.x == 2;", CPP_POO);
+        assertThat(wrong.passed()).isFalse();
+        assertThat(wrong.detail()).contains(HARNESS_FALSE);
+    }
+
     private static final String CS_POO = """
             using System;
             using System.Collections.Generic;

@@ -1,0 +1,509 @@
+"""Inventaire de l'API C/C++ du code soumis, lu par clang (libclang), et instanciations de
+templates qu'emploie le noteur (#116).
+
+Lancé par le superviseur dans un processus à part (`python3 -I cpp_api.py …`) : sous l'UID
+étudiant pour le code soumis (rien n'y est exécuté — clang ANALYSE le texte, préprocesseur
+compris, sans le compiler ni le lancer), sous celui du noteur pour la découverte. La sortie
+JSON est VALIDÉE par le superviseur (CppModel) avant tout usage : seuls des noms et des
+références de type en sortent, jamais du texte du code soumis.
+
+Usage : cpp_api.py --api <fichier> c|cpp ; cpp_api.py --discover <noteur.cpp>"""
+import glob
+import json
+import sys
+
+import clang.cindex as ci
+
+K = ci.CursorKind
+T = ci.TypeKind
+
+BUILTIN = {
+    T.INT: "int", T.LONG: "long", T.LONGLONG: "long long", T.SHORT: "short",
+    T.UINT: "unsigned int", T.ULONG: "unsigned long", T.ULONGLONG: "unsigned long long",
+    T.USHORT: "unsigned short", T.DOUBLE: "double", T.FLOAT: "float", T.BOOL: "bool",
+    T.CHAR_S: "char", T.CHAR_U: "char", T.SCHAR: "signed char", T.UCHAR: "unsigned char",
+    T.VOID: "void", T.LONGDOUBLE: "long double",
+}
+
+BUILTIN_NAMES = frozenset(BUILTIN.values())
+STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domain_error",
+                  "range_error", "overflow_error", "underflow_error", "logic_error",
+                  "runtime_error", "exception")
+RECORDS = (K.CLASS_DECL, K.STRUCT_DECL, K.CLASS_TEMPLATE, K.UNION_DECL)
+
+
+def explicit(c):
+    """Le mot-clé `explicit` précède-t-il le nom (lexeur de clang, jusqu'à la parenthèse) ?"""
+    for tok in c.get_tokens():
+        if tok.spelling == "(":
+            return False
+        if tok.spelling == "explicit":
+            return True
+    return False
+
+
+class Inv:
+    def __init__(self, main):
+        self.main = main
+        self.ids = {}
+        self.types = []
+        self.functions = []
+        self.usings = []
+        self.top_names = []
+        self.top_types = []
+
+    def mine(self, c):
+        loc = c.location
+        return loc.file is not None and loc.file.name == self.main
+
+    def type_id(self, decl):
+        decl = decl.canonical
+        key = decl.hash
+        if key not in self.ids:
+            self.ids[key] = None
+        return key
+
+    def ref(self, t, tparams):
+        """Référence de type transportable, ou None."""
+        kind = t.kind
+        if kind == T.LVALUEREFERENCE:
+            inner = self.ref(t.get_pointee(), tparams)
+            if inner is None:
+                return None
+            return ["cref" if t.get_pointee().is_const_qualified() else "ref", inner]
+        if kind == T.RVALUEREFERENCE:
+            inner = self.ref(t.get_pointee(), tparams)
+            return None if inner is None else ["rref", inner]
+        if kind == T.POINTER:
+            pointee = t.get_pointee()
+            if pointee.kind in (T.CHAR_S, T.CHAR_U) and pointee.is_const_qualified():
+                return ["cstr"]
+            inner = self.ref(pointee, tparams)
+            if inner is None:
+                return None
+            # Pointeur vers un scalaire CONST (`const int *t`, tableau en lecture) : « cptr », le
+            # bouchon garde le const (un tableau const du harnais s'y passe).
+            if isinstance(inner, str) and pointee.is_const_qualified():
+                return ["cptr", inner]
+            return ["ptr", inner]
+        if kind in (T.ELABORATED, T.TYPEDEF, T.AUTO):
+            canon = t.get_canonical()
+            if canon.kind == T.UNEXPOSED or canon == t:
+                return self.ref_named(t, tparams)
+            return self.ref(canon, tparams)
+        if kind in BUILTIN:
+            return BUILTIN[kind]
+        if kind == T.UNEXPOSED or kind == T.RECORD or kind == T.ENUM:
+            return self.ref_named(t, tparams)
+        return None
+
+    def ref_named(self, t, tparams):
+        spelling = t.get_canonical().spelling.replace("const ", "")
+        if spelling in ("std::basic_string<char>", "std::string",
+                        "std::basic_string<char, std::char_traits<char>, std::allocator<char>>"):
+            return "string"
+        if spelling.startswith("type-parameter-"):
+            depth, index = spelling[len("type-parameter-"):].split("-")
+            return ["tp", int(depth), int(index)]
+        decl = t.get_declaration()
+        if decl.kind == K.NO_DECL_FOUND:
+            return self.ref_dependent(spelling, tparams)
+        if not self.mine(decl):
+            return None
+        tmpl = decl
+        args = []
+        n = t.get_num_template_arguments()
+        if decl.kind == K.CLASS_TEMPLATE:
+            return self.ref_dependent(spelling, tparams)
+        if n > 0:
+            for i in range(n):
+                at = t.get_template_argument_type(i)
+                if at.kind == T.INVALID:
+                    # Argument VALEUR (`Pile<int, 4>`) : relu sur l'écriture du type.
+                    return self.ref_dependent(spelling, tparams)
+                a = self.ref(at, tparams)
+                if a is None:
+                    return None
+                args.append(a)
+            special = ci.conf.lib.clang_getSpecializedCursorTemplate(decl)
+            if special and not special.kind.is_invalid():
+                tmpl = special
+        return ["t", self.usr(tmpl), args]
+
+    def ref_dependent(self, spelling, tparams):
+        """Type DÉPENDANT d'un template (`Pile<T, N>` dans Pile) : relu sur son écriture, nom par
+        nom parmi les types de l'inventaire et les paramètres du template."""
+        toks, i = [], 0
+        while i < len(spelling):
+            ch = spelling[i]
+            if ch.isspace():
+                i += 1
+            elif ch in "<>,":
+                toks.append(ch); i += 1
+            elif ch.isalnum() or ch in "_:-":
+                j = i
+                while j < len(spelling) and (spelling[j].isalnum() or spelling[j] in "_:-"):
+                    j += 1
+                toks.append(spelling[i:j]); i = j
+            else:
+                return None
+        pos = [0]
+        names = {"::".join(t["ns"] + [t["name"]]): t["usr"] for t in self.types}
+        params = [p[1] for p in (tparams or [])]
+
+        def one():
+            if pos[0] >= len(toks):
+                raise ValueError
+            name = toks[pos[0]]; pos[0] += 1
+            if name.lstrip("-").isdigit():
+                return ["v", int(name)]
+            if name in params:
+                return ["tp", 0, params.index(name)]
+            if name.startswith("type-parameter-"):
+                d, k = name[len("type-parameter-"):].split("-")
+                return ["tp", int(d), int(k)]
+            if name in BUILTIN_NAMES:
+                return name
+            if name not in names:
+                raise ValueError
+            args = []
+            if pos[0] < len(toks) and toks[pos[0]] == "<":
+                pos[0] += 1
+                while True:
+                    args.append(one())
+                    if toks[pos[0]] == ",":
+                        pos[0] += 1
+                        continue
+                    if toks[pos[0]] == ">":
+                        pos[0] += 1
+                        break
+                    raise ValueError
+            return ["t", names[name], args]
+        try:
+            r = one()
+        except (ValueError, IndexError):
+            return None
+        return r if pos[0] == len(toks) else None
+
+    def usr(self, c):
+        return c.get_usr()
+
+    def params(self, c, tparams):
+        out = []
+        for p in [ch for ch in c.get_children() if ch.kind == K.PARM_DECL]:
+            t = p.type
+            # Paramètre TABLEAU (`int t[]`, `int t[3]`) : c'est un pointeur vers l'élément.
+            if t.kind in (T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY):
+                elem = t.element_type
+                if elem.kind in (T.CHAR_S, T.CHAR_U) and elem.is_const_qualified():
+                    r = ["cstr"]
+                else:
+                    inner = self.ref(elem, tparams)
+                    r = None if inner is None else [
+                        "cptr" if isinstance(inner, str) and elem.is_const_qualified() else "ptr",
+                        inner]
+            else:
+                r = self.ref(t, tparams)
+            if r is None:
+                return None
+            # Valeur par défaut : un `=` dans la déclaration du paramètre (la taille d'un
+            # paramètre tableau, `int t[3]`, est aussi un enfant du curseur).
+            has_default = any(tok.spelling == "=" for tok in p.get_tokens())
+            out.append([r, has_default])
+        return out
+
+    def tparam_default(self, ch, value):
+        """Argument par défaut d'un paramètre de template, lu par le lexeur de clang : un
+        littéral entier, ou un type de l'inventaire. None sinon."""
+        toks = [t.spelling for t in ch.get_tokens()]
+        if "=" not in toks:
+            return None
+        rest = " ".join(toks[toks.index("=") + 1:])
+        if value:
+            return ["v", int(rest)] if rest.lstrip("-").isdigit() else None
+        return self.ref_dependent(rest.replace(" ", ""), []) if rest else None
+
+    def tparams_of(self, c):
+        out = []
+        for ch in c.get_children():
+            if ch.kind == K.TEMPLATE_TYPE_PARAMETER:
+                out.append(["type", ch.spelling, None, self.tparam_default(ch, False)])
+            elif ch.kind == K.TEMPLATE_NON_TYPE_PARAMETER:
+                r = BUILTIN.get(ch.type.kind)
+                if r is None:
+                    return None
+                out.append(["value", ch.spelling, r, self.tparam_default(ch, True)])
+            elif ch.kind == K.TEMPLATE_TEMPLATE_PARAMETER:
+                return None
+        return out
+
+    def function(self, c, ns, tparams):
+        ps = self.params(c, tparams)
+        if ps is None:
+            return None
+        ret = self.ref(c.result_type, tparams)
+        if ret is None:
+            return None
+        tps = self.tparams_of(c) if c.kind == K.FUNCTION_TEMPLATE else []
+        if tps is None:
+            return None
+        return {"name": c.spelling, "ret": ret, "params": ps, "tparams": tps,
+                "variadic": c.type.is_function_variadic() if c.type.kind == T.FUNCTIONPROTO else False}
+
+    def record(self, c, ns, outer):
+        tps = self.tparams_of(c) if c.kind == K.CLASS_TEMPLATE else []
+        entry = {"usr": self.usr(c), "name": c.spelling, "ns": list(ns), "outer": outer,
+                 "kind": "struct" if c.kind == K.STRUCT_DECL else
+                 ("union" if c.kind == K.UNION_DECL else "class"),
+                 "tparams": tps, "bases": [], "ctors": [], "methods": [], "fields": [],
+                 "member_usings": [],
+                 "abstract": False, "final": False, "polymorphic": False,
+                 "deleted": [], "has_user_ctor": False}
+        if tps is None:
+            entry["skip"] = True
+        self.types.append(entry)
+        for ch in c.get_children():
+            pub = ch.access_specifier == ci.AccessSpecifier.PUBLIC
+            if ch.kind == K.CXX_BASE_SPECIFIER:
+                r = self.ref(ch.type, tps)
+                spelled = ch.type.get_canonical().spelling
+                if r is None and spelled.startswith("std::") and spelled[5:] in STD_EXCEPTIONS:
+                    r = ["std", spelled[5:]]
+                # Accès et virtualité de CHAQUE base (privée comprise) : les bouchons reproduisent
+                # la hiérarchie telle quelle, la recherche des noms du harnais est alors celle du
+                # code soumis (losanges, domination, `using` sur une base privée).
+                # (libclang 19 n'expose pas is_virtual_base en Python : le mot-clé est lu dans les
+                # jetons du spécificateur, `public virtual A`.)
+                virtual = (ch.is_virtual_base() if hasattr(ch, "is_virtual_base")
+                           else any(x.spelling == "virtual" for x in ch.get_tokens()))
+                entry["bases"].append([r, ACCESS.get(ch.access_specifier, "private"), virtual])
+            elif ch.kind == K.USING_DECLARATION:
+                # `using Base::membre;` (ou `using Base::Base;`, constructeurs hérités) : la base
+                # désignée est le DERNIER type qualifiant, avant le nom.
+                refs = [x for x in ch.get_children() if x.kind == K.TYPE_REF]
+                if refs:
+                    base = self.ref(refs[0].type if ch.spelling == c.spelling else refs[-1].type, tps)
+                    if base is not None:
+                        entry["member_usings"].append({
+                            "base": base, "name": ch.spelling,
+                            "access": ACCESS.get(ch.access_specifier, "private"),
+                            "ctor": ch.spelling == c.spelling})
+            elif ch.kind == K.CXX_FINAL_ATTR:
+                entry["final"] = True
+            elif ch.kind in (K.CONSTRUCTOR,):
+                entry["has_user_ctor"] = True
+                if pub and not ch.is_deleted_method():
+                    ps = self.params(ch, tps)
+                    if ps is not None:
+                        entry["ctors"].append({"params": ps, "copy": ch.is_copy_constructor(),
+                                               "move": ch.is_move_constructor(),
+                                               "explicit": explicit(ch)})
+                elif ch.is_deleted_method():
+                    entry["deleted"].append("copy" if ch.is_copy_constructor() else
+                                            ("move" if ch.is_move_constructor() else "ctor"))
+            elif ch.kind in (K.CXX_METHOD, K.FUNCTION_TEMPLATE, K.CONVERSION_FUNCTION) and (c.kind != K.NAMESPACE):
+                if ch.is_virtual_method():
+                    entry["polymorphic"] = True
+                if ch.is_pure_virtual_method():
+                    entry["abstract"] = True
+                if not pub:
+                    continue
+                if ch.kind == K.CXX_METHOD and ch.is_deleted_method():
+                    entry["deleted"].append(ch.spelling)
+                    continue
+                f = self.function(ch, (), tps)
+                if f is None:
+                    continue
+                f.update({"static": ch.is_static_method(), "const": ch.is_const_method(),
+                          "virtual": ch.is_virtual_method(),
+                          "conversion": ch.kind == K.CONVERSION_FUNCTION,
+                          "explicit": explicit(ch)})
+                entry["methods"].append(f)
+            elif ch.kind == K.DESTRUCTOR:
+                if ch.is_virtual_method():
+                    entry["polymorphic"] = True
+            elif ch.kind == K.FIELD_DECL and pub:
+                r = self.ref(ch.type, tps)
+                if r is not None:
+                    entry["fields"].append({"name": ch.spelling, "type": r,
+                                            "const": ch.type.is_const_qualified()})
+            elif ch.kind == K.VAR_DECL and pub:
+                r = self.ref(ch.type, tps)
+                if r is not None:
+                    entry["fields"].append({"name": ch.spelling, "type": r, "static": True,
+                                            "const": ch.type.is_const_qualified()})
+            elif ch.kind in RECORDS and ch.is_definition():
+                self.record(ch, ns, self.usr(c))
+            elif ch.kind == K.ENUM_DECL:
+                self.enum(ch, ns, self.usr(c))
+        entry["abstract"] = entry["abstract"] or c.is_abstract_record()
+
+    def enum(self, c, ns, outer):
+        self.types.append({"usr": self.usr(c), "name": c.spelling, "ns": list(ns), "outer": outer,
+                           "kind": "enum", "scoped": c.is_scoped_enum(),
+                           "underlying": BUILTIN.get(c.enum_type.kind),
+                           "values": [[e.spelling, e.enum_value] for e in c.get_children()
+                                      if e.kind == K.ENUM_CONSTANT_DECL]})
+
+    def scope(self, c, ns):
+        for ch in c.get_children():
+            if not self.mine(ch):
+                continue
+            if not ns:
+                self.top_level(ch)
+            if ch.kind == K.NAMESPACE:
+                self.scope(ch, ns + [ch.spelling])
+            elif ch.kind in RECORDS and ch.is_definition():
+                self.record(ch, ns, None)
+            elif ch.kind == K.ENUM_DECL and ch.is_definition():
+                self.enum(ch, ns, None)
+            elif ch.kind in (K.FUNCTION_DECL, K.FUNCTION_TEMPLATE):
+                if ch.semantic_parent.kind not in (K.TRANSLATION_UNIT, K.NAMESPACE):
+                    continue  # définition hors classe d'une méthode
+                f = self.function(ch, ns, [])
+                if f is not None:
+                    f["ns"] = list(ns)
+                    f["defined"] = ch.is_definition()
+                    self.functions.append(f)
+            elif ch.kind == K.LINKAGE_SPEC:
+                self.scope(ch, ns)
+            elif ch.kind in (K.USING_DIRECTIVE, K.USING_DECLARATION) and not ns:
+                # `using namespace outils;` / `using outils::carre;` du code soumis au niveau du
+                # fichier : le harnais du programme direct en profite, le noteur aussi.
+                refs = [x for x in ch.get_children() if x.kind == K.NAMESPACE_REF]
+                q, cur = [], refs[-1].referenced if refs else None
+                while cur is not None and cur.kind == K.NAMESPACE and cur.spelling:
+                    q.insert(0, cur.spelling)
+                    cur = cur.semantic_parent
+                if ch.kind == K.USING_DECLARATION:
+                    q.append(ch.spelling)
+                if q:
+                    self.usings.append(["namespace" if ch.kind == K.USING_DIRECTIVE else "decl", q])
+
+
+ACCESS = {ci.AccessSpecifier.PUBLIC: "public", ci.AccessSpecifier.PROTECTED: "protected",
+          ci.AccessSpecifier.PRIVATE: "private"}
+TOP_KINDS = (K.FUNCTION_DECL, K.FUNCTION_TEMPLATE, K.VAR_DECL, K.TYPEDEF_DECL,
+             K.TYPE_ALIAS_DECL, K.CLASS_TEMPLATE, K.ENUM_DECL) + RECORDS
+
+
+def top_level_of(inv, ch):
+    """Noms DÉCLARÉS au premier niveau du fichier (variables, types, fonctions de tout type,
+    énumérateurs non délimités) : le programme direct renomme ceux qui heurtent les en-têtes de
+    son harnais (`int y1;` contre <math.h>)."""
+    if ch.kind not in TOP_KINDS or not ch.spelling:
+        return
+    inv.top_names.append(ch.spelling)
+    if ch.kind in RECORDS or ch.kind in (K.ENUM_DECL, K.CLASS_TEMPLATE):
+        inv.top_types.append(ch.spelling)
+    if ch.kind == K.ENUM_DECL and not ch.is_scoped_enum():
+        inv.top_names.extend(x.spelling for x in ch.get_children()
+                             if x.kind == K.ENUM_CONSTANT_DECL)
+
+
+Inv.top_level = top_level_of
+
+
+def std_exceptions(tu):
+    """Exceptions de la bibliothèque que le code soumis DÉCLARE (en-têtes qu'il inclut) : le
+    serveur, compilé à sa suite sans en-tête, ne peut nommer que celles-là."""
+    found = set()
+
+    def visit(c, depth):
+        for ch in c.get_children():
+            if ch.kind == K.NAMESPACE and depth < 2 and (depth == 0 and ch.spelling == "std" or depth == 1):
+                visit(ch, depth + 1)
+            elif ch.kind == K.CLASS_DECL and depth >= 1 and ch.spelling in STD_EXCEPTIONS and ch.is_definition():
+                found.add(ch.spelling)
+    visit(tu.cursor, 0)
+    return sorted(found)
+
+
+def inventory(path, cpp=True, gcc_dir=None):
+    # Corps ANALYSÉS : le type de retour déduit (`auto f(int n) { … }`) n'est connu qu'ainsi.
+    args = ["-x", "c++" if cpp else "c", "-std=c++20" if cpp else "-std=gnu17",
+            "-Dmain=__moodit_student_main"]
+    if gcc_dir:
+        args.append("--gcc-install-dir=" + gcc_dir)
+    tu = ci.Index.create().parse(path, args=args)
+    errors = [str(d) for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
+    inv = Inv(tu.spelling)
+    inv.scope(tu.cursor, [])
+    return {"errors": errors[:20], "types": inv.types, "functions": inv.functions,
+            "usings": inv.usings, "std_exceptions": std_exceptions(tu) if cpp else [],
+            "top_names": list(dict.fromkeys(inv.top_names)),
+            "top_types": list(dict.fromkeys(inv.top_types))}
+
+
+def discover(path, gcc_dir=None):
+    """Instanciations de templates qu'emploie le noteur (bouchons + harnais)."""
+    args = ["-x", "c++", "-std=c++20"] + (["--gcc-install-dir=" + gcc_dir] if gcc_dir else [])
+    tu = ci.Index.create().parse(path, args=args)
+    types, funcs = set(), []
+    errors = [str(d) for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
+
+    def note_type(t):
+        if t is None or t.kind == T.INVALID:
+            return
+        c = t.get_canonical()
+        while c.kind in (T.POINTER, T.LVALUEREFERENCE, T.RVALUEREFERENCE):
+            c = c.get_pointee().get_canonical()
+        if c.kind == T.RECORD and c.get_num_template_arguments() > 0:
+            types.add(c.spelling.replace("const ", ""))
+            for i in range(c.get_num_template_arguments()):
+                note_type(c.get_template_argument_type(i))
+
+    def walk(c):
+        for ch in c.get_children():
+            if ch.location.file is not None and ch.location.file.name != tu.spelling:
+                continue
+            note_type(ch.type)
+            # Membre d'une instanciation nommée seulement en qualificatif (`Usine<int>::f()`) :
+            # sa classe est l'instanciation à servir.
+            ref = ch.referenced if ch.kind in (K.CALL_EXPR, K.DECL_REF_EXPR, K.MEMBER_REF_EXPR) else None
+            if ref is not None and ref.semantic_parent is not None and \
+                    ref.semantic_parent.kind in (K.CLASS_DECL, K.STRUCT_DECL, K.CLASS_TEMPLATE):
+                note_type(ref.semantic_parent.type)
+            if ch.kind == K.CALL_EXPR and ch.referenced is not None:
+                f = ch.referenced
+                n = f.get_num_template_arguments()
+                if n > 0 and f.kind == K.FUNCTION_DECL:
+                    q, cur = [f.spelling], f.semantic_parent
+                    while cur is not None and cur.kind == K.NAMESPACE:
+                        q.insert(0, cur.spelling)
+                        cur = cur.semantic_parent
+                    a = []
+                    for i in range(n):
+                        if f.get_template_argument_kind(i) == ci.TemplateArgumentKind.INTEGRAL:
+                            a.append(str(f.get_template_argument_value(i)))
+                        else:
+                            a.append(f.get_template_argument_type(i).get_canonical().spelling)
+                    funcs.append(["::".join(q), n, a])
+            walk(ch)
+    for top in tu.cursor.get_children():
+        if top.kind == K.FUNCTION_DECL and top.spelling == "moodit_harnais":
+            walk(top)
+    return {"errors": errors, "types": sorted(types), "funcs": funcs}
+
+
+def gcc_install_dir():
+    """Dossier de la chaîne GCC de l'image (en-têtes de sa libstdc++) : clang lit le code soumis
+    avec les MÊMES en-têtes que g++ le compile."""
+    found = sorted(glob.glob("/usr/local/lib/gcc/x86_64-linux-gnu/*"))
+    return found[-1] if found else None
+
+
+def main(argv):
+    if len(argv) == 3 and argv[0] == "--api" and argv[2] in ("c", "cpp"):
+        result = inventory(argv[1], cpp=argv[2] == "cpp", gcc_dir=gcc_install_dir())
+    elif len(argv) == 2 and argv[0] == "--discover":
+        result = discover(argv[1], gcc_install_dir())
+    else:
+        print("usage : cpp_api.py --api <fichier> c|cpp | --discover <noteur.cpp>", file=sys.stderr)
+        return 2
+    sys.stdout.write(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
