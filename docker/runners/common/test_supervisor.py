@@ -6860,9 +6860,16 @@ class DirectCrossCheckTest(unittest.TestCase):
                 student = ("package main\n\nfunc len(s string) int { n := 0; for range s { n++ }; return n }\n"
                            "func recover() int { return 7 }\nvar nil = 3\n"
                            "func Longueur(s string) int { return len(s) }\nfunc main() {}\n")
-                for harness, expected in (('return Longueur("ete") == 3', ":1"),
-                                          ('var t []int\nreturn t[Longueur("ete")] == 0', ":0")):
-                    area = os.path.join(work, str(len(expected) + len(harness)))
+                # `init` soumis qui détourne os.Stdout et os.Args : l'enveloppe les a figés avant
+                # (avant : aucun marqueur, une relecture au lieu du 0).
+                hijack = ("package main\n\nimport \"os\"\n\nfunc init() { os.Stdout = os.Stderr; "
+                          "os.Args = []string{\"x\", \"FAUX\"} }\n"
+                          "func Longueur(s string) int { return 0 }\nfunc main() {}\n")
+                for k, (student, harness, expected) in enumerate((
+                        (student, 'return Longueur("ete") == 3', ":1"),
+                        (student, 'var t []int\nreturn t[Longueur("ete")] == 0', ":0"),
+                        (hijack, 'return Longueur("ete") == 3', ":0"))):
+                    area = os.path.join(work, str(k))
                     files, cmd, cwd, artifact, run_cmd = supervisor.direct_plan(
                         "go", area, "Solution", student, harness, (), False)
                     os.makedirs(os.path.join(area, "moodit_aide"))

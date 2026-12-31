@@ -12998,13 +12998,17 @@ def direct_nested_source(language, student_source, harness):
 # réussite, contre-vérifiée en Go, partait en relecture. Ici, l'univers est le vrai.
 GO_DIRECT_HELPER = (
     "package moodit_aide\n\nimport (\n    \"fmt\"\n    \"os\"\n)\n\n"
+    # Sortie et arguments FIGÉS à l'initialisation de ce paquet, avant tout `init` du paquet
+    # soumis : un `os.Stdout = os.Stderr` soumis détournait le marqueur (aucun verdict direct,
+    # une relecture au lieu du 0) — comme `var sortie` de moodit_rt côté serveur.
+    "var sortie = os.Stdout\nvar args = os.Args\n\n"
     "func essai(h func() bool) (r bool) {\n"
     "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
     "    return h()\n}\n\n"
     "func Lance(h func() bool) {\n    tok := \"\"\n"
-    "    if len(os.Args) > 1 {\n        tok = os.Args[1]\n    }\n"
+    "    if len(args) > 1 {\n        tok = args[1]\n    }\n"
     "    v := 0\n    if essai(h) {\n        v = 1\n    }\n"
-    '    fmt.Fprintf(os.Stdout, "\\n%s%s:%d\\n", "MOODIT_MARK_PLACEHOLDER", tok, v)\n}\n')
+    '    fmt.Fprintf(sortie, "\\n%s%s:%d\\n", "MOODIT_MARK_PLACEHOLDER", tok, v)\n}\n')
 
 
 def direct_go_helper():
