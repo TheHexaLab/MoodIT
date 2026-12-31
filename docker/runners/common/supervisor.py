@@ -2527,7 +2527,11 @@ def platform_aborted(detail):
       - inventaire javap et javac du serveur RPC Java : bornés par le nombre de classes
         produites (JAVA_MAX_CLASSES) — 1,1 s et 2,1 s à 256 classes, pour 5 s et 90 s ;
       - sondes des noms réservés C/C++ : elles ne portent que les noms que le HARNAIS emploie,
-        au plus C_PROBE_MAX + 2 compilations d'un fichier d'en-têtes (0,2 s chacune), pour 20 s.
+        au plus C_PROBE_MAX + 2 compilations d'un fichier d'en-têtes (0,2 s chacune), pour 20 s ;
+      - inventaires clang (C/C++) et go/types (Go) : la lecture du CODE SOUMIS (`--api`) n'est
+        pas bornée par son texte — son EXPIRATION est donc un temps limite du cas
+        (inventory_expired_message), pas une interruption ; la seconde lecture (`--discover`)
+        porte le noteur, borné comme sa compilation (~1 s mesuré, pour 5 s).
     Ce qui reste (hôte surchargé, démon lent) est un vrai incident de plateforme."""
     return (detail or "").startswith((HARNESS_BUILD_ABORTED, TOOL_ABORTED))
 
@@ -3126,7 +3130,13 @@ def java_api_model(javap, klass, harness):
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
             if "default" in member["mods"]:
                 defaults_of[src].add(key)
-        apis[src] = (ctors, java_drop_bridges(instance, general))
+        # javac n'ajoute un pont que pour redéfinir la méthode d'un SUPERTYPE (générique ou à
+        # retour covariant) : une classe sans parent n'en a aucun, et `f(Integer)` suivie de
+        # `f(Object)` y est une vraie surcharge (écartée à tort, le harnais `f("x")` ne compilait
+        # plus — et la sonde de publication bloquait la question).
+        parented = bool(header["implements"]) or bool(
+            header["extends"] and java_type_base(header["extends"]) != "java.lang.Object")
+        apis[src] = (ctors, java_drop_bridges(instance, general) if parented else instance)
         own_statics[src] = dedupe_signatures(statics)
         privates[src] = hidden
 
@@ -4483,7 +4493,7 @@ def harness_catches(harness, language):
     `recover()`. Un harnais `try { fact(-1); return false; } catch (RuntimeException e) {…}`
     réussissait donc par RPC sur une récursion sans garde, que le direct note fausse : ses
     réussites sont contre-vérifiées (ExitState.verify_pass). Large exprès."""
-    word = {"java": r"\bcatch\b", "go": r"\brecover\b"}[language]
+    word = {"java": r"\bcatch\b", "csharp": r"\bcatch\b", "go": r"\brecover\b"}[language]
     return bool(re.search(word, blank_code(harness or "", backticks=(language == "go"))))
 
 
@@ -4656,7 +4666,8 @@ class GoModel:
                 continue
             seen.add(name)
             self.types.append({"name": name, "tparams": tps, "kind": kind, "underlying": under,
-                               "alias": t.get("alias") is True, "methods": methods})
+                               "alias": t.get("alias") is True, "methods": methods,
+                               "constraint": kind == "interface" and t.get("constraint") is True})
         for f in listed("functions")[:GO_MAX_ENTRIES]:
             fm = func(f)
             if fm is not None and fm["name"] not in seen and fm["name"] not in ("main", "init"):
@@ -4751,8 +4762,20 @@ def go_mirrors(model, discover=False):
 
 def go_registered_types(model, insts):
     """Types enregistrés au fil des deux côtés (valeurs dynamiques d'interface) : types nommés
-    non génériques et instanciations découvertes. Même liste, même ordre, des deux côtés."""
-    return [t["name"] for t in model.types if not t["tparams"]] + list(insts)
+    non génériques et instanciations découvertes. Même liste, même ordre, des deux côtés. Une
+    interface de CONTRAINTE (`~int | ~float64`) n'a pas de valeur : `Enregistre[Nombre]` ne
+    compilerait pas (« cannot use type Nombre outside a type constraint »)."""
+    return [t["name"] for t in model.types if not t["tparams"] and not t["constraint"]] + list(insts)
+
+
+def go_synced_vars(model, harness_code):
+    """Variables du paquet synchronisées à chaque appel : celles que le HARNAIS nomme. FONCTION
+    PURE (testée). Les autres restent chez le code soumis, qui seul les lit : les transporter ne
+    servait à rien, et une variable d'un type non transportable (`bufio.NewReader(os.Stdin)`,
+    champ `*os.File` derrière une interface) faisait échouer CHAQUE appel. Même liste, même ordre,
+    des deux côtés."""
+    return [v["name"] for v in model.values
+            if not v["const"] and harness_mentions(harness_code, v["name"])]
 
 
 def go_imports_for(text, model):
@@ -4776,7 +4799,7 @@ def go_grader_text(model, harness_code, nonce, insts=(), discover=False):
     else:
         regs = "".join("    moodit_rt.Enregistre[%s]()\n" % t
                        for t in go_registered_types(model, insts))
-        varlist = ", ".join("&" + v["name"] for v in model.values if not v["const"])
+        varlist = ", ".join("&" + n for n in go_synced_vars(model, harness_code))
         main = ("func main() {\n" + ("    moodit_rt.Vars(%s)\n" % varlist if varlist else "")
                 + regs + '    moodit_rt.Note(moodit_harnais, "%s")\n}\n' % nonce)
     body = (decls + "\n\nfunc moodit_harnais() bool {\n" + harness_verbatim(harness_code)
@@ -4787,9 +4810,10 @@ def go_grader_text(model, harness_code, nonce, insts=(), discover=False):
             + "\n" + body)
 
 
-def go_server_text(model, insts=(), finsts=()):
+def go_server_text(model, insts=(), finsts=(), synced=None):
     """SERVEUR Go, dans le paquet du code soumis : la table de ses entrées. PURE (testée).
-    Aucun nonce, aucun harnais : ce programme ne peut rien apprendre du verdict."""
+    Aucun nonce, aucun harnais : ce programme ne peut rien apprendre du verdict. `synced` : les
+    variables que le harnais nomme (go_synced_vars) ; None : toutes."""
     lines = []
     for t in model.types:
         if t["tparams"]:
@@ -4812,7 +4836,9 @@ def go_server_text(model, insts=(), finsts=()):
         lines.append("    moodit_rt.Fonction(%s, %s%s)" % (go_key_expr(name, args), name,
                                                          go_targs(args)))
     regs = ["    moodit_rt.Enregistre[%s]()" % t for t in go_registered_types(model, insts)]
-    varlist = ", ".join("&" + v["name"] for v in model.values if not v["const"])
+    if synced is None:
+        synced = [v["name"] for v in model.values if not v["const"]]
+    varlist = ", ".join("&" + n for n in synced)
     body = ("func main() {\n" + ("    moodit_rt.Vars(%s)\n" % varlist if varlist else "")
             + "".join(x + "\n" for x in regs + lines) + "    moodit_rt.Sert()\n}\n")
     return ("package main\n\nimport (\n" + '    moodit_rt "moodit_etu/moodit_rt"\n'
@@ -5068,7 +5094,34 @@ C_RUNTIME = r'''
 #include <stdlib.h>
 #include <string.h>
 
-static char moodit_ligne[8192];
+/* Ligne de longueur QUELCONQUE : un tampon fixe coupait une reponse longue (chaine, tableau de
+   plus de 8 Ko en hexadecimal) en deux lignes, la seconde perdue — le cas expirait. Le tampon
+   double tant que la ligne le remplit (sentinelle en derniere position : sur, meme avec un
+   octet nul dans la ligne). */
+static char *moodit_ligne;
+static long moodit_lcap;
+
+static char *moodit_lit_ligne(void) {
+    long n = 0;
+    if (!moodit_ligne) {
+        moodit_lcap = 8192;
+        moodit_ligne = (char *) malloc((size_t) moodit_lcap);
+        if (!moodit_ligne) { return NULL; }
+    }
+    for (;;) {
+        moodit_ligne[moodit_lcap - 1] = 1;
+        if (!fgets(moodit_ligne + n, (int) (moodit_lcap - n), stdin)) { return n ? moodit_ligne : NULL; }
+        if (moodit_ligne[moodit_lcap - 1] != 0 || moodit_ligne[moodit_lcap - 2] == '\n'
+                || moodit_lcap >= (1L << 28)) {
+            return moodit_ligne;
+        }
+        n = moodit_lcap - 1;
+        char *plus = (char *) realloc(moodit_ligne, (size_t) moodit_lcap * 2);
+        if (!plus) { return moodit_ligne; }
+        moodit_ligne = plus;
+        moodit_lcap *= 2;
+    }
+}
 
 /* Saut de ligne AVANT la requete : le stdout du noteur est aussi celui du harnais, et un
    `printf("dbg");` sans fin de ligne se collait a la requete suivante — le serveur ne la
@@ -5083,7 +5136,7 @@ static void moodit_envoie(const char *requete) {
 /* Lit la reponse PORTANT L'IDENTIFIANT demande ; tout le reste est du bruit (ou une tentative
    de devancer la question, le stdout du code note etant le canal de reponse). */
 static const char *moodit_attend(const char *id) {
-    while (fgets(moodit_ligne, sizeof moodit_ligne, stdin)) {
+    while (moodit_lit_ligne()) {
         char *sep = strchr(moodit_ligne, '|');
         if (!sep) { continue; }
         *sep = '\0';
@@ -5475,8 +5528,35 @@ extern void *moodit_stdout __asm__("stdout");
 }
 #endif
 
-static char moodit_ligne[8192];
+/* Ligne de longueur QUELCONQUE (cf. moodit_lit_ligne du noteur, C_RUNTIME) : une requete longue
+   n'est plus coupee en deux. */
+static char *moodit_ligne;
+static long moodit_lcap;
 static char *moodit_reste;
+
+static char *moodit_lit_ligne(void) {
+    long moodit_lu = 0;
+    if (!moodit_ligne) {
+        moodit_lcap = 8192;
+        moodit_ligne = (char *) moodit_realloc(0, (__SIZE_TYPE__) moodit_lcap);
+        if (!moodit_ligne) { return 0; }
+    }
+    for (;;) {
+        moodit_ligne[moodit_lcap - 1] = 1;
+        if (!moodit_fgets(moodit_ligne + moodit_lu, (int) (moodit_lcap - moodit_lu), moodit_stdin)) {
+            return moodit_lu ? moodit_ligne : 0;
+        }
+        if (moodit_ligne[moodit_lcap - 1] != 0 || moodit_ligne[moodit_lcap - 2] == '\n'
+                || moodit_lcap >= (1L << 28)) {
+            return moodit_ligne;
+        }
+        moodit_lu = moodit_lcap - 1;
+        char *moodit_plus = (char *) moodit_realloc(moodit_ligne, (__SIZE_TYPE__) moodit_lcap * 2);
+        if (!moodit_plus) { return moodit_ligne; }
+        moodit_ligne = moodit_plus;
+        moodit_lcap *= 2;
+    }
+}
 
 static int moodit_egal(const char *moodit_x, const char *moodit_y) {
     while (*moodit_x && *moodit_x == *moodit_y) { moodit_x++; moodit_y++; }
@@ -5593,7 +5673,7 @@ static void moodit_traite(const char *moodit_id, const char *moodit_op,
 }
 
 int main(void) {
-    while (moodit_fgets(moodit_ligne, (int) sizeof moodit_ligne, moodit_stdin)) {
+    while (moodit_lit_ligne()) {
         char *moodit_fin = moodit_cherche(moodit_ligne, '\n');
         if (moodit_fin) { *moodit_fin = 0; }
         moodit_reste = moodit_ligne;
@@ -6812,7 +6892,7 @@ def cs_api_model(dump):
     for line in (dump or "").split("\n"):
         f = line.split("\t")
         try:
-            if f[0] == "T" and len(f) == 11:
+            if f[0] == "T" and len(f) in (11, 12):
                 tid = int(f[1])
                 gps = cs_gparams(f[7])
                 if gps is None or f[2] not in ("class", "struct", "interface", "enum"):
@@ -6827,6 +6907,9 @@ def cs_api_model(dump):
                     "base": None if f[8] == "-" else cs_parse_ref(f[8]),
                     "ifaces": [r for r in (cs_parse_ref(p) for p in f[9].split()) if r is not None],
                     "underlying": None if f[10] == "-" else cs_parse_ref(f[10]),
+                    # Classe d'EXCEPTION : sa première base de la bibliothèque (System.…).
+                    "exception": f[11] if len(f) == 12 and f[2] == "class"
+                    and re.fullmatch(r"System(\.[A-Za-z]{1,64}){1,4}", f[11]) else None,
                     "ctors": [], "methods": [], "props": [], "fields": [], "literals": []}
             elif f[0] in ("E", "C", "M", "P", "F"):
                 members.append(f)
@@ -6992,6 +7075,14 @@ def cs_arities(params):
     return out
 
 
+def cs_exact_first(members):
+    """(membre, arité) : toutes les arités EXACTES, puis les arités réduites par les paramètres
+    optionnels. FONCTION PURE (testée). À arité égale, la vraie surcharge l'emporte sur celle qui
+    omet un paramètre optionnel, comme pour le compilateur."""
+    return ([(m, len(m["params"])) for m in members]
+            + [(m, n) for m in members for n in cs_arities(m["params"])[1:]])
+
+
 def cs_constraints(gps):
     """Contraintes SPÉCIALES (class, struct, new()) d'un générique, les seules toujours
     exprimables dans un bouchon : une contrainte de type (`where T : IComparable<T>`) est
@@ -7058,24 +7149,25 @@ def cs_stub_source(model, main=None):
         self_expr = soi(t, ctx)
         seen = set()
         if t["kind"] in ("class", "struct") and not (t["kind"] == "class" and t["abstract"]):
-            for c in t["ctors"]:
+            # Arités EXACTES d'abord : `F(int a, int b = 10)` déclarée avant `F(int a)` ne prend
+            # pas l'arité 1 à la vraie surcharge (le bouchon `F(5)` relayait la première).
+            for c, n in cs_exact_first(t["ctors"]):
                 if not all(cs_ok(p, model) for p, _ in c["params"]):
                     continue
-                for n in cs_arities(c["params"]):
-                    ps = c["params"][:n]
-                    key = ("ctor", tuple(cs_render(p, ctx) for p, _ in ps))
-                    if key in seen or (value and n == 0):
-                        continue
-                    seen.add(key)
-                    decl = ", ".join("%s a%d" % (cs_render(p, ctx), k) for k, (p, _) in enumerate(ps))
-                    args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
-                    if value:
-                        out.append('%spublic @%s(%s) { __mooditS = %s.NouvelleValeur(%s, "%d", %s); }'
-                                   % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
-                    else:
-                        out.append('%spublic @%s(%s) : this(%s.Nouvelle(%s, "%d", %s)) { }'
-                                   % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
-        for m in t["methods"]:
+                ps = c["params"][:n]
+                key = ("ctor", tuple(cs_render(p, ctx) for p, _ in ps))
+                if key in seen or (value and n == 0):
+                    continue
+                seen.add(key)
+                decl = ", ".join("%s a%d" % (cs_render(p, ctx), k) for k, (p, _) in enumerate(ps))
+                args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+                if value:
+                    out.append('%spublic @%s(%s) { __mooditS = %s.NouvelleValeur(%s, "%d", %s); }'
+                               % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
+                else:
+                    out.append('%spublic @%s(%s) : this(%s.Nouvelle(%s, "%d", %s)) { }'
+                               % (ind, t["name"], decl, CS_RT, ty, c["tok"], args))
+        for m, n in cs_exact_first(t["methods"]):
             if m["override"] == "@" or (m["override"] == "B" and m["name"] in CS_OBJECT_MEMBERS):
                 continue
             if m["name"] == "Finalize" or (m["name"] == "Main" and m["static"]):
@@ -7084,66 +7176,73 @@ def cs_stub_source(model, main=None):
                 continue
             if t["kind"] == "interface" and m["static"]:
                 continue
-            mctx = ctx.with_method([n for n, _ in m["gparams"]])
-            for n in cs_arities(m["params"]):
-                ps = m["params"][:n]
-                rendered = tuple(cs_render(p, mctx) for p, _ in ps)
-                key = ("m", m["name"], len(m["gparams"]), rendered,
-                       cs_render(m["ret"], mctx) if m["operator"] else "")
-                if key in seen:
+            mctx = ctx.with_method([g for g, _ in m["gparams"]])
+            ps = m["params"][:n]
+            rendered = tuple(cs_render(p, mctx) for p, _ in ps)
+            key = ("m", m["name"], len(m["gparams"]), rendered,
+                   cs_render(m["ret"], mctx) if m["operator"] else "")
+            if key in seen:
+                continue
+            seen.add(key)
+            decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
+            ret = cs_render(m["ret"], mctx)
+            if t["kind"] == "interface":
+                out.append("%s%s @%s%s(%s)%s;" % (ind, ret, m["name"], cs_gdecl(m["gparams"]), decl,
+                                                  cs_constraints(m["gparams"])))
+                continue
+            if m["extension"] and n:
+                decl = "this " + decl
+            args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+            mg = ("%s.Mg(%s)" % (CS_RT, ", ".join("typeof(@%s)" % g for g, _ in m["gparams"]))
+                  if m["gparams"] else "null")
+            target = '"-"' if m["static"] else self_expr
+            call = '%s.Appel(%s, "%d", %s, %s, %s, out e)' % (CS_RT, ty, m["tok"], mg, target, args)
+            body = cs_relay_body(call, m["ret"], mctx, value and not m["static"])
+            if m["operator"]:
+                sym = CS_OPERATORS.get(m["name"])
+                if sym is None:
                     continue
-                seen.add(key)
-                decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
-                ret = cs_render(m["ret"], mctx)
-                if t["kind"] == "interface":
-                    out.append("%s%s @%s%s(%s);" % (ind, ret, m["name"], cs_gdecl(m["gparams"]), decl))
-                    continue
-                if m["extension"] and n:
-                    decl = "this " + decl
-                args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
-                mg = ("%s.Mg(%s)" % (CS_RT, ", ".join("typeof(@%s)" % g for g, _ in m["gparams"]))
-                      if m["gparams"] else "null")
-                target = '"-"' if m["static"] else self_expr
-                call = '%s.Appel(%s, "%d", %s, %s, %s, out e)' % (CS_RT, ty, m["tok"], mg, target, args)
-                body = cs_relay_body(call, m["ret"], mctx, value and not m["static"])
-                if m["operator"]:
-                    sym = CS_OPERATORS.get(m["name"])
-                    if sym is None:
-                        continue
-                    if sym in ("implicit", "explicit"):
-                        out.append("%spublic static %s operator %s(%s) { %s }" % (ind, sym, ret, decl, body))
-                    else:
-                        out.append("%spublic static %s operator %s(%s) { %s }" % (ind, ret, sym, decl, body))
-                    continue
-                mods = "public static " if m["static"] else "public "
-                out.append("%s%s%s @%s%s(%s)%s { %s }" % (
-                    ind, mods, ret, m["name"], cs_gdecl(m["gparams"]), decl,
-                    cs_constraints(m["gparams"]), body))
+                if sym in ("implicit", "explicit"):
+                    out.append("%spublic static %s operator %s(%s) { %s }" % (ind, sym, ret, decl, body))
+                else:
+                    out.append("%spublic static %s operator %s(%s) { %s }" % (ind, ret, sym, decl, body))
+                continue
+            mods = "public static " if m["static"] else "public "
+            out.append("%s%s%s @%s%s(%s)%s { %s }" % (
+                ind, mods, ret, m["name"], cs_gdecl(m["gparams"]), decl,
+                cs_constraints(m["gparams"]), body))
         if t["id"] == main:
+            # Noms déjà portés par la classe principale (champs, propriétés, types imbriqués, la
+            # classe elle-même) : une méthode copiée du même nom ne compilait pas (CS0102, CS0542).
+            taken = ({t["name"]} | {p["name"] for p in t["props"]} | {f["name"] for f in t["fields"]}
+                     | {model[c]["name"] for c in children.get(t["id"], ())})
             for other in model.values():
                 if other["id"] == main or other["kind"] not in ("class", "struct") or other["gparams"]:
                     continue
                 oty = cs_tok_expr(cs_self_ref(other), ctx)
-                for m in other["methods"]:
+                for m, n in cs_exact_first(other["methods"]):
                     if (not m["static"] or m["operator"] or m["extension"] or m["gparams"]
-                            or m["name"] == "Main" or not cs_ok(m["ret"], model)
+                            or m["name"] == "Main" or m["name"] in taken or not cs_ok(m["ret"], model)
                             or not all(cs_ok(q, model) for q, _ in m["params"])):
                         continue
-                    for n in cs_arities(m["params"]):
-                        ps = m["params"][:n]
-                        rendered = tuple(cs_render(q, ctx) for q, _ in ps)
-                        key = ("m", m["name"], 0, rendered, "")
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
-                        args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
-                        call = '%s.Appel(%s, "%d", null, "-", %s, out e)' % (CS_RT, oty, m["tok"], args)
-                        out.append("%spublic static %s @%s(%s) { %s }" % (
-                            ind, cs_render(m["ret"], ctx), m["name"], decl,
-                            cs_relay_body(call, m["ret"], ctx, False)))
+                    ps = m["params"][:n]
+                    rendered = tuple(cs_render(q, ctx) for q, _ in ps)
+                    key = ("m", m["name"], 0, rendered, "")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    decl = ", ".join("%s a%d" % (r, k) for k, r in enumerate(rendered))
+                    args = "new object[] { %s }" % ", ".join("a%d" % k for k in range(n))
+                    call = '%s.Appel(%s, "%d", null, "-", %s, out e)' % (CS_RT, oty, m["tok"], args)
+                    out.append("%spublic static %s @%s(%s) { %s }" % (
+                        ind, cs_render(m["ret"], ctx), m["name"], decl,
+                        cs_relay_body(call, m["ret"], ctx, False)))
         for p in t["props"]:
             if p["override"] == "@" or not cs_ok(p["type"], model):
+                continue
+            # Redéfinition d'une propriété d'Exception (`Message`…) : le bouchon d'exception la
+            # relaie déjà (op `msg`), une seconde déclaration ne compilerait pas.
+            if p["override"] == "B" and t.get("exception"):
                 continue
             if not all(cs_ok(q, model) for q, _ in p["params"]):
                 continue
@@ -7187,6 +7286,25 @@ def cs_stub_source(model, main=None):
                 typ = cs_render(fd["type"], ctx)
                 target = '"-"' if fd["static"] else self_expr
                 value_self = value and not fd["static"]
+                ft = fd["type"]
+                if (not value and not fd["static"] and not fd["readonly"] and isinstance(ft, tuple)
+                        and ft[0] == "t" and model[ft[1]]["kind"] == "struct"):
+                    # Champ STRUCTURE modifiable d'une classe : rendu PAR RÉFÉRENCE à une copie
+                    # locale, réécrite au serveur avant la requête suivante (MooditRpc.Attend).
+                    # En propriété ordinaire, `r.P.Y = 4` ne compilait pas (CS1612) ; `var p =
+                    # r.P; p.Y = 4;` copie, et laisse le champ intact, comme en C#.
+                    c, v, k = "__mooditC%d" % fd["tok"], "__mooditV%d" % fd["tok"], fd["tok"]
+                    out.append("%sinternal %s %s;" % (ind, typ, c))
+                    out.append("%sinternal string %s;" % (ind, v))
+                    out.append(
+                        '%spublic ref %s @%s { get { string e; %s = %s.R<%s>(%s.Lire(%s, "%d", %s, out e)); '
+                        '%s = %s.EtatDe(%s); %s.Attend(%s + ":%d", () => { string s = %s.EtatDe(%s); '
+                        'if (s != %s) { string e2; %s.Ecrire(%s, "%d", %s, %s, out e2); %s = s; } }); '
+                        'return ref %s; } }' % (
+                            ind, typ, fd["name"], c, CS_RT, typ, CS_RT, ty, k, target,
+                            v, CS_RT, c, CS_RT, target, k, CS_RT, c,
+                            v, CS_RT, ty, k, target, c, v, c))
+                    continue
                 parts = ["get { %s }" % cs_relay_body(
                     '%s.Lire(%s, "%d", %s, out e)' % (CS_RT, ty, fd["tok"], target), fd["type"], ctx,
                     value_self)]
@@ -7297,6 +7415,35 @@ def cs_stub_source(model, main=None):
             impl.extend(explicit_impls([cs_self_ref(t)] + ifaces, ictx, "    ", '"o" + MooditH', False))
             impl.append("}")
             impls.append("\n".join(impl))
+            return lines
+        b = t["base"]
+        if t.get("exception") and not (b is not None and b[0] == "t" and b[1] in model
+                                       and model[b[1]].get("exception")):
+            # Classe d'EXCEPTION racine (sa mère est de la bibliothèque) : un vrai type
+            # d'exception chez le noteur, que le harnais peut lever et ATTRAPER — le noteur relance
+            # celle que lève le code soumis (MooditRpc.Leve), par sa poignée —, ET un objet relayé
+            # (IMooditObjet) : ses membres, son Message, son égalité vont au code soumis. Une
+            # exception qui en dérive suit le chemin ordinaire (sa mère est ce bouchon).
+            mod = "abstract " if t["abstract"] else "sealed " if t["sealed"] else ""
+            lines.append("%spublic %sclass @%s%s : global::%s, global::MooditRt.IMooditObjet%s {" % (
+                ind, mod, t["name"], cs_gdecl(own), t["exception"], cs_constraints(own)))
+            lines.extend("%s    %s" % (ind, x) for x in (
+                "internal readonly int MooditH;",
+                "int global::MooditRt.IMooditObjet.MooditPoigneeH { get { return MooditH; } }",
+                "internal @%s(global::MooditRt.MooditPoignee p) { MooditH = p.H; "
+                "global::MooditRt.MooditRpc.Enregistre(p.H, this); }" % t["name"],
+                "public override string Message { get { return global::MooditRt.MooditRpc.R<string>("
+                'global::MooditRt.MooditRpc.Objet("msg", "o" + MooditH, null)); } }',
+                "public override bool Equals(object o) { return global::MooditRt.MooditRpc.R<bool>("
+                'global::MooditRt.MooditRpc.Objet("eq", "o" + MooditH, o)); }',
+                "public override int GetHashCode() { return global::MooditRt.MooditRpc.R<int>("
+                'global::MooditRt.MooditRpc.Objet("hash", "o" + MooditH, null)); }',
+                "public override string ToString() { return global::MooditRt.MooditRpc.R<string>("
+                'global::MooditRt.MooditRpc.Objet("str", "o" + MooditH, null)); }'))
+            lines.extend(members(t, ctx, ind + "    "))
+            for child in sorted(children.get(tid, ())):
+                lines.extend(render_type(child, ind + "    "))
+            lines.append(ind + "}")
             return lines
         static = t["kind"] == "class" and t["abstract"] and t["sealed"]
         if t["kind"] == "struct":
@@ -7420,10 +7567,18 @@ public interface IMooditValeur {
     string MooditEtat { get; }
 }
 
+// Objet relayé par poignée : MooditObjet, ou bouchon d'une classe d'EXCEPTION (qui dérive, lui,
+// de l'exception de la bibliothèque, pour que le harnais puisse l'attraper).
+public interface IMooditObjet {
+    int MooditPoigneeH { get; }
+}
+
 // Racine des bouchons de CLASSE : poignée de l'objet chez l'étudiant ; égalité, hachage et texte
 // relayés au code soumis (Equals redéfini, ou identité).
-public abstract class MooditObjet {
+public abstract class MooditObjet : IMooditObjet {
     internal readonly int MooditH;
+
+    int IMooditObjet.MooditPoigneeH { get { return MooditH; } }
 
     internal MooditObjet(MooditPoignee p) {
         MooditH = p.H;
@@ -7452,7 +7607,7 @@ public static class MooditRpc {
     static readonly CultureInfo INV = CultureInfo.InvariantCulture;
     static readonly global::System.Security.Cryptography.RandomNumberGenerator ALEA =
         global::System.Security.Cryptography.RandomNumberGenerator.Create();
-    static readonly Dictionary<int, MooditObjet> CONNUS = new Dictionary<int, MooditObjet>();
+    static readonly Dictionary<int, IMooditObjet> CONNUS = new Dictionary<int, IMooditObjet>();
     static Dictionary<int, Type> TYPES;
     static Dictionary<int, Type> IMPLS;
 
@@ -7481,7 +7636,7 @@ public static class MooditRpc {
         return BitConverter.ToString(brut).Replace("-", "");
     }
 
-    internal static void Enregistre(int h, MooditObjet o) {
+    public static void Enregistre(int h, IMooditObjet o) {
         CONNUS[h] = o;
     }
 
@@ -7630,7 +7785,7 @@ public static class MooditRpc {
         if (v is uint) { return "u" + ((uint) v).ToString(INV); }
         if (v is ulong) { return "U" + ((ulong) v).ToString(INV); }
         if (v is decimal) { return "m" + ((decimal) v).ToString(INV); }
-        if (v is MooditObjet) { return "o" + ((MooditObjet) v).MooditH; }
+        if (v is IMooditObjet) { return "o" + ((IMooditObjet) v).MooditPoigneeH; }
         if (v is IMooditValeur) { return "v" + Tok(v.GetType()) + ":" + (((IMooditValeur) v).MooditEtat ?? ""); }
         Type t = v.GetType();
         if (t.IsEnum && IdDe(t) >= 0) { return "e" + Tok(t) + ":" + Convert.ToInt64(v, INV).ToString(INV); }
@@ -7675,7 +7830,7 @@ public static class MooditRpc {
             case 'o': {
                 int deux = r.IndexOf(':');
                 int h = int.Parse(deux < 0 ? r : r.Substring(0, deux), INV);
-                MooditObjet connu;
+                IMooditObjet connu;
                 if (CONNUS.TryGetValue(h, out connu)) { return connu; }
                 Type t = deux < 0 ? null : TypeDe(r.Substring(deux + 1));
                 if (t != null && (t.IsAbstract || t.IsInterface)) {
@@ -7688,7 +7843,7 @@ public static class MooditRpc {
                         t = null;
                     }
                 }
-                if (t == null || !typeof(MooditObjet).IsAssignableFrom(t)) {
+                if (t == null || !typeof(IMooditObjet).IsAssignableFrom(t)) {
                     return new MooditOpaque(new MooditPoignee(h));
                 }
                 return Activator.CreateInstance(t, BindingFlags.NonPublic | BindingFlags.Instance, null,
@@ -7723,7 +7878,32 @@ public static class MooditRpc {
     }
 
     // Une requête, sa réponse : « valeur » et « état » (structure : nouvel état de `this`).
+    // Champs STRUCTURE d'objets rendus par référence (`r.P.Y = 4`, cf. cs_stub_source) : leur
+    // copie locale est réécrite au serveur, si elle a changé, avant chaque requête — la suite
+    // du harnais voit le champ modifié, comme dans le programme direct.
+    static readonly Dictionary<string, Action> ATTENTE = new Dictionary<string, Action>();
+    static bool VIDANGE;
+
+    public static void Attend(string cle, Action vidange) {
+        ATTENTE[cle] = vidange;
+    }
+
+    public static string EtatDe(object v) {
+        return v is IMooditValeur ? ((IMooditValeur) v).MooditEtat : null;
+    }
+
+    static void Vide() {
+        if (VIDANGE || ATTENTE.Count == 0) { return; }
+        VIDANGE = true;
+        try {
+            foreach (Action a in new List<Action>(ATTENTE.Values)) { a(); }
+        } finally {
+            VIDANGE = false;
+        }
+    }
+
     static string[] Echange(string corps) {
+        Vide();
         string id = Id();
         // Saut de ligne AVANT la requête : un Console.Write du harnais sans fin de ligne s'y collait.
         Console.Out.Write("\n" + id + "|" + corps + "\n");
@@ -7736,6 +7916,13 @@ public static class MooditRpc {
                 Console.Error.WriteLine("[MOODIT] api absente : " + parts[2]);
                 Environment.Exit(3);
             }
+            if (parts[1] == "err" && parts.Length == 4) {
+                // Exception du code soumis : relancée chez le noteur, du même type (bouchon
+                // d'exception du code soumis, ou type de la bibliothèque) — le harnais peut
+                // l'attraper, comme en direct ; ses réussites sont contre-vérifiées
+                // (harness_catches).
+                throw Leve(parts[2], parts[3]);
+            }
             if (parts[1] != "ok" || parts.Length < 4) {
                 Console.Error.WriteLine("[MOODIT] appel refuse par le code soumis");
                 Environment.Exit(3);
@@ -7745,6 +7932,28 @@ public static class MooditRpc {
         Console.Error.WriteLine("[MOODIT] processus etudiant termine");
         Environment.Exit(3);
         return null;
+    }
+
+    static Exception Leve(string ty, string msg) {
+        string[] p = ty.Split(new char[] { ',' }, 2);
+        if (p.Length == 2) {
+            // L'exception du code soumis elle-même, par sa poignée (bouchon d'exception : ses
+            // membres sont relayés, son Message aussi).
+            if (p[1].StartsWith("o")) {
+                try {
+                    Exception x = Lit(p[1]) as Exception;
+                    if (x != null) { return x; }
+                } catch (Exception) { }
+            }
+            Type bt = p[0].StartsWith("System.") ? Type.GetType(p[0], false) : null;
+            if (bt != null && typeof(Exception).IsAssignableFrom(bt) && !bt.IsAbstract && !bt.ContainsGenericParameters) {
+                // (paramName, message) : le constructeur à une chaîne y prend le NOM du paramètre.
+                object[] a = bt == typeof(ArgumentNullException) || bt == typeof(ArgumentOutOfRangeException)
+                        ? new object[] { null, msg } : new object[] { msg };
+                try { return (Exception) Activator.CreateInstance(bt, a); } catch (Exception) { }
+            }
+        }
+        return new Exception(msg);
     }
 
     public static MooditPoignee Nouvelle(string ty, string ctor, object[] args) {
@@ -7925,6 +8134,12 @@ public static class MooditServer {
     }
 
     // Type du CODE SOUMIS (ce module, hors de ce serveur), nommable par le noteur.
+    // Première base d'un type qui n'est pas du code soumis (une exception de la bibliothèque).
+    static Type BaseBcl(Type t) {
+        while (t != null && Soumis(t)) { t = t.BaseType; }
+        return t ?? typeof(Exception);
+    }
+
     static bool Soumis(Type t) {
         if (t == null || t.IsGenericParameter || t.Module != MODULE) { return false; }
         if (t.IsGenericType && !t.IsGenericTypeDefinition) { t = t.GetGenericTypeDefinition(); }
@@ -8243,10 +8458,12 @@ public static class MooditServer {
             object r = mi.Invoke(soi, Arguments(mi.GetParameters(), p, 5));
             return "ok|" + Encode(r, mi.ReturnType) + "|" + (soi != null && soi.GetType().IsValueType && Soumis(soi.GetType()) ? Etat(soi) : "-");
         }
-        if (verbe == "eq" || verbe == "hash" || verbe == "str") {
+        if (verbe == "eq" || verbe == "hash" || verbe == "str" || verbe == "msg") {
             object soi = Decode(p[2], typeof(object));
             object r = verbe == "eq" ? (object) soi.Equals(Decode(p[3], typeof(object)))
-                    : verbe == "hash" ? (object) soi.GetHashCode() : soi.ToString();
+                    : verbe == "hash" ? (object) soi.GetHashCode()
+                    : verbe == "msg" ? (object) (soi is Exception ? ((Exception) soi).Message : null)
+                    : soi.ToString();
             return "ok|" + Encode(r, typeof(object)) + "|-";
         }
         MemberInfo m = Membre(p[2], p[3]);
@@ -8293,7 +8510,15 @@ public static class MooditServer {
                     // Membre ABSENT : ni une erreur du code soumis ni une note.
                     reponse = parts[0] + "|absent|" + cause.Message.Replace('|', ' ');
                 } else {
-                    reponse = parts[0] + "|err|" + (cause.Message ?? "").Replace('|', ' ');
+                    // Type de l'exception (le noteur relance la même, que le harnais peut
+                    // attraper) : jeton du type soumis, et sa base de la bibliothèque.
+                    Type ct = cause.GetType();
+                    string objet = "-";
+                    if (Soumis(ct)) {
+                        try { objet = Encode(cause, typeof(object)); } catch (Exception) { }
+                    }
+                    reponse = parts[0] + "|err|" + BaseBcl(ct).FullName + "," + objet.Replace('|', ' ')
+                            + "|" + (cause.Message ?? "").Replace('|', ' ');
                 }
             }
             // Une ligne ENTIÈRE : le message d'une exception du code soumis peut porter des sauts
@@ -8377,7 +8602,9 @@ public static class MooditServer {
             sortie.Append("T\t" + jt + "\t" + genre + "\t" + drapeaux + "\t" + (t.DeclaringType == null ? (t.Namespace ?? "") : "")
                     + "\t" + nom + "\t" + (t.DeclaringType != null ? t.DeclaringType.MetadataToken.ToString(INV) : "-")
                     + "\t" + GParams(t.GetGenericArguments()) + "\t" + mere + "\t" + string.Join(" ", interfaces.ToArray())
-                    + "\t" + (t.IsEnum ? Ref(Enum.GetUnderlyingType(t)) : "-") + "\n");
+                    + "\t" + (t.IsEnum ? Ref(Enum.GetUnderlyingType(t)) : "-")
+                    + "\t" + (genre == "class" && typeof(Exception).IsAssignableFrom(t) ? BaseBcl(t).FullName : "-")
+                    + "\n");
             if (t.IsEnum) {
                 foreach (FieldInfo f in t.GetFields(BindingFlags.Public | BindingFlags.Static)) {
                     object brut = f.GetRawConstantValue();
@@ -9058,6 +9285,11 @@ def run_csharp_rpc(case_dir, env, timeout_s, case_index):
                       + (read_capped(os.path.join(case_dir, "seul.err"))
                          or read_capped(os.path.join(case_dir, "seul.out")))[:1500])
     harness = harness_rpc_body(case_dir) or ""
+    # Un harnais qui ATTRAPE une exception : une exception du code soumis lui arrive relancée par
+    # le noteur (MooditRpc.Leve), du type le plus proche connu — ses réussites sont
+    # contre-vérifiées, comme en Java et en Go.
+    if harness_catches(harness, "csharp"):
+        EXIT_STATE.verify_pass = True
 
     # 2. Le SERVEUR (code soumis + aiguillage par réflexion), compilé sous l'UID étudiant, dans
     #    son chantier : il ne nomme aucun type soumis, il ne dépend donc d'aucune extraction.
@@ -9436,6 +9668,31 @@ class CppModel:
         # nom de l'étudiant — sans ambiguïté avec un en-tête que seul le noteur inclut.
         self.std_usings = [u for u in valid if u[1][0] == "std"
                            and (u[0] == "decl" or u[1] == ["std"])]
+        # Arguments PAR DÉFAUT des templates : un entier pour un paramètre valeur ; pour un
+        # paramètre type, un type retenu ou un paramètre PRÉCÉDENT (`class U = T`). Recopiés
+        # tels quels dans la déclaration anticipée : non validés, ils y injectaient du texte (ou
+        # levaient KeyError sur un type écarté). Un défaut écarté retire aussi ceux qui le
+        # précèdent : en C++, les défauts sont en queue.
+        for t in self.types.values():
+            tps = t["tparams"]
+            for k, p in enumerate(tps):
+                d = p[3]
+                if d is None:
+                    continue
+                if p[0] == "value":
+                    ok = (isinstance(d, list) and len(d) == 2 and d[0] == "v"
+                          and isinstance(d[1], int) and not isinstance(d[1], bool))
+                else:
+                    ok = (d != "void" and not (isinstance(d, list) and d and d[0] in ("v", "cstr", "cptr"))
+                          and self.ref_ok(d, k, 0))
+                if not ok:
+                    p[3] = None
+            missing = False
+            for p in reversed(tps):
+                if p[3] is None:
+                    missing = True
+                elif missing:
+                    p[3] = None
         # Références de type : toutes vers des types retenus, paramètres de template existants.
         for t in self.types.values():
             if t["kind"] == "enum":
@@ -9575,7 +9832,21 @@ class CppModel:
         if tag == "cstr":
             return len(r) == 1
         if tag in ("cref", "ref", "rref", "ptr"):
-            return len(r) == 2 and r[1] != "void" and self.ref_ok(r[1], ntparams, nmparams, depth + 1)
+            # Cible TRANSPORTABLE seulement : scalaire, objet ou paramètre de template, et chaîne
+            # par référence. Un pointeur ou une référence vers un pointeur, une `char *`, une
+            # chaîne par pointeur ou une énumération par pointeur (`Noeud **`, `int *&`,
+            # `char **`, `std::string *`) n'a pas de codage : son bouchon ne compilait pas, et
+            # le noteur entier avec lui.
+            if len(r) != 2 or r[1] == "void" or not self.ref_ok(r[1], ntparams, nmparams, depth + 1):
+                return False
+            inner = r[1]
+            if isinstance(inner, str):
+                return cpp_scalar(inner) or (inner == "string" and tag != "ptr")
+            if inner[0] == "tp":
+                return True
+            if inner[0] != "t":
+                return False
+            return tag != "ptr" or self.types[inner[1]]["kind"] != "enum"
         if tag == "cptr":
             return len(r) == 2 and isinstance(r[1], str) and cpp_scalar(r[1])
         if tag == "tp":
@@ -9690,7 +9961,7 @@ def cpp_wire_name(model, r, targs=None):
                 d = t["tparams"][k][-1] if len(t["tparams"][k]) > 3 else None
                 if d is None:
                     raise ValueError("argument manquant")
-                args.append(d)
+                args.append(cpp_subst(d, args))
             return name + "<" + ",".join(cpp_wire_name(model, a, targs) for a in args) + ">"
         return name
     raise ValueError(r)
@@ -9749,6 +10020,13 @@ def cpp_aggregate_field_ok(r):
     return cpp_object_ref(r) is not None
 
 
+def cpp_subobject(model, r):
+    """Champ par VALEUR d'un type objet soumis (pas une énumération) : sous-objet relayé par
+    poignée. FONCTION PURE (testée). Un champ énuméré est une valeur, lue et écrite (Champ)."""
+    o = cpp_object_ref(r)
+    return bool(o) and o[0] == "val" and not (o[1][0] == "t" and model.types[o[1][1]]["kind"] == "enum")
+
+
 def cpp_object_ref(r):
     """(mode, type objet) d'un paramètre ou retour, mode in val/cref/ref/ptr, sinon None."""
     if isinstance(r, str):
@@ -9796,7 +10074,22 @@ static std::unordered_map<std::string, std::string> &retours() {
     static std::unordered_map<std::string, std::string> r;
     return r;
 }
+// Champs liés à une référence du harnais (`int &r = p.x;`, `echange(p.x, p.y)`) : leur copie
+// locale est réécrite au serveur, si elle a changé, avant chaque requête (Champ::operator T &).
+static std::unordered_map<const void *, void (*)(const void *)> &attente() {
+    static std::unordered_map<const void *, void (*)(const void *)> a;
+    return a;
+}
+static void vide() {
+    static bool en_cours = false;
+    if (en_cours || fini() || attente().empty()) { return; }
+    en_cours = true;
+    const auto copie = attente();
+    for (const auto &e : copie) { e.second(e.first); }
+    en_cours = false;
+}
 static std::string requete(const std::string &corps) {
+    vide();
     char id[40];
     identifiant(id);
     std::string r = std::string(id) + "|" + corps;
@@ -10002,20 +10295,98 @@ template <auto V> std::string nom_v() { return std::to_string((long long) V); }
 // Champ public : lu et écrit sur le serveur à chaque accès.
 template <class T> struct Champ {
     const Objet *proprio; std::string (*classe)(); int membre;
+    T copie{}, vu{};  // operator T & : copie liée par le harnais, et sa dernière valeur connue
     Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
     Champ(const Champ &) = delete;
-    operator T() const { return appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
+    ~Champ() { attente().erase(this); }
+    T lire() const { return appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
+    operator T() const { return lire(); }
+    // Référence NON CONSTANTE (`int &r = p.x;`, argument `int &`) : vers une copie locale, lue
+    // au serveur, réécrite (vide) avant la requête suivante si le harnais l'a changée.
+    operator T &() {
+        copie = lire(); vu = copie;
+        attente()[this] = &Champ::reecris;
+        return copie;
+    }
+    static void reecris(const void *p) {
+        Champ *c = (Champ *) p;
+        if (memcmp(&c->copie, &c->vu, sizeof(T)) != 0) {
+            c->vu = c->copie;
+            appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
+        }
+    }
     Champ &operator=(const T &v) { appel<void>("set", classe(), membre, 1, proprio->moodit_h, v); return *this; }
-    Champ &operator=(const Champ &o) { return *this = (T) o; }
-    template <class U> Champ &operator+=(const U &v) { return *this = (T) (*this) + v; }
-    template <class U> Champ &operator-=(const U &v) { return *this = (T) (*this) - v; }
-    template <class U> Champ &operator*=(const U &v) { return *this = (T) (*this) * v; }
-    template <class U> Champ &operator/=(const U &v) { return *this = (T) (*this) / v; }
-    T operator++(int) { T a = *this; *this = a + 1; return a; }
-    T operator--(int) { T a = *this; *this = a - 1; return a; }
-    Champ &operator++() { return *this = (T) (*this) + 1; }
-    Champ &operator--() { return *this = (T) (*this) - 1; }
-    T operator->() const requires std::is_pointer_v<T> { return (T) *this; }
+    Champ &operator=(const Champ &o) { return *this = o.lire(); }
+    template <class U> Champ &operator+=(const U &v) { return *this = lire() + v; }
+    template <class U> Champ &operator-=(const U &v) { return *this = lire() - v; }
+    template <class U> Champ &operator*=(const U &v) { return *this = lire() * v; }
+    template <class U> Champ &operator/=(const U &v) { return *this = lire() / v; }
+    T operator++(int) { T a = lire(); *this = a + 1; return a; }
+    T operator--(int) { T a = lire(); *this = a - 1; return a; }
+    Champ &operator++() { return *this = lire() + 1; }
+    Champ &operator--() { return *this = lire() - 1; }
+    T operator->() const requires std::is_pointer_v<T> { return lire(); }
+};
+// Champ CHAÎNE : les opérateurs de std::string sont des templates, que la conversion de Champ ne
+// déclenche pas (`o.nom == "Ada"`, `o.nom + "!"`, `o.nom.size()` ne compilaient pas). Mêmes
+// opérations, non templates, sur la valeur lue au serveur.
+template <> struct Champ<std::string> {
+    const Objet *proprio; std::string (*classe)(); int membre;
+    mutable std::string tampon;  // c_str() / data() : pointeur valide jusqu'à la lecture suivante
+    std::string copie, vu;       // operator std::string & (cf. Champ<T>)
+    Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
+    Champ(const Champ &) = delete;
+    ~Champ() { attente().erase(this); }
+    std::string v() const { return appel<std::string>("get", classe(), membre, 0, proprio->moodit_h); }
+    operator std::string() const { return v(); }
+    operator std::string &() {
+        copie = v(); vu = copie;
+        attente()[this] = &Champ::reecris;
+        return copie;
+    }
+    static void reecris(const void *p) {
+        Champ *c = (Champ *) p;
+        if (c->copie != c->vu) {
+            c->vu = c->copie;
+            appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
+        }
+    }
+    Champ &operator=(const std::string &x) { appel<void>("set", classe(), membre, 1, proprio->moodit_h, x); return *this; }
+    Champ &operator=(const char *x) { return *this = std::string(x); }
+    Champ &operator=(char c) { return *this = std::string(1, c); }
+    Champ &operator=(const Champ &o) { return *this = o.v(); }
+    Champ &operator+=(const std::string &x) { return *this = v() + x; }
+    Champ &operator+=(const char *x) { return *this = v() + x; }
+    Champ &operator+=(char c) { return *this = v() + c; }
+    std::size_t size() const { return v().size(); }
+    std::size_t length() const { return v().size(); }
+    bool empty() const { return v().empty(); }
+    char operator[](std::size_t i) const { return v()[i]; }
+    char at(std::size_t i) const { return v().at(i); }
+    char front() const { return v().front(); }
+    char back() const { return v().back(); }
+    const char *c_str() const { tampon = v(); return tampon.c_str(); }
+    const char *data() const { return c_str(); }
+    std::string substr(std::size_t p = 0, std::size_t n = std::string::npos) const { return v().substr(p, n); }
+    std::size_t find(const std::string &x, std::size_t p = 0) const { return v().find(x, p); }
+    std::size_t find(char c, std::size_t p = 0) const { return v().find(c, p); }
+    int compare(const std::string &x) const { return v().compare(x); }
+#define MOODIT_CMP(OP) \
+    friend bool operator OP(const Champ &a, const Champ &b) { return a.v() OP b.v(); } \
+    friend bool operator OP(const Champ &a, const std::string &b) { return a.v() OP b; } \
+    friend bool operator OP(const std::string &a, const Champ &b) { return a OP b.v(); } \
+    friend bool operator OP(const Champ &a, const char *b) { return a.v() OP b; } \
+    friend bool operator OP(const char *a, const Champ &b) { return a OP b.v(); }
+    MOODIT_CMP(==) MOODIT_CMP(!=) MOODIT_CMP(<) MOODIT_CMP(>) MOODIT_CMP(<=) MOODIT_CMP(>=)
+#undef MOODIT_CMP
+    friend std::string operator+(const Champ &a, const Champ &b) { return a.v() + b.v(); }
+    friend std::string operator+(const Champ &a, const std::string &b) { return a.v() + b; }
+    friend std::string operator+(const std::string &a, const Champ &b) { return a + b.v(); }
+    friend std::string operator+(const Champ &a, const char *b) { return a.v() + b; }
+    friend std::string operator+(const char *a, const Champ &b) { return a + b.v(); }
+    friend std::string operator+(const Champ &a, char b) { return a.v() + b; }
+    friend std::string operator+(char a, const Champ &b) { return a + b.v(); }
+    template <class O> friend O &operator<<(O &o, const Champ &c) { return o << c.v(); }
 };
 template <class T> std::string code(const Champ<T> &c) { return code((T) c); }
 template <class T> struct ChampStatique {
@@ -10160,7 +10531,7 @@ def cpp_grader_stubs(model):
             for p in t["tparams"]:
                 s = ("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
                 if len(p) > 3 and p[3] is not None:
-                    s += " = " + cpp_spell(model, p[3], [])
+                    s += " = " + cpp_spell(model, p[3], cpp_tnames(t))
                 parts.append(s)
             head = "template <" + ", ".join(parts) + "> "
         out.append(cpp_ns_wrap(t["ns"], head + ("struct " if t["kind"] == "struct" else "class ") + t["name"] + ";"))
@@ -10342,7 +10713,7 @@ def cpp_class_body(model, t):
         elif cpp_has_tp(f["type"]) and not isinstance(f["type"], str) and f["type"][0] == "tp":
             lines.append("    ::moodit::ChampDe<%s> %s = ::moodit::champ<%s>(this, &%s::moodit_nom, %d);"
                          % (ft, f["name"], ft, me, k))
-        elif cpp_object_ref(f["type"]) and cpp_object_ref(f["type"])[0] == "val":
+        elif cpp_subobject(model, f["type"]):
             lines.append("    %s &%s = ::moodit::sous_objet<%s>(this, &%s::moodit_nom, %d);"
                          % (ft, f["name"], ft, me, k))
         else:
@@ -10430,7 +10801,9 @@ def cpp_full_args(model, r):
     t = model.types[r[1]]
     args = list(r[2])
     for k in range(len(args), len(t["tparams"])):
-        args.append(t["tparams"][k][3])
+        # Défaut qui nomme un paramètre précédent (`class U = T`) : substitué par son argument.
+        d = t["tparams"][k][3]
+        args.append(None if d is None else cpp_subst(d, args))
     return ["t", r[1], args]
 
 
@@ -10986,7 +11359,7 @@ class CppServer:
                 L.append('    if ((moodit_egal(moodit_op, "get") || moodit_egal(moodit_op, "set") || moodit_egal(moodit_op, "sub")) && moodit_m == %d) {' % fi)
                 L.append("        moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k)
                 L.append('        if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }')
-                if cpp_object_ref(ft) and cpp_object_ref(ft)[0] == "val":
+                if cpp_subobject(self.model, ft):
                     if not self.known(ft):
                         raise ValueError("type inconnu")
                     L.append("        moodit_rend_%s(moodit_id, &moodit_s->%s, 0);" % (self.k_index(ft), f["name"]))
@@ -11151,7 +11524,7 @@ def cpp_server_source(model, student_source, insts=(), finsts=()):
     parts.append("}")
     parts.append(r"""
 int main(void) {
-    while (moodit_fgets(moodit_ligne, (int) sizeof moodit_ligne, moodit_stdin)) {
+    while (moodit_lit_ligne()) {
         char *moodit_fin = moodit_cherche(moodit_ligne, '\n');
         if (moodit_fin) { *moodit_fin = 0; }
         if (!moodit_ligne[0]) { continue; }
@@ -11396,6 +11769,17 @@ def cpp_model_has_api(model):
         t["kind"] != "enum" and (t["methods"] or t["fields"]) for t in model.types.values())
 
 
+def inventory_expired_message(tool):
+    """Inventaire de l'API du CODE SOUMIS (clang, go/types) arrivé au bout de LIST_TIMEOUT_S.
+    FONCTION PURE (testée). Comme une compilation expirée, et non une panne de plateforme :
+    l'outil n'analyse que le texte soumis, qui peut le ralentir à volonté (templates, imports) —
+    « interrompu » lui rendait un essai. run_proc a posé EXIT_STATE.expired : execute_case en fait
+    le temps limite d'un cas réel (relecture en examen, 0 en formatif). Une mort ou une sortie
+    illisible reste une panne (cpp/go_inventory_aborted_message)."""
+    return (STUDENT_BUILD_ERROR + " :\nl'analyse de l'API du code soumis (" + tool
+            + ") a dépassé " + str(LIST_TIMEOUT_S) + " s.")
+
+
 def cpp_inventory_aborted_message():
     """Inventaire clang (cpp_api.py) expiré, tué ou illisible : la plateforme, pas le code
     soumis (cf. platform_aborted). FONCTION PURE (testée)."""
@@ -11453,7 +11837,15 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     code, expired = run_proc(["python3", "-I", CPP_API, "--api", alone_src, ext], build_area,
                              student_build_env(build_area), LIST_TIMEOUT_S, api_out,
                              os.path.join(case_dir, "api.err"), preexec_student_compile)
-    inv = read_json_capped(api_out) if not expired and code == 0 else None
+    if expired:
+        return None, inventory_expired_message("clang")
+    # Échec PROPRE de l'outil (code > 0, pas un signal) : le code soumis l'a mis en échec (types
+    # imbriqués hors bornes…) — à l'enseignant, pas un essai à rejouer. Tué par un signal (OOM)
+    # ou sortie illisible : la plateforme (cf. platform_aborted).
+    if code is not None and code > 0:
+        return None, api_mismatch_message("inventaire de l'API par clang impossible :\n"
+                                          + read_capped(os.path.join(case_dir, "api.err")))
+    inv = read_json_capped(api_out) if code == 0 else None
     if not isinstance(inv, dict):
         return None, cpp_inventory_aborted_message()
     C_INVENTORIES[case_index] = inv
@@ -11650,6 +12042,18 @@ def go_inventory_aborted_message():
             "code soumis n'est pas en cause : la correction est à rejouer.")
 
 
+def go_harness_locals_message(found):
+    """Générique du code soumis instancié avec un type DÉCLARÉ DANS LE HARNAIS (`Pile[paire]`) :
+    le serveur, qui ne voit pas le harnais, ne peut pas l'instancier. FONCTION PURE (testée).
+    Message au prof (relecture), jamais imputé au code soumis ; None s'il n'y en a pas."""
+    names = [n for n in (found.get("locals") or []) if isinstance(n, str) and GO_NAME.fullmatch(n)]
+    if not names:
+        return None
+    return ("Le harnais instancie un générique du code soumis avec un type qu'il déclare "
+            "lui-même (" + ", ".join("`%s`" % n for n in names[:8]) + ") : le code soumis ne le "
+            "connaît pas. Employer un type du code soumis ou de la bibliothèque standard.")
+
+
 def go_excluded_message():
     """Code soumis écarté de la compilation Go. FONCTION PURE (testée)."""
     return (STUDENT_BUILD_ERROR + " :\nle fichier soumis est écarté de la compilation (contrainte "
@@ -11755,7 +12159,9 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     code, expired = run_proc([GO_API, "--api", alone_mod], build_area,
                              student_build_env(build_area), LIST_TIMEOUT_S, api_out,
                              os.path.join(case_dir, "api.err"), preexec_student_compile)
-    inv = read_json_capped(api_out) if not expired and code == 0 else None
+    if expired:
+        return None, inventory_expired_message("go/types")
+    inv = read_json_capped(api_out) if code == 0 else None
     # Erreur de typage alors que le code compile seul : l'outil s'est trompé d'environnement
     # (bibliothèque standard introuvable…), son inventaire n'est pas fiable — à rejouer.
     if not isinstance(inv, dict) or inv.get("errors"):
@@ -11792,13 +12198,17 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
     found = read_json_capped(found_out) if not expired and code == 0 else None
     if not isinstance(found, dict):
         return None, go_inventory_aborted_message()
+    locals_ = go_harness_locals_message(found)
+    if locals_:
+        return None, locals_
     insts, finsts = go_instantiations(model, found)
 
     # 4. Deux modules Go indépendants : le harnais n'est NI compilé avec le code étudiant, NI
     #    présent dans l'arborescence que son processus peut lire.
     go_write_module(student_mod, "moodit_etu",
                     [("solution.go", go_student_without_main(student_source)),
-                     ("serveur.go", go_server_text(model, insts, finsts))], private=False)
+                     ("serveur.go", go_server_text(model, insts, finsts,
+                                                   go_synced_vars(model, harness)))], private=False)
     go_write_module(grader_src_dir, "moodit_noteur",
                     [("noteur.go", go_grader_text(model, harness, TOKENS.get(case_index) or "",
                                                   insts))])

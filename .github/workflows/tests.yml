@@ -503,6 +503,15 @@ jobs:
       - name: Construire les images runner
         run: bash docker/runners/build.sh
 
+      # Les couples RÉELS du superviseur (inventaire libclang, go/types, transport moodit_rt)
+      # n'ont leurs chaînes que dans les images C et Go : sur l'hôte, ces tests sont ignorés.
+      - name: Tests unitaires du superviseur dans les images C et Go
+        run: |
+          for lang in c go; do
+            docker run --rm --network none --entrypoint python3 \
+              -v "$PWD/docker/runners/common:/t:ro" "moodit-runner-$lang:latest" -B /t/test_supervisor.py
+          done
+
       # Filet de régression du confinement : la propriété « écritures étudiantes confinées aux
       # tmpfs » repose sur l'absence de tout emplacement monde-inscriptible dans les images (le
       # rootfs n'est pas en lecture seule) — une mise à jour de digest pourrait réintroduire un

@@ -650,8 +650,7 @@ class DockerEvaluatorTest {
                 .isEqualTo(DockerEvaluator.walls("java", 1, 10_000, Long.MAX_VALUE).budgetMs());
 
         // Le plancher VM de Java masque celui de 1 ms : un langage SANS plancher VM (Go) le
-        // mesure seul. Négatif ou nul : ramené à 1 ms dans le job (le mur, lui, est plafonné :
-        // deux tentatives par cas hors Java). Sans le plancher, le job portait la valeur
+        // mesure seul. Négatif ou nul : ramené à 1 ms dans le job (le mur, lui, est plafonné). Sans le plancher, le job portait la valeur
         // aberrante telle quelle.
         for (int absurd : new int[] {-100_000, 0}) {
             org.mockito.Mockito.clearInvocations(sandbox);
@@ -669,7 +668,8 @@ class DockerEvaluatorTest {
         // Au-delà du plafond de l'éditeur (60 s) : ramené à 60 s par cas.
         evaluator.evaluate("Go", "code",
                 List.of(new TestCaseInput("t", "return doubler(5) == 10", 1)), 999_999);
-        // 10 s + 2 × (60 s plafonnés + 2 × 90 s + 5 s) = 500 s par cas : mur plafonné à 15 min.
+        // Une tentative par cas en Go : 10 s + (60 s plafonnés + 2 × 90 s + 2 × 5 s) + contre-
+        // vérification (60 s + 2 × 90 s) = 500 s par cas : mur plafonné à 15 min.
         verify(sandbox).run(eq("moodit-runner-go:latest"), anyMap(), eq(15 * 60_000L));
         JsonNode goJob = lastJob();
         assertThat(goJob.path("timeout_ms").asLong()).isEqualTo(60_000);
@@ -928,6 +928,8 @@ class DockerEvaluatorTest {
         // instanciations du noteur, chacune sous LIST_TIMEOUT_S.
         assertThat(supervisor).contains("[\"python3\", \"-I\", CPP_API, \"--api\"",
                 "[\"python3\", \"-I\", CPP_API, \"--discover\"");
+        // Go : de même, deux lectures go/types par cas (toolsPerCaseMs("go") = 2 × LIST).
+        assertThat(supervisor).contains("[GO_API, \"--api\"", "[GO_API, \"--discover\"");
         // Mode exec : le surcoût du mur (démarrage du conteneur + compilation ; le temps limite
         // d'exécution s'y AJOUTE dans RunnerExec) doit COUVRIR la compilation du superviseur,
         // la seconde de PLANCHER de son temps limite d'exécution (max(1, timeout_ms // 1000),

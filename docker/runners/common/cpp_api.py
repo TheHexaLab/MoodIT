@@ -29,6 +29,11 @@ BUILTIN_NAMES = frozenset(BUILTIN.values())
 STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domain_error",
                   "range_error", "overflow_error", "underflow_error", "logic_error",
                   "runtime_error", "exception")
+# Profondeur maximale d'un type (pointeurs, arguments de template) et d'une imbrication (espaces
+# de noms, classes) : au-delà, l'entrée est écartée, la récursion de Python n'est jamais épuisée.
+MAX_DEPTH = 16
+# Profondeur maximale de l'arbre du harnais parcouru par --discover (expressions imbriquées).
+MAX_WALK_DEPTH = 400
 RECORDS = (K.CLASS_DECL, K.STRUCT_DECL, K.CLASS_TEMPLATE, K.UNION_DECL)
 
 
@@ -63,22 +68,25 @@ class Inv:
             self.ids[key] = None
         return key
 
-    def ref(self, t, tparams):
-        """Référence de type transportable, ou None."""
+    def ref(self, t, tparams, depth=0):
+        """Référence de type transportable, ou None. Profondeur BORNÉE (MAX_DEPTH) : `int ****…`
+        sur mille niveaux épuisait la pile de Python, et l'inventaire avec elle."""
+        if depth > MAX_DEPTH:
+            return None
         kind = t.kind
         if kind == T.LVALUEREFERENCE:
-            inner = self.ref(t.get_pointee(), tparams)
+            inner = self.ref(t.get_pointee(), tparams, depth + 1)
             if inner is None:
                 return None
             return ["cref" if t.get_pointee().is_const_qualified() else "ref", inner]
         if kind == T.RVALUEREFERENCE:
-            inner = self.ref(t.get_pointee(), tparams)
+            inner = self.ref(t.get_pointee(), tparams, depth + 1)
             return None if inner is None else ["rref", inner]
         if kind == T.POINTER:
             pointee = t.get_pointee()
             if pointee.kind in (T.CHAR_S, T.CHAR_U) and pointee.is_const_qualified():
                 return ["cstr"]
-            inner = self.ref(pointee, tparams)
+            inner = self.ref(pointee, tparams, depth + 1)
             if inner is None:
                 return None
             # Pointeur vers un scalaire CONST (`const int *t`, tableau en lecture) : « cptr », le
@@ -89,15 +97,15 @@ class Inv:
         if kind in (T.ELABORATED, T.TYPEDEF, T.AUTO):
             canon = t.get_canonical()
             if canon.kind == T.UNEXPOSED or canon == t:
-                return self.ref_named(t, tparams)
-            return self.ref(canon, tparams)
+                return self.ref_named(t, tparams, depth)
+            return self.ref(canon, tparams, depth + 1)
         if kind in BUILTIN:
             return BUILTIN[kind]
         if kind == T.UNEXPOSED or kind == T.RECORD or kind == T.ENUM:
-            return self.ref_named(t, tparams)
+            return self.ref_named(t, tparams, depth)
         return None
 
-    def ref_named(self, t, tparams):
+    def ref_named(self, t, tparams, depth=0):
         spelling = t.get_canonical().spelling.replace("const ", "")
         if spelling in ("std::basic_string<char>", "std::string",
                         "std::basic_string<char, std::char_traits<char>, std::allocator<char>>"):
@@ -121,7 +129,7 @@ class Inv:
                 if at.kind == T.INVALID:
                     # Argument VALEUR (`Pile<int, 4>`) : relu sur l'écriture du type.
                     return self.ref_dependent(spelling, tparams)
-                a = self.ref(at, tparams)
+                a = self.ref(at, tparams, depth + 1)
                 if a is None:
                     return None
                 args.append(a)
@@ -151,8 +159,8 @@ class Inv:
         names = {"::".join(t["ns"] + [t["name"]]): t["usr"] for t in self.types}
         params = [p[1] for p in (tparams or [])]
 
-        def one():
-            if pos[0] >= len(toks):
+        def one(depth=0):
+            if pos[0] >= len(toks) or depth > MAX_DEPTH:
                 raise ValueError
             name = toks[pos[0]]; pos[0] += 1
             if name.lstrip("-").isdigit():
@@ -170,7 +178,7 @@ class Inv:
             if pos[0] < len(toks) and toks[pos[0]] == "<":
                 pos[0] += 1
                 while True:
-                    args.append(one())
+                    args.append(one(depth + 1))
                     if toks[pos[0]] == ",":
                         pos[0] += 1
                         continue
@@ -212,22 +220,23 @@ class Inv:
             out.append([r, has_default])
         return out
 
-    def tparam_default(self, ch, value):
+    def tparam_default(self, ch, value, previous=()):
         """Argument par défaut d'un paramètre de template, lu par le lexeur de clang : un
-        littéral entier, ou un type de l'inventaire. None sinon."""
+        littéral entier, ou un type de l'inventaire ou un paramètre PRÉCÉDENT
+        (`template <class T, class U = T>`). None sinon."""
         toks = [t.spelling for t in ch.get_tokens()]
         if "=" not in toks:
             return None
         rest = " ".join(toks[toks.index("=") + 1:])
         if value:
             return ["v", int(rest)] if rest.lstrip("-").isdigit() else None
-        return self.ref_dependent(rest.replace(" ", ""), []) if rest else None
+        return self.ref_dependent(rest.replace(" ", ""), list(previous)) if rest else None
 
     def tparams_of(self, c):
         out = []
         for ch in c.get_children():
             if ch.kind == K.TEMPLATE_TYPE_PARAMETER:
-                out.append(["type", ch.spelling, None, self.tparam_default(ch, False)])
+                out.append(["type", ch.spelling, None, self.tparam_default(ch, False, out)])
             elif ch.kind == K.TEMPLATE_NON_TYPE_PARAMETER:
                 r = BUILTIN.get(ch.type.kind)
                 if r is None:
@@ -250,7 +259,9 @@ class Inv:
         return {"name": c.spelling, "ret": ret, "params": ps, "tparams": tps,
                 "variadic": c.type.is_function_variadic() if c.type.kind == T.FUNCTIONPROTO else False}
 
-    def record(self, c, ns, outer):
+    def record(self, c, ns, outer, depth=0):
+        if depth > MAX_DEPTH:
+            return
         tps = self.tparams_of(c) if c.kind == K.CLASS_TEMPLATE else []
         entry = {"usr": self.usr(c), "name": c.spelling, "ns": list(ns), "outer": outer,
                  "kind": "struct" if c.kind == K.STRUCT_DECL else
@@ -333,7 +344,7 @@ class Inv:
                     entry["fields"].append({"name": ch.spelling, "type": r, "static": True,
                                             "const": ch.type.is_const_qualified()})
             elif ch.kind in RECORDS and ch.is_definition():
-                self.record(ch, ns, self.usr(c))
+                self.record(ch, ns, self.usr(c), depth + 1)
             elif ch.kind == K.ENUM_DECL:
                 self.enum(ch, ns, self.usr(c))
         entry["abstract"] = entry["abstract"] or c.is_abstract_record()
@@ -345,14 +356,16 @@ class Inv:
                            "values": [[e.spelling, e.enum_value] for e in c.get_children()
                                       if e.kind == K.ENUM_CONSTANT_DECL]})
 
-    def scope(self, c, ns):
+    def scope(self, c, ns, depth=0):
+        if depth > MAX_DEPTH:
+            return
         for ch in c.get_children():
             if not self.mine(ch):
                 continue
             if not ns:
                 self.top_level(ch)
             if ch.kind == K.NAMESPACE:
-                self.scope(ch, ns + [ch.spelling])
+                self.scope(ch, ns + [ch.spelling], depth + 1)
             elif ch.kind in RECORDS and ch.is_definition():
                 self.record(ch, ns, None)
             elif ch.kind == K.ENUM_DECL and ch.is_definition():
@@ -366,7 +379,7 @@ class Inv:
                     f["defined"] = ch.is_definition()
                     self.functions.append(f)
             elif ch.kind == K.LINKAGE_SPEC:
-                self.scope(ch, ns)
+                self.scope(ch, ns, depth + 1)
             elif ch.kind in (K.USING_DIRECTIVE, K.USING_DECLARATION) and not ns:
                 # `using namespace outils;` / `using outils::carre;` du code soumis au niveau du
                 # fichier : le harnais du programme direct en profite, le noteur aussi.
@@ -442,8 +455,8 @@ def discover(path, gcc_dir=None):
     types, funcs = set(), []
     errors = [str(d) for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
 
-    def note_type(t):
-        if t is None or t.kind == T.INVALID:
+    def note_type(t, depth=0):
+        if t is None or t.kind == T.INVALID or depth > MAX_DEPTH:
             return
         c = t.get_canonical()
         while c.kind in (T.POINTER, T.LVALUEREFERENCE, T.RVALUEREFERENCE):
@@ -451,9 +464,11 @@ def discover(path, gcc_dir=None):
         if c.kind == T.RECORD and c.get_num_template_arguments() > 0:
             types.add(c.spelling.replace("const ", ""))
             for i in range(c.get_num_template_arguments()):
-                note_type(c.get_template_argument_type(i))
+                note_type(c.get_template_argument_type(i), depth + 1)
 
-    def walk(c):
+    def walk(c, depth=0):
+        if depth > MAX_WALK_DEPTH:
+            return
         for ch in c.get_children():
             if ch.location.file is not None and ch.location.file.name != tu.spelling:
                 continue
@@ -479,7 +494,7 @@ def discover(path, gcc_dir=None):
                         else:
                             a.append(f.get_template_argument_type(i).get_canonical().spelling)
                     funcs.append(["::".join(q), n, a])
-            walk(ch)
+            walk(ch, depth + 1)
     for top in tu.cursor.get_children():
         if top.kind == K.FUNCTION_DECL and top.spelling == "moodit_harnais":
             walk(top)
@@ -505,5 +520,16 @@ def main(argv):
     return 0
 
 
+def guarded_main(argv):
+    """main, avec une récursion épuisée malgré les bornes (arbre de clang hors norme) rendue en
+    échec propre (code 3, message), pas en trace de pile : le superviseur l'envoie en relecture."""
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4000))
+    try:
+        return main(argv)
+    except RecursionError:
+        print("cpp_api.py : code soumis trop profondément imbriqué pour l'analyse", file=sys.stderr)
+        return 3
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(guarded_main(sys.argv[1:]))

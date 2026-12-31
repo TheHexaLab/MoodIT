@@ -81,8 +81,8 @@ public final class HarnessProjects {
 
     /**
      * {@code startCode} : code de départ de la question, transmis au superviseur ({@code
-     * start_code}), qui y lit l'API que le harnais appelle (#116). Absent : chaîne vide, l'API
-     * est alors lue dans le code soumis.
+     * start_code}), qui y lit l'API que le harnais appelle en Rust (#116). Absent : chaîne vide,
+     * l'API est alors lue dans le code soumis (toujours le cas des autres compilés).
      */
     public static Project build(String language, String studentCode, List<TestCaseInput> cases,
             Integer timeoutMs, Long budgetMs, String startCode) {

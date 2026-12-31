@@ -2782,7 +2782,9 @@ class CppClangModelTest(unittest.TestCase):
             shutil.rmtree(work, ignore_errors=True)
         self.assertTrue(supervisor.cpp_inventory_aborted_message().startswith(supervisor.TOOL_ABORTED))
 
-    def test_runner_reads_the_api_with_clang_once_and_keeps_it_in_memory(self):
+    def test_runner_reads_the_api_with_clang_and_shares_it_with_the_direct_check(self):
+        # Inventaire par cas (C_INVENTORIES[case_index]), repris par la contre-vérification
+        # directe : pas une seconde analyse par clang du même code soumis pour ce cas.
         source = runner_source(supervisor.run_c_rpc)
         self.assertIn('["python3", "-I", CPP_API, "--api", alone_src, ext]', source)
         self.assertIn("preexec_student_compile)", source[source.index('"--api"'):][:400])
@@ -7129,6 +7131,25 @@ class JavaOopProxyTest(unittest.TestCase):
                           ("int", "f", ["Forme"]), ("int", "f", ["Carre"]),
                           ("void", "ajouter", ["java.lang.Integer"])], kept)
 
+    def test_a_class_without_parent_has_no_bridge(self):
+        """`f(Integer)` puis `f(Object)` dans une classe SANS parent : deux vraies surcharges
+        (javac ne ponte que la méthode d'un supertype). La seconde était écartée comme pont, et
+        le harnais `f("x")` ne compilait pas."""
+        javap = "\n".join([
+            'Compiled from "S.java"', "public class Solution {", "  public Solution();",
+            "  public java.lang.String f(java.lang.Integer);",
+            "  public java.lang.String f(java.lang.Object);", "}",
+            'Compiled from "S.java"', "class Base implements java.lang.Comparable<Base> {",
+            "  Base();", "  public int compareTo(Base);", "  public int compareTo(java.lang.Object);",
+            "}", ""])
+        shapes = {t["name"]: t for t in supervisor.java_api_model(
+            javap, "Solution", 'return new Solution().f("x") != null;')[1]}
+        self.assertEqual([("java.lang.String", "f", ["java.lang.Integer"]),
+                          ("java.lang.String", "f", ["java.lang.Object"])],
+                         shapes["Solution"]["methods"])
+        # Le pont de Base (qui a un parent) reste écarté.
+        self.assertEqual([("int", "compareTo", ["Base"])], shapes["Base"]["methods"])
+
     def test_stub_reproduces_the_hierarchy(self):
         javap = "\n".join([
             'Compiled from "S.java"', "interface Forme {", "  public abstract double aire();",
@@ -7426,8 +7447,83 @@ class CsharpReflectionStubTest(unittest.TestCase):
                       '"2", new object[] { a0, a1 })) { }', grader)
         self.assertIn("return new Rect(2, 3).Aire() == 6;", grader)
         self.assertIn('return global::MooditRt.MooditRpc.Verdict(Harnais, "NONCE");', grader)
-        # Plus aucune contre-vérification posée pour la sémantique de valeur C#.
-        self.assertNotIn("verify_pass", runner_source(supervisor.run_csharp_rpc))
+        # Plus aucune contre-vérification posée pour la sémantique de valeur C# : la seule est
+        # celle d'un harnais qui attrape une exception (harness_catches).
+        source = runner_source(supervisor.run_csharp_rpc)
+        self.assertEqual(1, source.count("verify_pass"))
+        self.assertIn('if harness_catches(harness, "csharp"):\n        EXIT_STATE.verify_pass = True',
+                      source)
+
+    def test_exceptions_reach_the_harness_with_their_type(self):
+        """Une exception du code soumis mettait fin au noteur (« appel refuse ») : le harnais
+        `try { c.Retirer(5); return false; } catch (SoldeInsuffisant) { return true; }` ne
+        pouvait pas l'attraper, et `catch (SoldeInsuffisant)` ne compilait même pas (bouchon
+        dérivé de MooditObjet, CS0155)."""
+        dump = "\n".join([
+            "T\t1\tclass\t\t\tCompte\t-\t\t-\t\t-\t-",
+            "C\t1\t2\t",
+            "M\t1\t3\t\tRetirer\t\tvoid\tint\t-",
+            "T\t4\tclass\t\t\tSoldeInsuffisant\t-\t\tx\t\t-\tSystem.InvalidOperationException",
+            "C\t4\t5\tstring",
+            "M\t4\t6\t\tManque\t\tint\t\t-",
+            "T\t7\tclass\t\t\tPlusGrave\t-\t\t@4\t\t-\tSystem.InvalidOperationException",
+            "M\t1\t8\t\tCause\t\t@4\t\t-"])
+        model = supervisor.cs_api_model(dump)
+        self.assertEqual("System.InvalidOperationException", model[4]["exception"])
+        self.assertIsNone(model[1]["exception"])
+        stub = supervisor.cs_stub_source(model)
+        self.assertIn("public class @SoldeInsuffisant : global::System.InvalidOperationException, "
+                      "global::MooditRt.IMooditObjet {", stub)
+        self.assertIn('public override string Message { get { return global::MooditRt.MooditRpc.R<string>('
+                      'global::MooditRt.MooditRpc.Objet("msg", "o" + MooditH, null)); } }', stub)
+        # Dérivée d'une exception soumise : chemin ordinaire, sa mère est le bouchon d'exception.
+        self.assertIn("public class @PlusGrave : global::@SoldeInsuffisant {", stub)
+        # Objet relayé : ses membres le sont aussi, et il voyage par poignée.
+        self.assertIn("@Manque", stub)
+        self.assertIn("@Cause", stub)
+        # Un type invalide n'est pas recopié dans le noteur.
+        bad = supervisor.cs_api_model("T\t4\tclass\t\t\tE\t-\t\tx\t\t-\tSystem.X; Y")
+        self.assertIsNone(bad[4]["exception"])
+        runtime = supervisor.CS_RUNTIME
+        self.assertIn("throw Leve(parts[2], parts[3]);", runtime)
+        self.assertIn('Exception x = Lit(p[1]) as Exception;', runtime)
+        self.assertIn('Type bt = p[0].StartsWith("System.") ? Type.GetType(p[0], false) : null;', runtime)
+        server = supervisor.cs_server_source()
+        self.assertIn('"|err|" + BaseBcl(ct).FullName + "," + objet', server)
+        self.assertIn('verbe == "msg"', server)
+        self.assertTrue(supervisor.harness_catches("try { f(); } catch (Exception) { return true; }",
+                                                   "csharp"))
+
+    def test_exact_arity_wins_over_an_omitted_optional(self):
+        """`F(int a, int b = 10)` déclarée AVANT `F(int a)` : l'arité 1 revient à la vraie
+        surcharge (le bouchon `F(5)` relayait la première, 15 au lieu de 5)."""
+        first = {"params": [("int", False), ("int", True)], "name": "F"}
+        second = {"params": [("int", False)], "name": "F"}
+        order = supervisor.cs_exact_first([first, second])
+        self.assertEqual([(first, 2), (second, 1), (first, 1)], order)
+
+    def test_struct_field_of_a_class_is_returned_by_reference(self):
+        """`r.P.Y = 4` (P champ STRUCTURE d'une classe) ne compilait pas : propriété ordinaire,
+        CS1612. Rendu par référence à une copie locale, réécrite avant la requête suivante."""
+        dump = "\n".join([
+            "T\t1\tstruct\t\t\tPoint\t-\t\t-\t\t-\t-",
+            "F\t1\t2\t\tY\tint",
+            "T\t3\tclass\t\t\tRect\t-\t\t-\t\t-\t-",
+            "C\t3\t4\t",
+            "F\t3\t5\t\tP\t@1",
+            "F\t3\t6\tr\tQ\t@1",
+            "M\t3\t7\t\tAire\t\tint\t\t-"])
+        stub = supervisor.cs_stub_source(supervisor.cs_api_model(dump))
+        self.assertIn("internal global::@Point __mooditC5;", stub)
+        self.assertIn("public ref global::@Point @P { get {", stub)
+        self.assertIn('Attend("o" + MooditH + ":5"', stub)
+        self.assertIn("return ref __mooditC5; } }", stub)
+        # En lecture seule : propriété ordinaire (une écriture ne compile pas non plus en C#).
+        self.assertNotIn("__mooditC6", stub)
+        self.assertIn("public global::@Point @Q { get {", stub)
+        runtime = supervisor.CS_RUNTIME
+        self.assertIn("static string[] Echange(string corps) {\n        Vide();", runtime)
+        self.assertIn("if (VIDANGE || ATTENTE.Count == 0) { return; }", runtime)
 
     def test_statics_of_other_classes_are_flattened_into_the_main_class(self):
         # Comme en Java : `Solution.Doubler(5)` est noté quand Doubler est dans une classe à côté
@@ -7607,7 +7703,10 @@ class GoTypesModelTest(unittest.TestCase):
         self.assertIn("func (moodit_r *Pile[T]) Empiler(moodit_a0 T)", text)
         self.assertIn("func Joindre(moodit_a0 ...string) (moodit_s0 string)", text)
         self.assertIn('moodit_rt.Appel("Max[" + moodit_rt.Nom[T]() + "]"', text)
-        self.assertIn("    moodit_rt.Vars(&Compteur)\n", text)
+        # Variables : synchronisées seulement si le harnais les nomme (go_synced_vars).
+        self.assertNotIn("moodit_rt.Vars(", text)
+        self.assertIn("    moodit_rt.Vars(&Compteur)\n", supervisor.go_grader_text(
+            self.model(), "Compteur = 2\nreturn Max(2, 3) == 3", "NONCE42"))
         self.assertIn("    moodit_rt.Enregistre[Rect]()\n", text)
         self.assertIn('moodit_rt.Note(moodit_harnais, "NONCE42")', text)
         self.assertIn('moodit_rt "moodit_noteur/moodit_rt"', text)
@@ -7641,6 +7740,44 @@ class GoTypesModelTest(unittest.TestCase):
         self.assertIn("moodit_rt.Vars(&Compteur)", text)
         self.assertNotIn("moodit_harnais", text)
         self.assertEqual(supervisor.go_registered_types(model, insts), ["Rect", "Pile[int]"])
+        # Même liste des deux côtés : celle que le harnais nomme.
+        self.assertEqual(["Compteur"], supervisor.go_synced_vars(model, "Compteur++\nreturn true"))
+        self.assertEqual([], supervisor.go_synced_vars(model, "// Compteur\nreturn true"))
+        self.assertNotIn("moodit_rt.Vars(", supervisor.go_server_text(model, insts, finsts, []))
+        self.assertIn("go_synced_vars(model, harness)", runner_source(supervisor.run_go_rpc))
+
+    def test_constraint_interfaces_and_aliases(self):
+        """Une interface de contrainte n'a pas de valeur : `Enregistre[Nombre]` ne compilait pas
+        (« cannot use type Nombre outside a type constraint »). Un alias est reproduit par son
+        type cible (go_api : types.Unalias), jamais `type Entier = Entier`."""
+        inv = dict(GO_INV, types=GO_INV["types"] + [
+            {"name": "Nombre", "tparams": [], "kind": "interface", "constraint": True,
+             "underlying": "interface{~int | ~float64}", "methods": []},
+            {"name": "Forme", "tparams": [], "kind": "interface",
+             "underlying": "interface{Aire() float64}", "methods": []},
+            {"name": "Entier", "tparams": [], "kind": "other", "alias": True,
+             "underlying": "int", "methods": []}])
+        model = supervisor.GoModel(inv)
+        regs = supervisor.go_registered_types(model, [])
+        self.assertNotIn("Nombre", regs)
+        self.assertIn("Forme", regs)
+        self.assertIn("type Nombre interface{~int | ~float64}", supervisor.go_mirrors(model))
+        self.assertIn("type Entier = int", supervisor.go_mirrors(model))
+        go_api = open(os.path.join(os.path.dirname(supervisor.GO_RT), "go_api.go"),
+                      encoding="utf-8").read()
+        self.assertIn("types.Unalias(o.Type())", go_api)
+        self.assertIn("t.Constraint = !u.IsMethodSet()", go_api)
+
+    def test_harness_local_type_in_an_instantiation_is_refused(self):
+        """`Pile[paire]` avec `paire` déclaré dans le harnais : le serveur ne connaît pas ce
+        type ; son « undefined: paire » était imputé au code soumis (API absente)."""
+        message = supervisor.go_harness_locals_message({"locals": ["paire", "x;y"]})
+        self.assertIn("`paire`", message)
+        self.assertNotIn("x;y", message)
+        self.assertTrue(supervisor.needs_review(message))
+        self.assertIsNone(supervisor.go_harness_locals_message({"locals": []}))
+        self.assertIsNone(supervisor.go_harness_locals_message({}))
+        self.assertIn("go_harness_locals_message(found)", runner_source(supervisor.run_go_rpc))
 
     def test_refusals(self):
         model = supervisor.GoModel(dict(GO_INV, top_names=["Rect", "strings"]))
@@ -7658,6 +7795,14 @@ class GoTypesModelTest(unittest.TestCase):
 
     def test_inventory_errors_are_a_platform_failure(self):
         source = inspect.getsource(supervisor.run_go_rpc)
+        # Lecture du code soumis EXPIRÉE : temps limite du cas (le code soumis peut ralentir
+        # go/types), jamais une interruption qui lui rendrait un essai.
+        self.assertIn('return None, inventory_expired_message("go/types")', source)
+        self.assertIn('return None, inventory_expired_message("clang")',
+                      inspect.getsource(supervisor.run_c_rpc))
+        expired = supervisor.inventory_expired_message("go/types")
+        self.assertTrue(expired.startswith(supervisor.STUDENT_BUILD_ERROR))
+        self.assertFalse(supervisor.platform_aborted(expired))
         self.assertIn('if not isinstance(inv, dict) or inv.get("errors"):', source)
         self.assertTrue(supervisor.go_inventory_aborted_message().startswith(supervisor.TOOL_ABORTED))
         # Fichier soumis écarté par `go build` (`import "C"`, `//go:build`) : erreur de l'étudiant.
@@ -7698,7 +7843,9 @@ class GoTypesModelTest(unittest.TestCase):
             insts, finsts = ["Pile[int]"], [["Max", ["float64"]], ["Max", ["int"]]]
             supervisor.go_write_module(server, "moodit_etu", [
                 ("solution.go", supervisor.go_student_without_main(GO_SRC)),
-                ("serveur.go", supervisor.go_server_text(model, insts, finsts))], private=False)
+                ("serveur.go", supervisor.go_server_text(
+                    model, insts, finsts, supervisor.go_synced_vars(model, harness)))],
+                private=False)
             supervisor.go_write_module(grader, "moodit_noteur", [
                 ("noteur.go", supervisor.go_grader_text(model, harness, "NONCE42", insts))],
                 private=False)
@@ -7751,6 +7898,99 @@ L l;
 V &vr = l;
 return x == 2 && y == 1 && s == "ABC" && somme(t, 4) == 10 && u[0] == 10 && u[2] == 12
     && d == 2.5 && c.f() == 1 && c.f(5) == 5 && l.lit() == 7 && vr.v == 7;"""
+
+
+class CppFirstCleanReviewTest(unittest.TestCase):
+    """Constats de la première revue complète après clang : champs énumérés et chaînes, types
+    sans codage, lignes longues, défauts de template, profondeur de l'inventaire."""
+
+    def inv_with(self, types=(), functions=()):
+        inv = json.loads(json.dumps(CPP_INV))
+        inv["types"].extend(types)
+        inv["functions"].extend(functions)
+        return inv
+
+    def test_an_enum_field_is_a_value_not_a_subobject(self):
+        enum = {"usr": "c:@E@Couleur", "name": "Couleur", "ns": [], "outer": None, "kind": "enum",
+                "scoped": False, "underlying": "unsigned int", "values": [["Rouge", 0], ["Vert", 1]]}
+        pix = {"usr": "c:@S@Pixel", "name": "Pixel", "ns": [], "outer": None, "kind": "struct",
+               "tparams": [], "bases": [], "ctors": [], "methods": [], "deleted": [],
+               "fields": [{"name": "c", "type": ["t", "c:@E@Couleur", []], "const": False},
+                          {"name": "r", "type": ["t", "c:@S@Rect", []], "const": False}],
+               "abstract": False, "final": False, "polymorphic": False, "has_user_ctor": False}
+        model = cpp_model(self.inv_with([enum, pix]))
+        self.assertFalse(supervisor.cpp_subobject(model, ["t", "c:@E@Couleur", []]))
+        self.assertTrue(supervisor.cpp_subobject(model, ["t", "c:@S@Rect", []]))
+        grader = supervisor.cpp_grader_source(model, "return true;", "N")
+        self.assertIn("::moodit::Champ<::Couleur> c{this, &::Pixel::moodit_nom, 0};", grader)
+        self.assertIn("::Rect &r = ::moodit::sous_objet<::Rect>(this, &::Pixel::moodit_nom, 1);", grader)
+
+    def test_types_without_a_wire_form_are_dropped(self):
+        node = ["t", "c:@S@Rect", []]
+        model = cpp_model()
+        for bad in (["ptr", ["ptr", node]], ["ref", ["ptr", "int"]], ["ptr", ["cstr"]],
+                    ["ptr", "string"], ["cref", ["cstr"]], ["ptr", ["ptr", "int"]]):
+            with self.subTest(bad=bad):
+                self.assertFalse(model.ref_ok(bad, 0, 0))
+        for good in (["ptr", node], ["ref", "int"], ["cref", "string"], ["ref", "string"],
+                     ["ptr", "int"], ["rref", node]):
+            with self.subTest(good=good):
+                self.assertTrue(model.ref_ok(good, 0, 0))
+
+    def test_string_fields_get_the_string_operations(self):
+        runtime = supervisor.CPP_GRADER_RUNTIME
+        self.assertIn("template <> struct Champ<std::string> {", runtime)
+        for op in ("MOODIT_CMP(==)", "std::size_t size() const", "const char *c_str() const",
+                   "friend std::string operator+(const Champ &a, const char *b)"):
+            with self.subTest(op=op):
+                self.assertIn(op, runtime)
+
+    def test_a_field_binds_to_a_non_const_reference_with_write_back(self):
+        # `echange(p.x, p.y)`, `int &r = p.x;` : copie locale liée, réécrite avant la requête
+        # suivante — sans quoi le noteur ne compilait pas (Champ<int> vers int &).
+        runtime = supervisor.CPP_GRADER_RUNTIME
+        self.assertIn("    operator T &() {\n        copie = lire(); vu = copie;\n"
+                      "        attente()[this] = &Champ::reecris;", runtime)
+        self.assertIn("    operator std::string &() {", runtime)
+        self.assertIn("~Champ() { attente().erase(this); }", runtime)
+        self.assertIn("static std::string requete(const std::string &corps) {\n    vide();", runtime)
+        self.assertIn("if (en_cours || fini() || attente().empty()) { return; }", runtime)
+
+    def test_lines_of_any_length_are_read(self):
+        for runtime in (supervisor.C_RUNTIME, supervisor.C_SERVER_RUNTIME):
+            with self.subTest(runtime=runtime[:40]):
+                self.assertNotIn("[8192]", runtime)
+                self.assertIn("static char *moodit_lit_ligne(void) {", runtime)
+        self.assertIn("while (moodit_lit_ligne()) {", supervisor.CPP_GRADER_RUNTIME
+                      + supervisor.cpp_server_source(cpp_model(), CPP_SRC))
+
+    def test_template_defaults_are_validated_and_may_name_earlier_parameters(self):
+        paire = {"usr": "c:@ST>2#T#T@Paire", "name": "Paire", "ns": [], "outer": None,
+                 "kind": "struct", "tparams": [["type", "T", None, None],
+                                               ["type", "U", None, ["tp", 0, 0]]],
+                 "bases": [], "ctors": [], "methods": [], "fields": [], "deleted": [],
+                 "abstract": False, "final": False, "polymorphic": False, "has_user_ctor": False}
+        bad = json.loads(json.dumps(paire))
+        bad["usr"], bad["name"] = "c:@ST>2#T#T@Mal", "Mal"
+        bad["tparams"] = [["type", "T", None, ["t", "c:@S@Absent", []]], ["value", "N", "int", ["v", 3]],
+                          ["value", "M", "int", "x; system(1)"]]
+        model = cpp_model(self.inv_with([paire, bad]))
+        self.assertEqual(["tp", 0, 0], model.types["c:@ST>2#T#T@Paire"]["tparams"][1][3])
+        self.assertEqual(["t", "c:@ST>2#T#T@Paire", ["int", "int"]],
+                         supervisor.cpp_full_args(model, ["t", "c:@ST>2#T#T@Paire", ["int"]]))
+        # Défaut invalide écarté, et le défaut valide qui le PRÉCÈDE aussi (défauts en queue).
+        self.assertEqual([None, None, None], [p[3] for p in model.types["c:@ST>2#T#T@Mal"]["tparams"]])
+        self.assertIn("template <class T, class U = T> struct Paire;",
+                      supervisor.cpp_grader_source(model, "return true;", "N"))
+
+    def test_a_clean_inventory_failure_goes_to_the_teacher(self):
+        source = runner_source(supervisor.run_c_rpc)
+        self.assertIn("if code is not None and code > 0:", source)
+        self.assertIn("inventaire de l'API par clang impossible", source)
+        api = open(supervisor.CPP_API, encoding="utf-8").read()
+        self.assertIn("MAX_DEPTH = 16", api)
+        self.assertIn("except RecursionError:", api)
+        self.assertIn("self.tparam_default(ch, False, out)", api)
 
 
 class CppRelayFormsTest(unittest.TestCase):

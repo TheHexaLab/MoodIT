@@ -74,6 +74,9 @@ type Type struct {
 	Methods    []Func   `json:"methods"`   // méthodes DÉCLARÉES (les promues viennent de l'embarquement)
 	Alias      bool     `json:"alias"`
 	Comparable bool     `json:"comparable"`
+	// Interface à ensemble de types (`~int | ~float64`) : contrainte seulement, ni valeur ni
+	// type dynamique possible (le superviseur ne l'enregistre pas au fil).
+	Constraint bool `json:"constraint"`
 }
 
 type Value struct {
@@ -236,7 +239,9 @@ func api(dir string) Inventory {
 			t := Type{Name: name, Alias: o.IsAlias()}
 			named, ok := o.Type().(*types.Named)
 			if o.IsAlias() || !ok {
-				t.Underlying = types.TypeString(o.Type(), q)
+				// Alias : son type cible (Go 1.23 écrit sinon le nom de l'alias lui-même, et le
+				// miroir devenait `type Entier = Entier`).
+				t.Underlying = types.TypeString(types.Unalias(o.Type()), q)
 				t.Kind = "other"
 				inv.Types = append(inv.Types, t)
 				continue
@@ -252,6 +257,7 @@ func api(dir string) Inventory {
 				}
 			case *types.Interface:
 				t.Kind = "interface"
+				t.Constraint = !u.IsMethodSet()
 			default:
 				t.Kind = "other"
 			}
@@ -300,6 +306,9 @@ type Found struct {
 	Types     []string    `json:"types"`
 	Functions []FuncInst `json:"functions"`
 	Imports   []string    `json:"imports"`
+	// Types DÉCLARÉS PAR LE HARNAIS employés comme arguments d'un générique du code soumis : le
+	// serveur ne les connaît pas, l'instanciation n'y est pas possible.
+	Locals []string `json:"locals"`
 }
 
 func discover(path string) Found {
@@ -312,6 +321,7 @@ func discover(path string) Found {
 			!strings.HasPrefix(obj.Name(), "moodit")
 	}
 	seen := map[string]bool{}
+	locals := map[string]bool{}
 	var queue []*types.Named
 	concrete := func(t types.Type) bool {
 		ok := true
@@ -325,6 +335,10 @@ func discover(path string) Found {
 			case *types.TypeParam:
 				ok = false
 			case *types.Named:
+				if o := x.Obj(); o.Pkg() == pkg && o.Parent() != pkg.Scope() {
+					locals[o.Name()] = true
+					ok = false
+				}
 				for i := 0; x.TypeArgs() != nil && i < x.TypeArgs().Len(); i++ {
 					walk(x.TypeArgs().At(i), d+1)
 				}
@@ -421,6 +435,10 @@ func discover(path string) Found {
 		}
 	}
 	sort.Strings(found.Types)
+	for n := range locals {
+		found.Locals = append(found.Locals, n)
+	}
+	sort.Strings(found.Locals)
 	for p := range used {
 		found.Imports = append(found.Imports, p)
 	}

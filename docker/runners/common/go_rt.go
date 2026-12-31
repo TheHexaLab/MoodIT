@@ -7,14 +7,17 @@
 // Le fil transporte un GRAPHE de valeurs guidé par les types statiques (réflexion), champs non
 // exportés compris (unsafe). Pointeurs, maps et tableaux sous-jacents des slices sont des NŒUDS
 // à numéro PERSISTANT, connus des deux côtés : impairs créés par le noteur, pairs par le serveur,
-// gardés vivants (une adresse n'est jamais réutilisée pour un autre nœud). À chaque appel, chaque
-// côté parcourt ce que ses racines atteignent (variables du paquet, receveur, arguments,
-// résultats — et, au retour, les nœuds de la requête) et n'envoie que les nœuds dont la mémoire a
-// changé depuis le dernier échange (instantané d'octets ; plage d'octets modifiée seulement pour
-// un type sans pointeur). Le noteur réécrit ses nœuds EN PLACE : identité des pointeurs, partage,
-// cycles, mutations à travers un pointeur, une map ou une slice — la sémantique de valeur et de
-// référence du code soumis, sans poignée, et sans retransporter à chaque appel une structure qui
-// grandit (10 000 empilements : O(n) au lieu de O(n²)).
+// gardés vivants (une adresse n'est jamais réutilisée pour un autre nœud). Un nœud est une RÉGION
+// de mémoire : un pointeur ou une slice qui vise l'INTÉRIEUR d'une région connue (`&inv.articles[i]`,
+// `q = q[1:]`) voyage en « région + décalage », vérifié par les types des deux côtés, et désigne
+// la même mémoire chez l'autre. À chaque appel, chaque côté parcourt ce que ses racines atteignent
+// (variables du paquet, receveur, arguments, résultats — et, au retour, les nœuds de la requête)
+// et n'envoie que ce qui a changé depuis le dernier échange : plage d'octets modifiée pour un type
+// sans pointeur, éléments modifiés d'une slice, clés modifiées d'une map. Le noteur réécrit ses
+// nœuds EN PLACE : identité des pointeurs, partage, cycles, mutations à travers un pointeur, une
+// map ou une slice — la sémantique de valeur et de référence du code soumis, sans poignée, et sans
+// retransporter à chaque appel une structure qui grandit (10 000 empilements : O(n) au lieu de
+// O(n²)).
 package moodit_rt
 
 import (
@@ -22,7 +25,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"reflect"
@@ -35,9 +40,9 @@ import (
 // ───────────────────────────── Types nommés au fil ─────────────────────────────
 
 // Types dynamiques transportables dans une interface : ceux du code soumis (et leurs
-// instanciations), les scalaires et quelques composés courants. Même table des deux côtés : les
-// deux fichiers générés l'enregistrent depuis le même inventaire. Clé : reflect.Type.String(),
-// identique des deux côtés (paquet `main` de part et d'autre).
+// instanciations), les scalaires, quelques composés courants et les erreurs de la bibliothèque.
+// Même table des deux côtés : les deux fichiers générés l'enregistrent depuis le même inventaire.
+// Clé : reflect.Type.String(), identique des deux côtés (paquet `main` de part et d'autre).
 var registre = map[string]reflect.Type{}
 
 func Type[T any]() reflect.Type { return reflect.TypeOf((*T)(nil)).Elem() }
@@ -65,9 +70,26 @@ func init() {
 		map[string]int{}, map[string]any{}, map[int]int{}} {
 		enregistre(reflect.TypeOf(v))
 	}
+	// Erreurs de la bibliothèque (errors.New, fmt.Errorf avec %w, errors.Join, strconv) : des
+	// pointeurs, donc des nœuds — leur IDENTITÉ voyage, et `err == ErrVide`, `errors.Is` et
+	// `errors.As` se comportent chez le noteur comme dans le code soumis.
+	e := errors.New("x")
+	for _, v := range []error{e, fmt.Errorf("%w", e), fmt.Errorf("%w%w", e, e), errors.Join(e, e),
+		&strconv.NumError{}} {
+		enregistre(reflect.TypeOf(v))
+	}
+	// Sentinelles de la bibliothèque : le MÊME nœud des deux côtés, sous un numéro réservé
+	// (chaque processus a les siennes ; `errors.Is(err, io.EOF)` doit valoir chez le noteur).
+	for i, s := range []error{io.EOF, io.ErrUnexpectedEOF, io.ErrShortWrite, io.ErrClosedPipe,
+		strconv.ErrRange, strconv.ErrSyntax, errors.ErrUnsupported, os.ErrNotExist, os.ErrExist,
+		os.ErrPermission, os.ErrInvalid} {
+		if v := reflect.ValueOf(s); v.Kind() == reflect.Pointer && !v.IsNil() {
+			instantane(inscrit(2*i+1, v))
+		}
+	}
 }
 
-// Erreur dont le type n'est pas au fil (errors.New, fmt.Errorf…) : son message voyage.
+// Erreur dont le type n'est pas au fil : son message voyage.
 type Erreur struct{ Msg string }
 
 func (e *Erreur) Error() string { return e.Msg }
@@ -82,23 +104,51 @@ type cle struct {
 	n int
 }
 
-// État d'un côté : nœud local ↔ numéro, nœuds gardés vivants, instantané de leur mémoire au
-// dernier échange (absent pour une map : toujours renvoyée).
+// État d'un côté : nœud local ↔ numéro, nœuds gardés vivants, et ce que l'autre côté en sait.
 type info struct {
-	v    reflect.Value
-	snap []byte // nil : jamais échangé (ou map)
+	v reflect.Value
+	// Mémoire au dernier échange (pointé ou tableau sous-jacent) ; nil : jamais échangé.
+	snap []byte
 	// Enfants (numéros) relevés avec la mémoire `snap` : un nœud inchangé depuis n'est pas
 	// reparcouru par réflexion, ses enfants sont visités directement. nil : à relever.
 	kids []int
-	vu   int // numéro du dernier message qui l'a visité
+	// Slice dont l'élément est lui-même un nœud (pointeur, slice, map) : numéro par élément
+	// (-1 : nil, -2 : inconnu), pour visiter les éléments inchangés sans réflexion ; tenu par le
+	// codeur ET par le décodeur (un élément reçu est connu de même).
+	ekids    []int
+	inconnus int // éléments à -2
+	// Map : clé encodée → valeur encodée au dernier échange ; nil : à renvoyer en entier.
+	entrees map[string]string
+	vu      int // numéro du dernier message qui l'a visité
+	// Région de mémoire du nœud (pointé, ou tableau sous-jacent entier) ; taille 0 : aucune.
+	base, taille uintptr
+	// Relevés une fois pour toutes (la région d'un nœud ne bouge pas) : chaque message visite
+	// tous les nœuds atteints, la réflexion par visite coûtait l'essentiel du temps.
+	mem     []byte // mémoire de la région (nil : map)
+	carte   bool   // nœud map
+	feuille bool   // la région n'atteint aucun autre nœud
+	brut    bool   // la région est sans pointeur (plage d'octets)
 }
 
 var (
-	ids    = map[cle]int{}
-	noeuds = map[int]*info{}
-	suite  = -1 // noteur : 1, 3, 5… ; le serveur le passe à 0 (2, 4, 6…)
-	gen    int
+	ids = map[cle]int{}
+	// Nœuds par numéro (table dense : numéros attribués en suite, des deux côtés).
+	noeuds []*info
+	// Noteur : 1001, 1003… ; le serveur le passe à 1000 (1002, 1004…). En dessous : réservés.
+	suite = 999
+	gen   int
+	// Index des régions par page de 4 Kio : un pointeur intérieur retrouve son conteneur.
+	pages = map[uintptr][]int{}
 )
+
+const pageBits = 12
+
+func noeud(id int) *info {
+	if id >= 0 && id < len(noeuds) {
+		return noeuds[id]
+	}
+	return nil
+}
 
 func nouveauNum() int {
 	suite += 2
@@ -113,6 +163,44 @@ func cleDe(v reflect.Value) cle {
 		return cle{v.Pointer(), v.Type(), -2}
 	}
 	return cle{v.Pointer(), v.Type(), -1}
+}
+
+// Enregistre le nœud `id` (valeur NON adressable : pointeur, slice pleine capacité ou map) et sa
+// région de mémoire.
+func inscrit(id int, v reflect.Value) *info {
+	n := &info{v: v}
+	for len(noeuds) <= id {
+		noeuds = append(noeuds, nil)
+	}
+	noeuds[id] = n
+	ids[cleDe(v)] = id
+	switch v.Kind() {
+	case reflect.Pointer:
+		n.base, n.taille = v.Pointer(), v.Type().Elem().Size()
+	case reflect.Slice:
+		n.base, n.taille = v.Pointer(), uintptr(v.Cap())*v.Type().Elem().Size()
+	}
+	if n.carte = v.Kind() == reflect.Map; !n.carte {
+		n.mem = octets(v)
+		n.feuille, n.brut = sansNoeud(v.Type().Elem()), brut(v.Type().Elem())
+	}
+	if n.taille > 0 {
+		for p := n.base >> pageBits; p <= (n.base+n.taille-1)>>pageBits; p++ {
+			pages[p] = append(pages[p], id)
+		}
+	}
+	return n
+}
+
+// Région connue qui contient l'adresse `a` et où `ok` trouve l'objet visé.
+func dedans(a uintptr, ok func(n *info, off uintptr) bool) (int, uintptr, bool) {
+	for _, id := range pages[a>>pageBits] {
+		n := noeud(id)
+		if a >= n.base && a-n.base < n.taille && ok(n, a-n.base) {
+			return id, a - n.base, true
+		}
+	}
+	return 0, 0, false
 }
 
 // Copie NON adressable d'un pointeur, d'une map ou d'une slice : la valeur adressable désigne la
@@ -141,6 +229,97 @@ func libre(v reflect.Value) reflect.Value {
 		return c
 	}
 	return v
+}
+
+// Point de départ d'une recherche dans la région de `n` : la valeur pointée, ou l'élément du
+// tableau sous-jacent qui contient `off`.
+func depart(n *info, off uintptr) (reflect.Value, uintptr) {
+	v := n.v
+	if v.Kind() == reflect.Pointer {
+		return v.Elem(), off
+	}
+	if v.Kind() != reflect.Slice {
+		return reflect.Value{}, 0
+	}
+	es := v.Type().Elem().Size()
+	if es == 0 || off/es >= uintptr(v.Len()) {
+		return reflect.Value{}, 0
+	}
+	i := off / es
+	return v.Index(int(i)), off - i*es
+}
+
+// Descend d'un niveau vers le sous-objet (champ, élément) qui contient `off`.
+func descend(v reflect.Value, off uintptr) (reflect.Value, uintptr) {
+	switch v.Kind() {
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			f := v.Type().Field(i)
+			if s := f.Type.Size(); s > 0 && off >= f.Offset && off-f.Offset < s {
+				return v.Field(i), off - f.Offset
+			}
+		}
+	case reflect.Array:
+		es := v.Type().Elem().Size()
+		if es > 0 && off/es < uintptr(v.Len()) {
+			i := off / es
+			return v.Index(int(i)), off - i*es
+		}
+	}
+	return reflect.Value{}, 0
+}
+
+// Objet de type `t` à `off` octets dans la région de `n` (adressable, inscriptible), ou invalide.
+// Les deux côtés déclarent les mêmes types, donc les mêmes dispositions : ce parcours typé est
+// le même chez l'un et chez l'autre, et le décodeur n'écrit jamais qu'à travers un type vérifié.
+func cible(n *info, off uintptr, t reflect.Type) reflect.Value {
+	v, o := depart(n, off)
+	for prof := 0; v.IsValid() && prof < 100; prof++ {
+		if o == 0 && v.Type() == t {
+			return libre(v)
+		}
+		v, o = descend(v, o)
+	}
+	return reflect.Value{}
+}
+
+// Slice de type `st` (longueur l, capacité c) qui commence à `off` octets dans la région de `n`,
+// ou invalide : il faut un tableau d'éléments du même type, assez long.
+func tranche(n *info, off uintptr, st reflect.Type, l, c int) reflect.Value {
+	e := st.Elem()
+	es := e.Size()
+	if es == 0 || l < 0 || l > c {
+		return reflect.Value{}
+	}
+	if v := n.v; v.Kind() == reflect.Slice && v.Type().Elem() == e {
+		if off%es != 0 || int(off/es)+c > v.Len() {
+			return reflect.Value{}
+		}
+		i := int(off / es)
+		return conv(v.Slice3(i, i+l, i+c), st)
+	}
+	v, o := depart(n, off)
+	for prof := 0; v.IsValid() && prof < 100; prof++ {
+		if v.Kind() == reflect.Array && v.Type().Elem() == e && o%es == 0 {
+			i := int(o / es)
+			if i+c > v.Len() {
+				return reflect.Value{}
+			}
+			return conv(libre(v).Slice3(i, i+l, i+c), st)
+		}
+		v, o = descend(v, o)
+	}
+	return reflect.Value{}
+}
+
+func conv(r reflect.Value, t reflect.Type) reflect.Value {
+	if r.Type() == t {
+		return r
+	}
+	if r.Type().ConvertibleTo(t) {
+		return r.Convert(t)
+	}
+	return reflect.Value{}
 }
 
 // Type SANS pointeur (scalaires, tableaux et structures de scalaires) : sa mémoire se copie
@@ -172,6 +351,39 @@ func brut(t reflect.Type) bool {
 	return r
 }
 
+// Type qui n'atteint aucun nœud (scalaires et chaînes, en tableaux et structures) : un élément
+// inchangé n'a rien à faire visiter.
+var sansNoeudConnu = map[reflect.Type]bool{}
+
+func sansNoeud(t reflect.Type) bool {
+	if b, ok := sansNoeudConnu[t]; ok {
+		return b
+	}
+	r := brut(t)
+	switch t.Kind() {
+	case reflect.String:
+		r = true
+	case reflect.Array:
+		r = sansNoeud(t.Elem())
+	case reflect.Struct:
+		r = true
+		for i := 0; i < t.NumField(); i++ {
+			if !sansNoeud(t.Field(i).Type) {
+				r = false
+				break
+			}
+		}
+	}
+	sansNoeudConnu[t] = r
+	return r
+}
+
+// Élément qui EST un nœud (ou nil) : sa visite ne demande que son numéro.
+func unNoeud(t reflect.Type) bool {
+	k := t.Kind()
+	return k == reflect.Pointer || k == reflect.Slice || k == reflect.Map
+}
+
 // Mémoire d'un nœud (pointé ou tableau sous-jacent) ; nil pour une map.
 func octets(v reflect.Value) []byte {
 	switch v.Kind() {
@@ -191,9 +403,27 @@ func octets(v reflect.Value) []byte {
 	return nil
 }
 
+// Numéros par élément d'une slice de nœuds, (ré)initialisés à « inconnu » si la capacité change.
+func (n *info) elements(c int) {
+	if len(n.ekids) != c {
+		n.ekids = make([]int, c)
+		for i := range n.ekids {
+			n.ekids[i] = -2
+		}
+		n.inconnus = c
+	}
+}
+
+func (n *info) pose(i, k int) {
+	if n.ekids[i] == -2 {
+		n.inconnus--
+	}
+	n.ekids[i] = k
+}
+
 func instantane(n *info) {
-	if b := octets(n.v); b != nil {
-		n.snap = append(n.snap[:0], b...)
+	if !n.carte {
+		n.snap = append(n.snap[:0], n.mem...)
 	}
 }
 
@@ -202,7 +432,7 @@ func instantane(n *info) {
 const profMax = 200000
 
 type enc struct {
-	b    strings.Builder
+	out  []byte
 	muet int // parcours sans écriture (nœud inchangé : ses enfants sont visités)
 	err  string
 	prof int
@@ -222,7 +452,7 @@ func nouvelEnc() *enc {
 
 func (e *enc) ecris(s string) {
 	if e.muet == 0 {
-		e.b.WriteString(s)
+		e.out = append(e.out, s...)
 	}
 }
 
@@ -232,28 +462,29 @@ func (e *enc) echec(msg string) {
 	}
 }
 
-// Numéro du nœud `v` (attribué s'il est nouveau) ; visité une fois par message.
-func (e *enc) noeud(v reflect.Value) int {
-	k := cleDe(v)
-	id, ok := ids[k]
-	if !ok {
-		id = nouveauNum()
-		ids[k] = id
-		noeuds[id] = &info{v: fige(v)}
-	}
+// Lien vers le nœud `id` : enfant du nœud en cours, visité une fois par message.
+func (e *enc) lien(id int) {
 	if e.kids != nil {
 		*e.kids = append(*e.kids, id)
 	}
 	e.visite(id)
+}
+
+func (e *enc) nouveau(v reflect.Value) int {
+	id := nouveauNum()
+	inscrit(id, fige(v))
+	e.lien(id)
 	return id
 }
 
 func (e *enc) visite(id int) {
-	if n := noeuds[id]; n != nil && n.vu != e.gen {
+	if n := noeud(id); n != nil && n.vu != e.gen {
 		n.vu = e.gen
 		e.file = append(e.file, id)
 	}
 }
+
+func itoa(n int) string { return strconv.Itoa(n) }
 
 func (e *enc) valeur(v reflect.Value) {
 	if e.err != "" {
@@ -296,7 +527,7 @@ func (e *enc) valeur(v reflect.Value) {
 			e.ecris("s" + hex.EncodeToString([]byte(v.String())) + ";")
 		}
 	case reflect.Struct:
-		if e.muet > 0 && brut(v.Type()) {
+		if e.muet > 0 && sansNoeud(v.Type()) {
 			return
 		}
 		e.ecris("{")
@@ -305,7 +536,7 @@ func (e *enc) valeur(v reflect.Value) {
 		}
 		e.ecris("}")
 	case reflect.Array:
-		if e.muet > 0 && brut(v.Type()) {
+		if e.muet > 0 && sansNoeud(v.Type()) {
 			return
 		}
 		e.ecris("[")
@@ -318,22 +549,55 @@ func (e *enc) valeur(v reflect.Value) {
 			e.ecris("n;")
 			return
 		}
-		id := e.noeud(v)
-		e.ecris("p" + strconv.Itoa(id) + ";")
+		if id, ok := ids[cleDe(v)]; ok {
+			e.lien(id)
+			e.ecris("p" + itoa(id) + ";")
+			return
+		}
+		if t := v.Type().Elem(); t.Size() > 0 {
+			if id, off, ok := dedans(v.Pointer(), func(n *info, o uintptr) bool {
+				return cible(n, o, t).IsValid()
+			}); ok {
+				e.lien(id)
+				e.ecris("q" + itoa(id) + "," + strconv.FormatUint(uint64(off), 10) + ";")
+				return
+			}
+		}
+		e.ecris("p" + itoa(e.nouveau(v)) + ";")
 	case reflect.Slice:
 		if v.IsNil() {
 			e.ecris("n;")
 			return
 		}
-		id := e.noeud(v.Slice3(0, v.Cap(), v.Cap()))
-		e.ecris("l" + strconv.Itoa(id) + "," + strconv.Itoa(v.Len()) + "," + strconv.Itoa(v.Cap()) + ";")
+		l, c := v.Len(), v.Cap()
+		suf := "," + itoa(l) + "," + itoa(c) + ";"
+		plein := v.Slice3(0, c, c)
+		if id, ok := ids[cleDe(plein)]; ok {
+			e.lien(id)
+			e.ecris("l" + itoa(id) + suf)
+			return
+		}
+		if st := v.Type(); st.Elem().Size() > 0 && c > 0 {
+			if id, off, ok := dedans(v.Pointer(), func(n *info, o uintptr) bool {
+				return tranche(n, o, st, l, c).IsValid()
+			}); ok {
+				e.lien(id)
+				e.ecris("k" + itoa(id) + "," + strconv.FormatUint(uint64(off), 10) + suf)
+				return
+			}
+		}
+		e.ecris("l" + itoa(e.nouveau(plein)) + suf)
 	case reflect.Map:
 		if v.IsNil() {
 			e.ecris("n;")
 			return
 		}
-		id := e.noeud(v)
-		e.ecris("m" + strconv.Itoa(id) + ";")
+		if id, ok := ids[cleDe(v)]; ok {
+			e.lien(id)
+			e.ecris("m" + itoa(id) + ";")
+			return
+		}
+		e.ecris("m" + itoa(e.nouveau(v)) + ";")
 	case reflect.Interface:
 		if v.IsNil() {
 			e.ecris("n;")
@@ -363,33 +627,163 @@ func (e *enc) valeur(v reflect.Value) {
 	}
 }
 
-// Contenu d'un nœud. `avant` : instantané au dernier échange (nil s'il est nouveau pour l'autre
-// côté). Type sans pointeur : seule la plage d'octets modifiée part.
-func (e *enc) contenu(v reflect.Value, avant []byte) {
+// Contenu d'un nœud (pointé ou tableau sous-jacent ; une map passe par carte). `avant` :
+// instantané au dernier échange (nil s'il est nouveau pour l'autre côté). Type sans pointeur :
+// seule la plage d'octets modifiée part ; slice d'un autre type : seuls ses éléments modifiés.
+func (e *enc) contenu(n *info, avant []byte) {
+	v := n.v
+	if n.brut {
+		e.plage(n.mem, avant)
+		return
+	}
 	switch v.Kind() {
 	case reflect.Pointer:
-		if brut(v.Type().Elem()) {
-			e.plage(octets(v), avant)
-			return
-		}
 		e.valeur(v.Elem())
 	case reflect.Slice:
-		if brut(v.Type().Elem()) {
-			e.plage(octets(v), avant)
+		et := v.Type().Elem()
+		c, es := v.Cap(), int(et.Size())
+		seul := unNoeud(et)
+		if seul {
+			n.elements(c)
+		}
+		var change []int
+		delta := e.muet == 0 && es > 0 && avant != nil && len(avant) == c*es
+		if delta {
+			cur := n.mem
+			for i := 0; i < c && delta; i++ {
+				if !bytes.Equal(cur[i*es:(i+1)*es], avant[i*es:(i+1)*es]) {
+					change = append(change, i)
+					delta = 2*len(change) <= c
+				}
+			}
+		}
+		if !delta {
+			e.ecris("c" + itoa(c) + ":")
+			for i := 0; i < c; i++ {
+				e.element(n, v, i, seul)
+			}
 			return
 		}
-		e.ecris("c" + strconv.Itoa(v.Cap()) + ":")
-		for i := 0; i < v.Cap(); i++ {
-			e.valeur(v.Index(i))
+		e.ecris("C" + itoa(len(change)) + ":")
+		for _, i := range change {
+			e.ecris("i" + itoa(i) + ";")
+			e.element(n, v, i, seul)
 		}
-	case reflect.Map:
-		e.ecris("e" + strconv.Itoa(v.Len()) + ":")
-		it := v.MapRange()
-		for it.Next() {
-			e.valeur(it.Key())
-			e.valeur(it.Value())
+		if n.feuille {
+			return
+		}
+		// Éléments inchangés : leurs nœuds peuvent avoir changé, ils sont visités.
+		j := 0
+		for i := 0; i < c; i++ {
+			if j < len(change) && change[j] == i {
+				j++
+				continue
+			}
+			if seul && n.ekids[i] != -2 {
+				if k := n.ekids[i]; k >= 0 {
+					e.lien(k)
+				}
+				continue
+			}
+			e.muet++
+			e.element(n, v, i, seul)
+			e.muet--
 		}
 	}
+}
+
+func (e *enc) element(n *info, v reflect.Value, i int, seul bool) {
+	if !seul || e.kids == nil {
+		e.valeur(v.Index(i))
+		return
+	}
+	l := len(*e.kids)
+	e.valeur(v.Index(i))
+	if len(*e.kids) > l {
+		n.pose(i, (*e.kids)[len(*e.kids)-1])
+	} else {
+		n.pose(i, -1)
+	}
+}
+
+// Map : chaque entrée est encodée (ses nœuds visités), puis comparée à ce que l'autre côté en
+// sait ; seules les clés posées ou retirées partent. La map n'est jamais vidée chez l'autre : un
+// parcours du harnais en cours ne perd pas ses entrées.
+func (e *enc) carte(id int, n *info) {
+	v := n.v
+	kids := []int{}
+	e.kids = &kids
+	muet := e.muet
+	e.muet = 0
+	cur := make(map[string]string, v.Len())
+	var cles, vals []string
+	dup := false
+	it := v.MapRange()
+	for it.Next() && e.err == "" {
+		s := len(e.out)
+		e.valeur(it.Key())
+		ks := string(e.out[s:])
+		e.out = e.out[:s]
+		e.valeur(it.Value())
+		vs := string(e.out[s:])
+		e.out = e.out[:s]
+		if _, ok := cur[ks]; ok {
+			dup = true // clés NaN : pas de différentiel possible
+		}
+		cur[ks] = vs
+		cles, vals = append(cles, ks), append(vals, vs)
+	}
+	e.muet = muet
+	e.kids = nil
+	if e.releve || e.err != "" || (n.entrees != nil && !dup && egales(n.entrees, cur)) {
+		return
+	}
+	e.ecris("x" + itoa(id) + ":")
+	if n.entrees == nil || dup {
+		e.ecris("e" + itoa(len(cles)) + ":")
+		for i := range cles {
+			e.ecris(cles[i])
+			e.ecris(vals[i])
+		}
+	} else {
+		var poses []int
+		var retirees []string
+		for i, ks := range cles {
+			if old, ok := n.entrees[ks]; !ok || old != vals[i] {
+				poses = append(poses, i)
+			}
+		}
+		for ks := range n.entrees {
+			if _, ok := cur[ks]; !ok {
+				retirees = append(retirees, ks)
+			}
+		}
+		e.ecris("d" + itoa(len(poses)) + "," + itoa(len(retirees)) + ":")
+		for _, i := range poses {
+			e.ecris(cles[i])
+			e.ecris(vals[i])
+		}
+		for _, ks := range retirees {
+			e.ecris(ks)
+		}
+	}
+	if dup {
+		n.entrees = nil
+	} else {
+		n.entrees = cur
+	}
+}
+
+func egales(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if w, ok := b[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *enc) plage(cur, avant []byte) {
@@ -402,32 +796,33 @@ func (e *enc) plage(cur, avant []byte) {
 			hi--
 		}
 	}
-	e.ecris("R" + strconv.Itoa(lo) + "," + strconv.Itoa(hi) + ":" + hex.EncodeToString(cur[lo:hi]) + ";")
+	e.ecris("R" + itoa(lo) + "," + itoa(hi) + ":" + hex.EncodeToString(cur[lo:hi]) + ";")
 }
 
 // File des nœuds visités : les nœuds modifiés depuis le dernier échange partent (`x<n>:…`), les
 // autres sont seulement parcourus (leurs enfants peuvent avoir changé). Ordre de découverte : un
-// nœud nouveau pour l'autre côté y est toujours nommé avant son contenu.
+// nœud nouveau pour l'autre côté y est toujours nommé avant son contenu, et une région avant
+// tout pointeur intérieur qui la vise.
 func (e *enc) vide() {
 	for i := 0; i < len(e.file) && e.err == ""; i++ {
 		id := e.file[i]
 		n := noeuds[id]
-		v := n.v
-		cur := octets(v)
-		inchange := cur != nil && n.snap != nil && bytes.Equal(n.snap, cur)
-		if !e.releve && !inchange {
-			e.ecris("x" + strconv.Itoa(id) + ":")
-			kids := []int{}
-			e.kids = &kids
-			e.contenu(v, n.snap)
-			e.kids = nil
-			instantane(n)
-			if cur != nil {
-				n.kids = kids
-			}
+		if n.carte {
+			e.carte(id, n)
 			continue
 		}
-		if v.Kind() != reflect.Map && brut(v.Type().Elem()) {
+		inchange := n.snap != nil && bytes.Equal(n.snap, n.mem)
+		if !e.releve && !inchange {
+			e.ecris("x" + itoa(id) + ":")
+			kids := []int{}
+			e.kids = &kids
+			e.contenu(n, n.snap)
+			e.kids = nil
+			instantane(n)
+			n.kids = kids
+			continue
+		}
+		if n.feuille {
 			continue
 		}
 		if inchange && n.kids != nil {
@@ -436,10 +831,18 @@ func (e *enc) vide() {
 			}
 			continue
 		}
+		if inchange && n.ekids != nil && n.inconnus == 0 {
+			for _, k := range n.ekids {
+				if k >= 0 {
+					e.visite(k)
+				}
+			}
+			continue
+		}
 		kids := []int{}
 		e.kids = &kids
 		e.muet++
-		e.contenu(v, n.snap)
+		e.contenu(n, nil)
 		e.muet--
 		e.kids = nil
 		if inchange {
@@ -447,6 +850,8 @@ func (e *enc) vide() {
 		}
 	}
 }
+
+func (e *enc) texte() string { return string(e.out) }
 
 // ───────────────────────────── Décodage ─────────────────────────────
 
@@ -493,9 +898,36 @@ func (d *dec) entier(s string) int {
 	return n
 }
 
-// Nœud `id` du type `t` : le connu, ou un nouveau, enregistré sous ce numéro.
+// Entiers séparés par des virgules, exactement `n`.
+func (d *dec) entiers(s string, n int) []int {
+	parts := strings.Split(s, ",")
+	if len(parts) != n {
+		d.echec("liste d'entiers")
+		return make([]int, n)
+	}
+	out := make([]int, n)
+	for i, p := range parts {
+		out[i] = d.entier(p)
+	}
+	return out
+}
+
+// Nœud CONNU `id`.
+func (d *dec) connu(id int) *info {
+	n := noeud(id)
+	if n == nil {
+		d.echec("nœud inconnu")
+		return nil
+	}
+	d.touches = append(d.touches, id)
+	return n
+}
+
+// Nœud `id` du type `t` : le connu, ou un nouveau, enregistré sous ce numéro. Un nœud nouveau
+// porte un numéro de l'AUTRE côté (parité, hors des numéros réservés) : sinon il prendrait la
+// place d'un nœud que ce côté créera.
 func (d *dec) noeud(id int, t reflect.Type, cree func() reflect.Value) (reflect.Value, bool) {
-	if n, ok := noeuds[id]; ok {
+	if n := noeud(id); n != nil {
 		if n.v.Type() != t {
 			d.echec("nœud de type inattendu")
 			return n.v, false
@@ -503,9 +935,14 @@ func (d *dec) noeud(id int, t reflect.Type, cree func() reflect.Value) (reflect.
 		d.touches = append(d.touches, id)
 		return n.v, true
 	}
+	// Numéros attribués en suite : un saut plus grand que le message ne vient pas d'un vrai
+	// nœud (borne la table).
+	if id <= 1000 || id%2 == suite%2 || id > max(len(noeuds), 1002)+2*len(d.s)+2 {
+		d.echec("numéro de nœud invalide")
+		return reflect.Value{}, false
+	}
 	v := cree()
-	noeuds[id] = &info{v: v}
-	ids[cleDe(v)] = id
+	inscrit(id, v)
 	d.touches = append(d.touches, id)
 	return v, true
 }
@@ -588,13 +1025,27 @@ func (d *dec) valeur(v reflect.Value) {
 		if ok && d.err == "" {
 			v.Set(n)
 		}
-	case c == 'l' && k == reflect.Slice:
-		parts := strings.Split(corps, ",")
-		if len(parts) != 3 {
-			d.echec("slice")
+	case c == 'q' && k == reflect.Pointer:
+		// Pointeur INTÉRIEUR : l'objet du type pointé, à ce décalage dans une région connue.
+		x := d.entiers(corps, 2)
+		n := d.connu(x[0])
+		if d.err != "" {
 			return
 		}
-		id, l, capa := d.entier(parts[0]), d.entier(parts[1]), d.entier(parts[2])
+		t := v.Type()
+		o := cible(n, uintptr(x[1]), t.Elem())
+		var p reflect.Value
+		if o.IsValid() {
+			p = conv(reflect.NewAt(t.Elem(), unsafe.Pointer(o.UnsafeAddr())), t)
+		}
+		if !p.IsValid() {
+			d.echec("pointeur intérieur invalide")
+			return
+		}
+		v.Set(p)
+	case c == 'l' && k == reflect.Slice:
+		x := d.entiers(corps, 3)
+		id, l, capa := x[0], x[1], x[2]
 		if d.err != "" || l > capa || capa > 1<<31 {
 			d.echec("slice")
 			return
@@ -602,7 +1053,7 @@ func (d *dec) valeur(v reflect.Value) {
 		t := v.Type()
 		// Tableau NOUVEAU : son contenu entier suit dans ce message — une capacité plus grande
 		// que le message ne vient pas d'un vrai tableau (borne la mémoire allouée ici).
-		if _, connu := noeuds[id]; !connu && t.Elem().Size() > 0 && capa > len(d.s) {
+		if noeud(id) == nil && t.Elem().Size() > 0 && capa > len(d.s) {
 			d.echec("slice démesurée")
 			return
 		}
@@ -612,6 +1063,19 @@ func (d *dec) valeur(v reflect.Value) {
 			return
 		}
 		v.Set(n.Slice(0, l))
+	case c == 'k' && k == reflect.Slice:
+		// Slice INTÉRIEURE (`q[1:]`, `t[:2:2]`, tableau d'un champ) d'une région connue.
+		x := d.entiers(corps, 4)
+		n := d.connu(x[0])
+		if d.err != "" {
+			return
+		}
+		s := tranche(n, uintptr(x[1]), v.Type(), x[2], x[3])
+		if !s.IsValid() {
+			d.echec("slice intérieure invalide")
+			return
+		}
+		v.Set(s)
 	case c == 'm' && k == reflect.Map:
 		t := v.Type()
 		n, ok := d.noeud(d.entier(corps), t, func() reflect.Value { return reflect.MakeMap(t) })
@@ -649,12 +1113,8 @@ func (d *dec) plage(mem []byte) {
 		d.echec("plage attendue")
 		return
 	}
-	parts := strings.Split(corps, ",")
-	if len(parts) != 2 {
-		d.echec("plage")
-		return
-	}
-	lo, hi := d.entier(parts[0]), d.entier(parts[1])
+	x := d.entiers(corps, 2)
+	lo, hi := x[0], x[1]
 	j := strings.IndexByte(d.s[d.i:], ';')
 	if d.err != "" || j < 0 || lo > hi || hi > len(mem) || 2*(hi-lo) != j {
 		d.echec("plage invalide")
@@ -666,44 +1126,163 @@ func (d *dec) plage(mem []byte) {
 	d.i += j + 1
 }
 
-func (d *dec) contenu(v reflect.Value) {
+func (d *dec) contenu(n *info) {
+	v := n.v
+	if n.brut {
+		d.plage(n.mem)
+		return
+	}
 	switch v.Kind() {
 	case reflect.Pointer:
-		if brut(v.Type().Elem()) {
-			d.plage(octets(v))
-			return
-		}
 		d.valeur(v.Elem())
 	case reflect.Slice:
-		if brut(v.Type().Elem()) {
-			d.plage(octets(v))
-			return
+		seul := unNoeud(v.Type().Elem())
+		if seul {
+			n.elements(v.Cap())
 		}
 		c, corps := d.jeton()
-		if c != 'c' || d.entier(corps) != v.Cap() {
+		switch c {
+		case 'c':
+			if d.entier(corps) != v.Cap() {
+				d.echec("contenu de slice")
+				return
+			}
+			for i := 0; i < v.Cap() && d.err == ""; i++ {
+				d.element(n, v, i, seul)
+			}
+		case 'C':
+			k := d.entier(corps)
+			if k > v.Cap() {
+				d.echec("contenu de slice")
+				return
+			}
+			for j := 0; j < k && d.err == ""; j++ {
+				c2, corps2 := d.jeton()
+				i := d.entier(corps2)
+				if c2 != 'i' || d.err != "" || i >= v.Cap() {
+					d.echec("élément de slice")
+					return
+				}
+				d.element(n, v, i, seul)
+			}
+		default:
 			d.echec("contenu de slice")
-			return
-		}
-		for i := 0; i < v.Cap() && d.err == ""; i++ {
-			d.valeur(v.Index(i))
 		}
 	case reflect.Map:
-		c, corps := d.jeton()
+		d.carte(n)
+	}
+}
+
+// Élément reçu ; d'une slice de nœuds, son numéro est noté (le nœud que son jeton a nommé).
+func (d *dec) element(n *info, v reflect.Value, i int, seul bool) {
+	l := len(d.touches)
+	d.valeur(v.Index(i))
+	if seul && d.err == "" {
+		if len(d.touches) > l {
+			n.pose(i, d.touches[len(d.touches)-1])
+		} else {
+			n.pose(i, -1)
+		}
+	}
+}
+
+// Clé ou valeur décodée dans une valeur neuve, avec son texte (instantané de la map).
+func (d *dec) lu(t reflect.Type) (reflect.Value, string) {
+	x := reflect.New(t).Elem()
+	s := d.i
+	d.valeur(x)
+	if d.err != "" {
+		return x, ""
+	}
+	return x, d.s[s:d.i]
+}
+
+// Clé relue depuis son texte d'instantané (retrait d'une clé disparue).
+func relue(ks string, t reflect.Type) (reflect.Value, bool) {
+	sd := &dec{s: ks}
+	x := reflect.New(t).Elem()
+	sd.valeur(x)
+	return x, sd.err == "" && sd.i == len(ks)
+}
+
+func (d *dec) carte(n *info) {
+	v := n.v
+	kt, et := v.Type().Key(), v.Type().Elem()
+	c, corps := d.jeton()
+	switch c {
+	case 'e':
 		l := d.entier(corps)
-		if c != 'e' || d.err != "" || l > len(d.s) {
+		if d.err != "" || l > len(d.s) {
 			d.echec("contenu de map")
 			return
 		}
-		v.Clear()
+		neuf := make(map[string]string, l)
+		type paire struct {
+			k, e   reflect.Value
+			ks, vs string
+		}
+		ps := make([]paire, 0, l)
+		dup := false
 		for i := 0; i < l && d.err == ""; i++ {
-			kv := reflect.New(v.Type().Key()).Elem()
-			ev := reflect.New(v.Type().Elem()).Elem()
-			d.valeur(kv)
-			d.valeur(ev)
-			if d.err == "" {
-				v.SetMapIndex(kv, ev)
+			kv, ks := d.lu(kt)
+			ev, vs := d.lu(et)
+			if _, ok := neuf[ks]; ok {
+				dup = true
+			}
+			neuf[ks] = vs
+			ps = append(ps, paire{kv, ev, ks, vs})
+		}
+		if d.err != "" {
+			return
+		}
+		// Clés disparues retirées une à une : la map n'est pas vidée (un parcours du harnais en
+		// cours sauterait des entrées).
+		if n.entrees != nil && !dup {
+			for ks := range n.entrees {
+				if _, ok := neuf[ks]; !ok {
+					if kv, ok := relue(ks, kt); ok {
+						v.SetMapIndex(kv, reflect.Value{})
+					}
+				}
+			}
+		} else if v.Len() > 0 {
+			v.Clear()
+		}
+		for _, p := range ps {
+			if n.entrees == nil || dup || n.entrees[p.ks] != p.vs {
+				v.SetMapIndex(p.k, p.e)
 			}
 		}
+		if dup {
+			n.entrees = nil
+		} else {
+			n.entrees = neuf
+		}
+	case 'd':
+		x := d.entiers(corps, 2)
+		if d.err != "" || x[0] > len(d.s) || x[1] > len(d.s) {
+			d.echec("différentiel de map")
+			return
+		}
+		for i := 0; i < x[0] && d.err == ""; i++ {
+			kv, ks := d.lu(kt)
+			ev, vs := d.lu(et)
+			if d.err == "" {
+				v.SetMapIndex(kv, ev)
+				if n.entrees != nil {
+					n.entrees[ks] = vs
+				}
+			}
+		}
+		for i := 0; i < x[1] && d.err == ""; i++ {
+			kv, ks := d.lu(kt)
+			if d.err == "" {
+				v.SetMapIndex(kv, reflect.Value{})
+				delete(n.entrees, ks)
+			}
+		}
+	default:
+		d.echec("contenu de map")
 	}
 }
 
@@ -716,12 +1295,12 @@ func (d *dec) majs() {
 			return
 		}
 		id := d.entier(corps)
-		n, ok := noeuds[id]
-		if !ok || d.err != "" {
+		n := noeud(id)
+		if n == nil || d.err != "" {
 			d.echec("nœud inconnu")
 			return
 		}
-		d.contenu(n.v)
+		d.contenu(n)
 		instantane(n)
 		n.kids = nil
 		d.touches = append(d.touches, id)
@@ -813,7 +1392,7 @@ func repond(id, etat, corps string) {
 }
 
 func Sert() {
-	suite = 0
+	suite = 1000
 	lecteur := bufio.NewReaderSize(os.Stdin, 1<<16)
 	for {
 		ligne, err := lecteur.ReadString('\n')
@@ -855,7 +1434,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 		if e.err != "" {
 			return refus(e.err)
 		}
-		return "ok", marques.String() + "|" + e.b.String()
+		return "ok", marques.String() + "|" + e.texte()
 	}
 	b, err := hex.DecodeString(cleHex)
 	ent, ok := entrees[string(b)]
@@ -908,7 +1487,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	if e.err != "" {
 		return refus(e.err)
 	}
-	return "ok", e.b.String()
+	return "ok", e.texte()
 }
 
 // ───────────────────────────── Noteur ─────────────────────────────
@@ -982,7 +1561,7 @@ func Appel(cle string, args []any, res []any) {
 	if e.err != "" {
 		panic("valeur non transmissible au code soumis : " + e.err)
 	}
-	rep := envoie("c", cle, e.b.String())
+	rep := envoie("c", cle, e.texte())
 	d := &dec{s: rep}
 	d.lesVars()
 	for _, a := range args {

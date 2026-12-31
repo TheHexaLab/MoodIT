@@ -388,9 +388,10 @@ public class DockerEvaluator {
     }
 
     /**
-     * {@code startCode} : code de départ de la question. Le superviseur y lit l'API que le harnais
-     * appelle (#116), et le compilateur résout ensuite ces appels sur le code soumis ; vide ou
-     * absent, il la lit dans le code soumis, comme avant.
+     * {@code startCode} : code de départ de la question. En Rust, le superviseur y lit l'API que
+     * le harnais appelle (#116), et le compilateur résout ensuite ces appels sur le code soumis ;
+     * vide ou absent, il la lit dans le code soumis. Les autres compilés lisent l'API du code
+     * soumis (javap, réflexion, libclang, go/types).
      */
     public List<TestResult> evaluate(String language, String code, List<TestCaseInput> cases,
             Integer timeoutMs, long maxWallMs, String startCode) {
