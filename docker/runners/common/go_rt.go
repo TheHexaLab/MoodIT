@@ -186,8 +186,14 @@ func inscrit(id int, v reflect.Value) *info {
 	}
 	noeuds[id] = n
 	ids[cleDe(v)] = id
-	if !typesNoeuds[v.Type()] {
-		typesNoeuds[v.Type()] = true
+	nouveau := !typesNoeuds[v.Type()]
+	typesNoeuds[v.Type()] = true
+	if v.Kind() == reflect.Pointer || v.Kind() == reflect.Slice {
+		if releveInterieurs(v.Type().Elem()) {
+			nouveau = true
+		}
+	}
+	if nouveau {
 		clear(atteintConnu) // un nouveau type de nœud peut rendre atteignable ce qui ne l'était pas
 	}
 	switch v.Kind() {
@@ -1768,8 +1774,28 @@ func Autres(ptrs ...any) {
 // 200 000 entrées coûtait 0,3 s par appel sans qu'aucun nœud `[]int` n'existe).
 var (
 	typesNoeuds = map[reflect.Type]bool{}
-	atteintConnu = map[reflect.Type]bool{}
+	// Types des sous-objets d'une région (pointé ou élément, puis champs et éléments de
+	// tableau, sans traverser de pointeur) : un `*int` vers `&c.Solde` ou un `[]int` qui
+	// partage le tableau d'une `Pile` vise l'INTÉRIEUR d'un nœud — il atteint ce nœud.
+	typesInterieurs = map[reflect.Type]bool{}
+	atteintConnu    = map[reflect.Type]bool{}
 )
+
+func releveInterieurs(t reflect.Type) bool {
+	if typesInterieurs[t] {
+		return false
+	}
+	typesInterieurs[t] = true
+	switch t.Kind() {
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			releveInterieurs(t.Field(i).Type)
+		}
+	case reflect.Array:
+		releveInterieurs(t.Elem())
+	}
+	return true
+}
 
 func atteint(t reflect.Type) bool {
 	if b, ok := atteintConnu[t]; ok {
@@ -1792,7 +1818,9 @@ func atteintDe(t reflect.Type, cours map[reflect.Type]bool) bool {
 	switch t.Kind() {
 	case reflect.Interface:
 		return true // type dynamique inconnu : vu à la valeur
-	case reflect.Pointer, reflect.Slice, reflect.Array:
+	case reflect.Pointer, reflect.Slice:
+		return typesInterieurs[t.Elem()] || atteintDe(t.Elem(), cours)
+	case reflect.Array:
 		return atteintDe(t.Elem(), cours)
 	case reflect.Map:
 		return atteintDe(t.Key(), cours) || atteintDe(t.Elem(), cours)

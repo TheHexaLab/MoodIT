@@ -10,6 +10,7 @@ références de type en sortent, jamais du texte du code soumis.
 Usage : cpp_api.py --api <fichier> c|cpp ; cpp_api.py --discover <noteur.cpp>"""
 import glob
 import json
+import re
 import sys
 
 import clang.cindex as ci
@@ -35,6 +36,37 @@ MAX_DEPTH = 16
 # Profondeur maximale de l'arbre du harnais parcouru par --discover (expressions imbriquées).
 MAX_WALK_DEPTH = 400
 RECORDS = (K.CLASS_DECL, K.STRUCT_DECL, K.CLASS_TEMPLATE, K.UNION_DECL)
+
+
+_PRETTY = []
+
+
+def pretty(cursor):
+    """Déclaration affichée par clang (clang_getCursorPrettyPrinted, absente des liaisons
+    Python de l'image) ; None si l'API manque."""
+    import ctypes
+    lib = ci.conf.lib
+    if not _PRETTY:
+        try:
+            lib.clang_getCursorPrintingPolicy.argtypes = [ci.Cursor]
+            lib.clang_getCursorPrintingPolicy.restype = ctypes.c_void_p
+            lib.clang_PrintingPolicy_setProperty.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint]
+            lib.clang_getCursorPrettyPrinted.argtypes = [ci.Cursor, ctypes.c_void_p]
+            lib.clang_getCursorPrettyPrinted.restype = ci._CXString
+            lib.clang_PrintingPolicy_dispose.argtypes = [ctypes.c_void_p]
+            _PRETTY.append(True)
+        except AttributeError:
+            _PRETTY.append(False)
+    if not _PRETTY[0]:
+        return None
+    policy = lib.clang_getCursorPrintingPolicy(cursor)
+    try:
+        # IncludeTagDefinition (3) : 0 ; TerseOutput (17) : sans corps ; FullyQualifiedName (25).
+        for prop, value in ((3, 0), (17, 1), (25, 1)):
+            lib.clang_PrintingPolicy_setProperty(policy, prop, value)
+        return ci._CXString.from_result(lib.clang_getCursorPrettyPrinted(cursor, policy))
+    finally:
+        lib.clang_PrintingPolicy_dispose(policy)
 
 
 def merge_builtin_words(toks):
@@ -149,25 +181,31 @@ class Inv:
         args = []
         n = t.get_num_template_arguments()
         if decl.kind == K.CLASS_TEMPLATE:
-            return self.ref_dependent(spelling, tparams)
+            # Tête par son USR (clang l'écrit sans qualificatif, `Boite<T>` pour `a::Boite`
+            # comme pour `::Boite`) ; les arguments, eux, sont écrits qualifiés.
+            return self.ref_dependent(spelling, tparams, head=self.usr(decl))
         if n > 0:
+            special = ci.conf.lib.clang_getSpecializedCursorTemplate(decl)
             for i in range(n):
                 at = t.get_template_argument_type(i)
                 if at.kind == T.INVALID:
                     # Argument VALEUR (`Pile<int, 4>`) : relu sur l'écriture du type.
-                    return self.ref_dependent(spelling, tparams)
+                    head = self.usr(special) if special and not special.kind.is_invalid() else None
+                    return self.ref_dependent(spelling, tparams, head=head)
                 a = self.ref(at, tparams, depth + 1)
                 if a is None:
                     return None
                 args.append(a)
-            special = ci.conf.lib.clang_getSpecializedCursorTemplate(decl)
             if special and not special.kind.is_invalid():
                 tmpl = special
         return ["t", self.usr(tmpl), args]
 
-    def ref_dependent(self, spelling, tparams):
+    def ref_dependent(self, spelling, tparams, head=None, lexical=False):
         """Type DÉPENDANT d'un template (`Pile<T, N>` dans Pile) : relu sur son écriture, nom par
-        nom parmi les types de l'inventaire et les paramètres du template."""
+        nom parmi les types de l'inventaire et les paramètres du template. clang écrit les
+        ARGUMENTS qualifiés (`Paire<q::N, …>`, `N` pour `::N`) : recherche exacte ; seule la tête
+        est nue — `head` (USR connu) ou, à défaut, recherche par portée. `lexical` : texte écrit
+        par l'étudiant (défaut de template), recherche par portée pour chaque nom."""
         toks, i = [], 0
         while i < len(spelling):
             ch = spelling[i]
@@ -221,7 +259,12 @@ class Inv:
                 return name
             if name in ("std::string", "string"):
                 return "string"
-            usr = lookup(name)
+            if depth == 0 and head is not None:
+                usr = head
+            elif depth == 0 or lexical:
+                usr = lookup(name)
+            else:
+                usr = names.get(name[2:] if name.startswith("::") else name)
             if usr is None:
                 raise ValueError
             args = []
@@ -302,8 +345,9 @@ class Inv:
                 sum(t.count(">") for t in after) > sum(t.count("<") for t in after):
             after = after[:-1] + [">"]
         # Espaces GARDÉS (`unsigned int`, `long long` : mots recollés par ref_dependent).
-        rest = " ".join(after).replace(" :: ", "::").replace("std::basic_string < char >", "std::string")
-        return self.ref_dependent(rest, list(previous)) if rest else None
+        rest = re.sub(r"\s*::\s*", "::", " ".join(after)).replace(
+            "std::basic_string < char >", "std::string")
+        return self.ref_dependent(rest, list(previous), lexical=True) if rest else None
 
     def tparams_of(self, c):
         out = []
@@ -549,6 +593,100 @@ def discover(path, gcc_dir=None):
             for i in range(c.get_num_template_arguments()):
                 note_type(c.get_template_argument_type(i), depth + 1)
 
+    def method_template_args(f):
+        """Arguments d'une spécialisation de MÉTHODE template, que libclang ne rend pas
+        (`get_num_template_arguments` vaut -1 hors fonction libre) : ceux de type DÉDUITS en
+        appariant les paramètres du template à ceux de la spécialisation (objets Type de
+        clang) ; ceux qui ne se déduisent pas (valeur, type de retour seul) lus dans l'en-tête
+        que clang affiche, une valeur ou un type de base seulement. None : rien de lisible ou
+        un argument manquant — le noteur n'a alors pas de spécialisation et l'appel part en
+        relecture (édition des liens)."""
+        tmpl = ci.conf.lib.clang_getSpecializedCursorTemplate(f)
+        if tmpl is None or tmpl.kind != K.FUNCTION_TEMPLATE:
+            return None
+        kinds = [ch.kind for ch in tmpl.get_children()
+                 if ch.kind in (K.TEMPLATE_TYPE_PARAMETER, K.TEMPLATE_NON_TYPE_PARAMETER,
+                                K.TEMPLATE_TEMPLATE_PARAMETER)]
+        if not kinds or K.TEMPLATE_TEMPLATE_PARAMETER in kinds:
+            return None
+        bound = {}
+
+        def unify(tt, st, depth=0):
+            if depth > MAX_DEPTH:
+                return
+            tt, st = tt.get_canonical(), st.get_canonical()
+            m = re.fullmatch(r"(const )?type-parameter-0-(\d+)", tt.spelling)
+            if m:
+                sp = st.spelling
+                if m.group(1):
+                    if not sp.startswith("const "):
+                        return
+                    sp = sp[6:]
+                bound.setdefault(int(m.group(2)), sp)
+                return
+            if tt.kind == st.kind and tt.kind in (T.POINTER, T.LVALUEREFERENCE, T.RVALUEREFERENCE):
+                unify(tt.get_pointee(), st.get_pointee(), depth + 1)
+                return
+            nt = tt.get_num_template_arguments()
+            if nt > 0 and nt == st.get_num_template_arguments():
+                for i in range(nt):
+                    a, b = tt.get_template_argument_type(i), st.get_template_argument_type(i)
+                    if a.kind != T.INVALID and b.kind != T.INVALID:
+                        unify(a, b, depth + 1)
+        tps = [ch.type for ch in tmpl.get_children() if ch.kind == K.PARM_DECL]
+        sps = list(f.type.argument_types())
+        if len(tps) == len(sps):
+            for a, b in zip(tps, sps):
+                unify(a, b)
+        unify(tmpl.result_type, f.result_type)
+        shown = None
+        out = []
+        for i, kind in enumerate(kinds):
+            if kind == K.TEMPLATE_TYPE_PARAMETER and i in bound:
+                out.append(bound[i])
+                continue
+            if shown is None:
+                shown = shown_template_args(f)
+                if shown is None or len(shown) != len(kinds):
+                    return None
+            text = shown[i]
+            if kind == K.TEMPLATE_NON_TYPE_PARAMETER:
+                v = re.fullmatch(r"(-?\d+)[uUlL]*|(true|false)|('(?:[^'\\]|\\.[0-7]*)')", text)
+                if not v:
+                    return None
+                out.append(v.group(1) or v.group(2) or v.group(3))
+            elif text in BUILTIN_NAMES:
+                out.append(text)
+            else:
+                return None
+        return out
+
+    def shown_template_args(f):
+        """Arguments de la spécialisation tels que clang affiche sa déclaration (`template<>
+        long r<long, 4000000000U>() const`), découpés au premier niveau. None si illisible."""
+        text = pretty(f)
+        if text is None:
+            return None
+        m = re.search(r"(?:^|[\s*&:])" + re.escape(f.spelling) + "<", text)
+        if not m:
+            return None
+        i, depth, cur, parts = m.end(), 1, "", []
+        while i < len(text) and depth:
+            ch = text[i]
+            if ch in "<({[":
+                depth += 1
+            elif ch in ">)}]":
+                depth -= 1
+            if depth == 1 and ch == ",":
+                parts.append(cur.strip()); cur = ""
+            elif depth:
+                cur += ch
+            i += 1
+        if depth:
+            return None
+        parts.append(cur.strip())
+        return parts
+
     def walk(c, depth=0):
         if depth > MAX_WALK_DEPTH:
             return
@@ -565,7 +703,15 @@ def discover(path, gcc_dir=None):
             if ch.kind == K.CALL_EXPR and ch.referenced is not None:
                 f = ch.referenced
                 n = f.get_num_template_arguments()
-                if n > 0 and f.kind == K.FUNCTION_DECL:
+                a = method_template_args(f) if f.kind == K.CXX_METHOD else None
+                if a is not None:
+                    # Méthode template (`l.g<int>(3)`, `L::f(2.5)`) : qualifiée par sa classe.
+                    q, cur = [f.spelling], f.semantic_parent
+                    while cur is not None and cur.kind in (K.NAMESPACE,) + RECORDS:
+                        q.insert(0, cur.spelling)
+                        cur = cur.semantic_parent
+                    funcs.append(["::".join(q), len(a), a])
+                elif n > 0 and f.kind == K.FUNCTION_DECL:
                     q, cur = [f.spelling], f.semantic_parent
                     while cur is not None and cur.kind == K.NAMESPACE:
                         q.insert(0, cur.spelling)

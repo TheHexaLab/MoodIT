@@ -2977,40 +2977,52 @@ def java_transportable(t, tvars, known, students=frozenset(), returning=False):
     return None
 
 
-def java_bridge_slots(src, entries, by_binary, seen=None):
+def java_bridge_slots(src, entries, by_binary, memo=None):
     """(nom, arité) des méthodes qu'un pont à paramètres effacés peut redéfinir dans `src` :
-    celles d'un ANCÊTRE du code soumis dont un paramètre est une variable de type, et celles
+    celles d'un ANCÊTRE du code soumis dont un paramètre est une variable de type (ni static
+    ni private : une méthode privée n'est pas redéfinie, javac n'y met aucun pont), et celles
     des interfaces génériques connues du JDK (`compareTo`, `compare`). None : un supertype
     générique INCONNU du JDK (`Function<A, B>`, `AbstractList<E>`) — tout peut être ponté,
-    règle large. FONCTION PURE (testée)."""
-    seen = set() if seen is None else seen
-    if src in seen:
-        return set()
-    seen.add(src)
+    règle large. FONCTION PURE (testée).
+
+    `memo` (partagé entre les classes d'une même API) : chaque bloc javap est lu UNE fois, et
+    l'union d'un ancêtre calculée une fois — linéaire en la taille de l'API ; sans lui, une
+    longue chaîne d'héritage relisait tous ses ancêtres pour chaque classe (quadratique, avant
+    même les bornes de la hiérarchie)."""
+    memo = {"own": {}, "all": {}} if memo is None else memo
+    if src in memo["all"]:
+        return memo["all"][src]
+    memo["all"][src] = set()            # cycle (impossible en Java valide) : rien de plus
     header, _block = entries[src]
     out = set()
     for clause in ([header["extends"]] if header["extends"] else []) + list(header["implements"]):
         base = java_type_base(clause)
         if base in by_binary:
             parent = by_binary[base]
-            p_header, p_block = entries[parent]
-            tvars = java_type_vars(p_header["tparams"])
-            for line in p_block.splitlines()[1:]:
-                member = java_member(line)
-                if member is None or "static" in member["mods"]:
-                    continue
-                own = dict(tvars)
-                own.update(java_type_vars(member["tparams"]))
-                if any(p.rstrip("[]. ") in own for p in member["params"]):
-                    out.add((member["name"], len(member["params"])))
-            above = java_bridge_slots(parent, entries, by_binary, seen)
+            if parent not in memo["own"]:
+                p_header, p_block = entries[parent]
+                tvars = java_type_vars(p_header["tparams"])
+                own_slots = set()
+                for line in p_block.splitlines()[1:]:
+                    member = java_member(line)
+                    if member is None or "static" in member["mods"] or "private" in member["mods"]:
+                        continue
+                    own = dict(tvars)
+                    own.update(java_type_vars(member["tparams"]))
+                    if any(p.rstrip("[]. ") in own for p in member["params"]):
+                        own_slots.add((member["name"], len(member["params"])))
+                memo["own"][parent] = own_slots
+            above = java_bridge_slots(parent, entries, by_binary, memo)
             if above is None:
+                memo["all"][src] = None
                 return None
-            out |= above
+            out |= memo["own"][parent] | above
         elif "<" in clause and base != "java.lang.Enum":
             if base not in JAVA_KEPT_INTERFACES:
+                memo["all"][src] = None
                 return None
             out |= {(name, n) for _ret, name, n in JAVA_KEPT_INTERFACES[base]}
+    memo["all"][src] = out
     return out
 
 
@@ -3140,6 +3152,7 @@ def java_api_model(javap, klass, harness):
             tvars = java_type_vars(found)
             general |= {java_erasure(n, tvars) for n in tvars}
     apis, own_statics, privates, headers, defaults_of = {}, {}, {}, {}, {}
+    bridge_memo = {"own": {}, "all": {}}
     for src, (header, block) in entries.items():
         headers[src] = header
         tvars = java_type_vars(header["tparams"])
@@ -3182,7 +3195,7 @@ def java_api_model(javap, klass, harness):
         # `implements Cloneable`, dans un record, une enum, sous une mère non générique ou à côté
         # du `compareTo` de `Comparable<P>` : écartée à tort, le harnais `f("x")` ne compilait
         # plus. Le pont de retour covariant reste écarté partout (`clone()`).
-        slots = java_bridge_slots(src, entries, by_binary)
+        slots = java_bridge_slots(src, entries, by_binary, bridge_memo)
         apis[src] = (ctors, java_drop_bridges(instance, general,
                                               erased=True if slots is None else slots))
         own_statics[src] = dedupe_signatures(statics)
@@ -4832,31 +4845,50 @@ def go_synced_vars(model, harness_code):
             if not v["const"] and harness_mentions(harness_code, v["name"])]
 
 
+# Types de la bibliothèque sans fermeture, canal, pointeur brut ni interface atteignable : une
+# variable non synchronisée de ce type n'impose pas de contre-vérification.
+GO_SAFE_LIBRARY_TYPES = frozenset((
+    ("strings", "Builder"), ("bytes", "Buffer"), ("sync", "Mutex"), ("sync", "RWMutex"),
+    ("time", "Duration"), ("math/big", "Int"), ("math/big", "Rat")))
+
+
 def go_unsynced_opaque(model, synced):
     """Une variable du paquet que le harnais NE nomme pas peut-elle garder un objet du harnais
     hors de portée du parcours du serveur (moodit_rt.Autres) ? Fermeture (`[]func()`), canal,
     `unsafe.Pointer`, ou interface (`any`, `interface{…}`, interface du code soumis : elle peut
     contenir une fermeture). Si oui, une réussite est contre-vérifiée par le chemin direct :
     `obs = append(obs, func() { c.Solde -= 10 })` ne fait pas réussir à tort un harnais qui
-    vérifie l'absence d'effet. Types de la bibliothèque (`sync.Map`…) et `error` : non suivis
-    (limite documentée). FONCTION PURE (testée)."""
+    vérifie l'absence d'effet. Un type de la bibliothèque est opaque sauf s'il est connu sûr
+    (GO_SAFE_LIBRARY_TYPES) : `unsafe.Pointer`, `fmt.Stringer`… `error` : non suivie (limite
+    documentée). FONCTION PURE (testée)."""
     types = {t["name"]: t for t in model.types}
-    seen = set()
+    safe = {go_alias(path) + "." + name for path, name in GO_SAFE_LIBRARY_TYPES}
 
-    def opaque(text, depth=0):
+    def opaque(text, interfaces, seen, depth=0):
         if depth > 32:
             return True
         for word in re.findall(r"[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)?", text or ""):
-            if word in ("func", "chan", "interface", "any", "unsafe.Pointer"):
+            if word in ("func", "chan", "unsafe.Pointer") or (
+                    interfaces and word in ("interface", "any")):
+                return True
+            # Type de la BIBLIOTHÈQUE (go_api l'écrit `moodit_p_<paquet>.<Nom>`) : opaque sauf
+            # s'il est connu sûr — `unsafe.Pointer`, `fmt.Stringer`, `io.Writer` peuvent garder
+            # une fermeture ou un objet que le parcours ne suit pas.
+            if word.startswith("moodit_p_") and word not in safe:
                 return True
             t = types.get(word)
             if t is not None and word not in seen:
                 seen.add(word)
-                if t["kind"] == "interface" or opaque(t["underlying"], depth + 1):
+                if (interfaces and t["kind"] == "interface") or opaque(
+                        t["underlying"], interfaces, seen, depth + 1):
                     return True
         return False
-    return any(opaque(v["type"]) for v in model.values
-               if not v["const"] and v["name"] != "_" and v["name"] not in synced)
+    # Nommée par le harnais mais NON transportable (fermeture, canal, pointeur brut : le runtime
+    # l'exclut à l'ouverture, `transportable`) : jamais synchronisée, seulement parcourue —
+    # même opacité, et le harnais lit un miroir figé (`Obs = nil` puis `Notifie()`). Une
+    # interface nommée, elle, voyage.
+    return any(opaque(v["type"], v["name"] not in synced, set()) for v in model.values
+               if not v["const"] and v["name"] != "_")
 
 
 def go_imports_for(text, model):
@@ -9787,6 +9819,8 @@ class CppModel:
                 if p[0] == "value":
                     ok = (isinstance(d, list) and len(d) == 2 and d[0] == "v"
                           and isinstance(d[1], int) and not isinstance(d[1], bool))
+                    if ok:
+                        p[3] = d = ["v", cpp_norm_value(p[2], d[1])]
                 else:
                     ok = (d != "void" and not (isinstance(d, list) and d and d[0] in ("v", "cstr", "cptr"))
                           and self.ref_ok(d, k, 0))
@@ -10644,7 +10678,7 @@ def cpp_args_list(model, params, n, tnames):
     return "".join(out)
 
 
-def cpp_grader_stubs(model):
+def cpp_grader_stubs(model, finsts=()):
     """Bouchons C++ : déclarations anticipées, classes, puis définitions hors classe."""
     order = cpp_bases_order(model)
     out = []
@@ -10673,7 +10707,8 @@ def cpp_grader_stubs(model):
         t = model.types[usr]
         body = cpp_class_body(model, t)
         out.append(cpp_ns_wrap(t["ns"], body))
-        defs.extend(cpp_class_member_defs(model, t))
+        defs.extend(cpp_class_member_defs(model, t, [(k[1], a) for k, a in finsts
+                                                     if isinstance(k, tuple) and k[0] == usr]))
     # 4. Fonctions libres.
     fdecls, fdefs = [], []
     for f in model.functions:
@@ -10819,9 +10854,20 @@ def cpp_class_body(model, t):
                              % ("explicit " if c.get("explicit") and n == 1 else "", t["name"], cpp_params_decl(model, c["params"], n, tn),
                                 "agg" if c.get("aggregate") else "new", k, n,
                                 "".join(' + "|" + ::moodit::code(a%d)' % i for i in range(n)), base_inits_new))
-    # Méthodes : relais non virtuels ; le serveur appelle virtuellement.
+    # Méthodes : relais non virtuels ; le serveur appelle virtuellement. Une méthode TEMPLATE
+    # (classe non template seulement, cf. entry_ok) est un relais template : ses arguments de
+    # type partent avec l'opération (`call<int>`), le serveur l'instancie pour ceux que le
+    # harnais emploie (cpp_instantiations).
     for m in t["methods"]:
         if m["tparams"]:
+            mt = [p[1] for p in m["tparams"]]
+            for n in m["ar"]:
+                ret = cpp_spell(model, m["ret"], mt)
+                const = " const" if m["const"] and not m["static"] else ""
+                lines.append("    %s%s%s %s(%s)%s;" % (cpp_relay_template_head(m["tparams"]),
+                                                       "static " if m["static"] else "", ret,
+                                                       m["name"],
+                                                       cpp_params_decl(model, m["params"], n, mt), const))
             continue
         for n in m["ar"]:
             ret = cpp_spell(model, m["ret"], tn)
@@ -10858,7 +10904,7 @@ def cpp_any_abstract_base(model, t):
     return False
 
 
-def cpp_class_member_defs(model, t):
+def cpp_class_member_defs(model, t, method_insts=()):
     tn = cpp_tnames(t)
     me = cpp_decl_spell(model, t)
     head = cpp_template_head(t)
@@ -10874,6 +10920,27 @@ def cpp_class_member_defs(model, t):
         out.append(head + "%s *%s::moodit_cree(long h) { return new %s(::moodit::Rien{}, h); }" % (me, me, me))
     for m in t["methods"]:
         if m["tparams"]:
+            # Méthode template : une SPÉCIALISATION EXPLICITE par instanciation découverte, que
+            # le serveur sert aussi. Le template n'a pas de définition générale : un appel que
+            # la découverte n'a pas vu échoue à l'édition des liens (relecture), il ne part
+            # jamais au serveur sans aiguillage (refus, compté comme une réponse fausse).
+            for mid, margs in method_insts:
+                if mid != m["id"]:
+                    continue
+                try:
+                    ps = [[cpp_subst(p[0], margs), p[1]] for p in m["params"]]
+                    ret = cpp_spell(model, cpp_subst(m["ret"], margs), [])
+                    spelled = "<" + ", ".join(cpp_spell(model, a, []) for a in margs) + ">"
+                    wire = "<" + ",".join(cpp_wire_name(model, a) for a in margs) + ">"
+                except (ValueError, KeyError, IndexError):
+                    continue
+                const = " const" if m["const"] and not m["static"] else ""
+                op = ("scall" if m["static"] else "call") + wire
+                for n in m["ar"]:
+                    out.append('template <> %s %s::%s%s(%s)%s { return ::moodit::appel<%s>("%s", moodit_nom(), %d, %d, %s%s); }'
+                               % (ret, me, m["name"], spelled, cpp_params_decl(model, ps, n, []), const, ret,
+                                  op, m["id"], n, "0" if m["static"] else "moodit_h",
+                                  cpp_args_list(model, ps, n, [])))
             continue
         for n in m["ar"]:
             ret = cpp_spell(model, m["ret"], tn)
@@ -10890,16 +10957,29 @@ def cpp_class_member_defs(model, t):
     return out
 
 
+def cpp_relay_template_head(tparams):
+    """`template <class U, int N> ` d'un relais template (vide sans paramètre). PURE."""
+    if not tparams:
+        return ""
+    return "template <" + ", ".join(("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
+                                    for p in tparams) + "> "
+
+
+def cpp_targs_wire(tparams):
+    """Expression C++ du nom au fil des arguments d'un relais template : `<int,4>`, calculée
+    à l'instanciation (moodit::nom / nom_v), comme cpp_wire_name côté serveur. PURE."""
+    return 'std::string("<") + %s + ">"' % ' + "," + '.join(
+        ("::moodit::nom<%s>()" % p[1]) if p[0] == "type" else ("::moodit::nom_v<%s>()" % p[1])
+        for p in tparams)
+
+
 def cpp_free_function(model, f, n):
     tn = [p[1] for p in f["tparams"]]
     head = ""
     ty = '""'
     if f["tparams"]:
-        head = "template <" + ", ".join(("class " + p[1]) if p[0] == "type" else (p[2] + " " + p[1])
-                                        for p in f["tparams"]) + "> "
-        ty = 'std::string("<") + %s + ">"' % ' + "," + '.join(
-            ("::moodit::nom<%s>()" % p[1]) if p[0] == "type" else ("::moodit::nom_v<%s>()" % p[1])
-            for p in f["tparams"])
+        head = cpp_relay_template_head(f["tparams"])
+        ty = cpp_targs_wire(f["tparams"])
     ret = cpp_spell(model, f["ret"], tn)
     sig = "%s%s %s(%s)" % (head, ret, f["name"], cpp_params_decl(model, f["params"], n, tn))
     body = sig + ' { return ::moodit::appel<%s>("fcall", %s, %d, %d, 0%s); }' % (ret, ty, f["id"], n, cpp_args_list(model, f["params"], n, tn))
@@ -10922,6 +11002,38 @@ def cpp_concrete_types(model, insts):
         if w not in seen:
             seen.add(w)
             out.append(cpp_full_args(model, r))
+    return out
+
+
+# Bits et signe des types d'un paramètre de template VALEUR (cpp_norm_value).
+CPP_VALUE_BITS = {
+    "bool": (1, False), "char": (8, True), "signed char": (8, True), "unsigned char": (8, False),
+    "short": (16, True), "unsigned short": (16, False), "int": (32, True),
+    "unsigned int": (32, False), "long": (64, True), "unsigned long": (64, False),
+    "long long": (64, True), "unsigned long long": (64, False)}
+
+
+def cpp_norm_value(typ, n):
+    """Valeur d'un paramètre de template ramenée à l'intervalle de son type : libclang rend un
+    `unsigned` en signé replié (`4000000000u` → -294967296), un défaut `unsigned N = -1` vaut
+    4294967295 ; `bool` : 0 ou 1. Le nom au fil (`B<4294967295>`) et l'argument écrit au
+    serveur sont alors ceux du compilateur. PURE (testée)."""
+    if typ == "bool":
+        return int(n != 0)
+    bits, signed = CPP_VALUE_BITS.get(typ, (64, True))
+    n %= 1 << bits
+    return n - (1 << bits) if signed and n >= 1 << (bits - 1) else n
+
+
+def cpp_norm_args(tparams, args):
+    """Arguments d'une instanciation, valeurs normalisées selon leur paramètre. PURE."""
+    out = []
+    for k, a in enumerate(args):
+        p = tparams[k] if k < len(tparams) else None
+        if (p is not None and p[0] == "value" and isinstance(a, list) and len(a) == 2
+                and a[0] == "v" and isinstance(a[1], int)):
+            a = ["v", cpp_norm_value(p[2], a[1])]
+        out.append(a)
     return out
 
 
@@ -11159,6 +11271,7 @@ CPP_SCALAR_READ = {
 class CppServer:
     def __init__(self, model, concrete):
         self.writebacks = []
+        self.method_insts = {}
         self.model = model
         self.concrete = concrete
         self.tyvar = {}
@@ -11446,9 +11559,33 @@ class CppServer:
         L.append("        }")
         L.append("        return 1;")
         L.append("    }")
-        # Méthodes.
+        # Méthodes (une méthode template : une entrée par instanciation qu'emploie le harnais,
+        # `call<int>` ; classe non template seulement).
         for mm in t["methods"]:
             if mm["tparams"]:
+                for margs in self.method_insts.get((r[1], mm["id"]), []):
+                    spelled = "<" + ", ".join(self.cpp(a) for a in margs) + ">"
+                    wire = "<" + ",".join(cpp_wire_name(m, a) for a in margs) + ">"
+                    for n in mm["ar"]:
+                        try:
+                            ps = [[cpp_subst(p[0], margs), p[1]] for p in mm["params"]]
+                            ret = cpp_subst(mm["ret"], margs)
+                            if mm["static"]:
+                                blk = self.call_block(ps, n, "moodit_K::template " + mm["name"]
+                                                      + spelled + "(%s)", ret)
+                                op = "scall"
+                            else:
+                                self_lines = ["moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k,
+                                              'if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }']
+                                blk = self.call_block(ps, n, "moodit_s->template " + mm["name"]
+                                                      + spelled + "(%s)", ret, self_lines)
+                                op = "call"
+                        except ValueError:
+                            continue
+                        L.append('    if (moodit_egal(moodit_op, "%s%s") && moodit_m == %d && moodit_ar == %d) {'
+                                 % (op, wire, mm["id"], n))
+                        L.extend("        " + x for x in blk)
+                        L.append("    }")
                 continue
             for n in mm["ar"]:
                 try:
@@ -11596,6 +11733,10 @@ def cpp_server_source(model, student_source, insts=(), finsts=()):
     ambiguë, membre supprimé) répond une erreur au lieu de faire échouer la compilation."""
     concrete = cpp_concrete_types(model, cpp_closure(model, insts))
     srv = CppServer(model, concrete)
+    # Instanciations des méthodes templates : ((type, méthode), arguments) dans finsts.
+    for key, margs in finsts:
+        if isinstance(key, tuple):
+            srv.method_insts.setdefault(key, []).append(margs)
     parts = ["#define main __moodit_student_main", student_source or "", "#undef main"]
     parts += ["#undef %s" % word for word in CPP_SERVER_KEYWORDS]
     parts += [C_SERVER_RUNTIME, CPP_SERVER_EXTRA]
@@ -11695,7 +11836,7 @@ def cpp_harness_usings(model, harness_code):
     return "".join(l + "\n" for l in lines)
 
 
-def cpp_grader_source(model, harness_code, nonce, insts=()):
+def cpp_grader_source(model, harness_code, nonce, insts=(), finsts=()):
     """Programme NOTEUR C++ : runtime, bouchons de tout le code soumis (modèle VALIDÉ, aucune
     ligne du code soumis), harnais booléen et nonce. PURE (testée). `insts` : instanciations de
     templates qu'emploie le harnais (cpp_instantiations), pour les fabriques du noteur."""
@@ -11725,7 +11866,7 @@ void moodit::identifiant(char *sortie) {
     for (int i = 0; i < 8; i++) { sprintf(sortie + i * 2, "%02x", brut[i]); }
     sortie[16] = '\0';
 }
-""" + cpp_grader_stubs(model) + "\n".join(fab + throws) + "\n" + usings + r"""
+""" + cpp_grader_stubs(model, finsts) + "\n".join(fab + throws) + "\n" + usings + r"""
 static int moodit_harnais(void) {
 """ + cpp_harness_usings(model, harness_code) + harness_verbatim(harness_code) + r"""
 }
@@ -11756,6 +11897,24 @@ def cpp_parse_spelling(model, spelling):
         ch = sp[i]
         if ch.isspace():
             i += 1
+        elif ch == "'":
+            # Littéral caractère (`K<'a'>`, `K<'\xfd'>`) : sa valeur d'octet, normalisée ensuite
+            # selon le type du paramètre (cpp_norm_args).
+            m = re.match(r"'(?:([^\\'])|\\x([0-9a-fA-F]{1,2})|\\([0-7]{1,3})|\\([nrt0\\'\"]))'",
+                         sp[i:])
+            if not m:
+                return None
+            if m.group(1):
+                value = ord(m.group(1))
+            elif m.group(2):
+                value = int(m.group(2), 16)
+            elif m.group(3):
+                value = int(m.group(3), 8)
+            else:
+                value = {"n": 10, "r": 13, "t": 9, "0": 0, "\\": 92, "'": 39, '"': 34}[m.group(4)]
+            if value > 255:
+                return None
+            toks.append(str(value)); i += m.end()
         elif ch in "<>,*":
             toks.append(ch); i += 1
         elif ch.isalnum() or ch in "_:-":
@@ -11783,6 +11942,8 @@ def cpp_parse_spelling(model, spelling):
         name = toks[pos[0]]; pos[0] += 1
         if name.lstrip("-").isdigit():
             return ["v", int(name)]
+        if name in ("true", "false"):
+            return ["v", int(name == "true")]
         if name in CPP_SCALARS or name == "string":
             r = name
         elif name in names:
@@ -11822,12 +11983,26 @@ def cpp_instantiations(model, found):
     for sp in found["types"]:
         r = cpp_parse_spelling(model, sp)
         if r and r[0] == "t" and model.types[r[1]]["tparams"]:
-            insts.append(r)
+            insts.append(["t", r[1], cpp_norm_args(model.types[r[1]]["tparams"], r[2])])
     for qual, nparams, args in found["funcs"]:
-        refs = [cpp_parse_spelling(model, a) for a in args]
-        if any(x is None for x in refs):
+        refs0 = [cpp_parse_spelling(model, a) for a in args]
+        if any(x is None for x in refs0):
             continue
+        for usr, t in model.types.items():
+            if t["kind"] == "enum" or t["tparams"]:
+                continue
+            for mm in t["methods"]:
+                if (mm["tparams"] and model.plain(usr) + "::" + mm["name"] == qual
+                        and len(mm["tparams"]) == len(refs0)):
+                    refs = cpp_norm_args(mm["tparams"], refs0)
+                    if ((usr, mm["id"]), refs) not in finsts:
+                        finsts.append(((usr, mm["id"]), refs))
+                    for x in list(cpp_walk_t(cpp_subst(mm["ret"], refs))) + [
+                            y for p in mm["params"] for y in cpp_walk_t(cpp_subst(p[0], refs))]:
+                        if model.types[x[1]]["tparams"]:
+                            insts.append(x)
         for f in model.functions:
+            refs = cpp_norm_args(f["tparams"], refs0)
             if f["tparams"] and "::".join(f["ns"] + [f["name"]]) == qual and len(f["tparams"]) == len(refs):
                 finsts.append((f["id"], refs))
                 for x in list(cpp_walk_t(cpp_subst(f["ret"], refs))) + [y for p in f["params"] for y in cpp_walk_t(cpp_subst(p[0], refs))]:
@@ -12086,7 +12261,7 @@ def c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_sour
                 else c_server_source(methods, student_source))
     set_owner_mode(student_src, STUDENT_UID, STUDENT_GID, 0o600)
     nonce = TOKENS.get(case_index) or ""
-    write_private(grader_src, cpp_grader_source(model, harness, nonce, insts) if cpp
+    write_private(grader_src, cpp_grader_source(model, harness, nonce, insts, finsts) if cpp
                   else c_grader_source(methods_used, harness, nonce))
     student_bin = os.path.join(build_area, "etu_bin")
     grader_bin = os.path.join(private, "noteur_bin")
@@ -12481,8 +12656,9 @@ DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis n
 # qui attrape une erreur) que le chemin direct n'accorde pas. Le code soumis compile et le
 # harnais a tourné : ni une API absente, ni un échec — à trancher par l'enseignant.
 DIRECT_PASS_DISAGREES = ("Contre-vérification en désaccord : le noteur, dont le pont ne reproduit "
-                         "pas exactement le code soumis (pointeur ou référence C++, ou erreur du "
-                         "code soumis attrapée par le harnais), a réussi ce cas, mais appelé "
+                         "pas exactement le code soumis (pointeur ou référence C++, erreur du "
+                         "code soumis attrapée par le harnais, ou variable Go que le pont ne "
+                         "suit pas : fermeture, canal, interface), a réussi ce cas, mais appelé "
                          "directement le harnais rend faux — à vérifier par l'enseignant")
 DIRECT_PASS_UNCONFIRMED = ("Contre-vérification inachevée : le noteur, dont le pont ne reproduit "
                            "pas exactement le code soumis, a réussi ce cas, mais le harnais appelé "
