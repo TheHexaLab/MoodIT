@@ -79,6 +79,10 @@ class Inv:
         self.usings = []
         self.top_names = []
         self.top_types = []
+        # Portée LEXICALE de la déclaration en cours (espaces de noms, puis classes englobantes) :
+        # clang écrit un type dépendant sans qualificatif (`Boite<T>` dans `namespace a`), relu
+        # de la portée la plus proche à la plus lointaine (ref_dependent), comme en C++.
+        self.where = []
 
     def mine(self, c):
         loc = c.location
@@ -180,8 +184,27 @@ class Inv:
                 return None
         toks = merge_builtin_words(toks)
         pos = [0]
-        names = {"::".join(t["ns"] + [t["name"]]): t["usr"] for t in self.types}
+        by_usr = {t["usr"]: t for t in self.types}
+
+        def chain(t, depth=0):
+            outer = by_usr.get(t.get("outer"))
+            if outer is None or depth > MAX_DEPTH:
+                return list(t["ns"])
+            return chain(outer, depth + 1) + [outer["name"]]
+        names = {}
+        for t in self.types:
+            names.setdefault("::".join(chain(t) + [t["name"]]), t["usr"])
         params = [p[1] for p in (tparams or [])]
+        where = list(self.where)
+
+        def lookup(name):
+            if name.startswith("::"):
+                return names.get(name[2:])
+            for k in range(len(where), -1, -1):
+                found = names.get("::".join(where[:k] + [name]))
+                if found is not None:
+                    return found
+            return None
 
         def one(depth=0):
             if pos[0] >= len(toks) or depth > MAX_DEPTH:
@@ -198,7 +221,8 @@ class Inv:
                 return name
             if name in ("std::string", "string"):
                 return "string"
-            if name not in names:
+            usr = lookup(name)
+            if usr is None:
                 raise ValueError
             args = []
             if pos[0] < len(toks) and toks[pos[0]] == "<":
@@ -212,7 +236,7 @@ class Inv:
                         pos[0] += 1
                         break
                     raise ValueError
-            return ["t", names[name], args]
+            return ["t", usr, args]
         try:
             r = one()
         except (ValueError, IndexError):
@@ -311,6 +335,15 @@ class Inv:
     def record(self, c, ns, outer, depth=0):
         if depth > MAX_DEPTH:
             return
+        saved = self.where
+        # Imbriquée : dans la portée de la classe englobante (en cours) ; sinon son espace.
+        self.where = (list(saved) if outer is not None else list(ns)) + [c.spelling]
+        try:
+            self.record_in(c, ns, outer, depth)
+        finally:
+            self.where = saved
+
+    def record_in(self, c, ns, outer, depth):
         tps = self.tparams_of(c) if c.kind == K.CLASS_TEMPLATE else []
         entry = {"usr": self.usr(c), "name": c.spelling, "ns": list(ns), "outer": outer,
                  "kind": "struct" if c.kind == K.STRUCT_DECL else
@@ -422,6 +455,7 @@ class Inv:
             elif ch.kind in (K.FUNCTION_DECL, K.FUNCTION_TEMPLATE):
                 if ch.semantic_parent.kind not in (K.TRANSLATION_UNIT, K.NAMESPACE):
                     continue  # définition hors classe d'une méthode
+                self.where = list(ns)
                 f = self.function(ch, ns, [])
                 if f is not None:
                     f["ns"] = list(ns)

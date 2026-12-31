@@ -2977,6 +2977,43 @@ def java_transportable(t, tvars, known, students=frozenset(), returning=False):
     return None
 
 
+def java_bridge_slots(src, entries, by_binary, seen=None):
+    """(nom, arité) des méthodes qu'un pont à paramètres effacés peut redéfinir dans `src` :
+    celles d'un ANCÊTRE du code soumis dont un paramètre est une variable de type, et celles
+    des interfaces génériques connues du JDK (`compareTo`, `compare`). None : un supertype
+    générique INCONNU du JDK (`Function<A, B>`, `AbstractList<E>`) — tout peut être ponté,
+    règle large. FONCTION PURE (testée)."""
+    seen = set() if seen is None else seen
+    if src in seen:
+        return set()
+    seen.add(src)
+    header, _block = entries[src]
+    out = set()
+    for clause in ([header["extends"]] if header["extends"] else []) + list(header["implements"]):
+        base = java_type_base(clause)
+        if base in by_binary:
+            parent = by_binary[base]
+            p_header, p_block = entries[parent]
+            tvars = java_type_vars(p_header["tparams"])
+            for line in p_block.splitlines()[1:]:
+                member = java_member(line)
+                if member is None or "static" in member["mods"]:
+                    continue
+                own = dict(tvars)
+                own.update(java_type_vars(member["tparams"]))
+                if any(p.rstrip("[]. ") in own for p in member["params"]):
+                    out.add((member["name"], len(member["params"])))
+            above = java_bridge_slots(parent, entries, by_binary, seen)
+            if above is None:
+                return None
+            out |= above
+        elif "<" in clause and base != "java.lang.Enum":
+            if base not in JAVA_KEPT_INTERFACES:
+                return None
+            out |= {(name, n) for _ret, name, n in JAVA_KEPT_INTERFACES[base]}
+    return out
+
+
 def java_drop_bridges(methods, general=frozenset(("java.lang.Object",)), erased=True):
     """Méthodes d'une classe sans les PONTS que javac ajoute (`compareTo(java.lang.Object)` à côté
     de `compareTo(Base)`, `Forme copie()` à côté de `Carre copie()`). FONCTION PURE (testée).
@@ -2989,8 +3026,9 @@ def java_drop_bridges(methods, general=frozenset(("java.lang.Object",)), erased=
     type du code soumis), ou par le seul type de retour (objet, covariant). Une vraie surcharge
     `f(Forme)` puis `f(Carre)` reste : `Carre` n'est l'effacement d'aucune borne.
 
-    `erased=False` (classe sans parent) : seuls les ponts à MÊMES paramètres, qui ne diffèrent que
-    par le retour, sont écartés — `Point clone()` covariant a son pont `Object clone()` même
+    `erased` : ensemble de (nom, arité) pontables (java_bridge_slots), ou un booléen pour toutes
+    ou aucune. Hors de cet ensemble (classe sans parent générique) : seuls les ponts à MÊMES
+    paramètres, qui ne diffèrent que par le retour, sont écartés — `Point clone()` covariant a son pont `Object clone()` même
     sans parent (clone est une méthode d'Object), et deux méthodes ne peuvent pas différer par le
     seul retour dans un source Java ; `f(Integer)` puis `f(Object)` y est une vraie surcharge."""
     kept = []
@@ -3003,7 +3041,8 @@ def java_drop_bridges(methods, general=frozenset(("java.lang.Object",)), erased=
             same_params = list(other[2]) == list(types)
             if same_params and other[0] == ret:
                 continue
-            if not erased and not same_params:
+            allowed = erased if isinstance(erased, bool) else (name, len(types)) in erased
+            if not allowed and not same_params:
                 continue
             if all(a == b or (a in general and b not in JAVA_PRIMITIVE_TYPES)
                    for a, b in zip(types, other[2])) and (
@@ -3137,18 +3176,15 @@ def java_api_model(javap, klass, harness):
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
             if "default" in member["mods"]:
                 defaults_of[src].add(key)
-        # Pont à paramètres EFFACÉS : seulement pour redéfinir la méthode d'un supertype
-        # GÉNÉRIQUE (clause paramétrée `Comparable<Rect>`) ou du code soumis (dont la hiérarchie
-        # peut l'être). Sinon `f(Integer)` suivie de `f(Object)` est une vraie surcharge — sans
-        # parent, avec `implements Cloneable`, dans un record ou une enum (`Enum<P>` ne
-        # paramètre aucune méthode redéfinissable) : écartée à tort, le harnais `f("x")` ne
-        # compilait plus. Le pont de retour covariant reste écarté partout (`clone()`).
-        def bridging(clause):
-            base = java_type_base(clause)
-            return base in students or ("<" in clause and base != "java.lang.Enum")
-        parented = any(bridging(c) for c in header["implements"]) or bool(
-            header["extends"] and bridging(header["extends"]))
-        apis[src] = (ctors, java_drop_bridges(instance, general, erased=parented))
+        # Pont à paramètres EFFACÉS : seulement pour redéfinir une méthode d'un ANCÊTRE dont un
+        # paramètre est une variable de type (java_bridge_slots, par nom et arité). Sinon
+        # `f(Integer)` suivie de `f(Object)` est une vraie surcharge — sans parent, avec
+        # `implements Cloneable`, dans un record, une enum, sous une mère non générique ou à côté
+        # du `compareTo` de `Comparable<P>` : écartée à tort, le harnais `f("x")` ne compilait
+        # plus. Le pont de retour covariant reste écarté partout (`clone()`).
+        slots = java_bridge_slots(src, entries, by_binary)
+        apis[src] = (ctors, java_drop_bridges(instance, general,
+                                              erased=True if slots is None else slots))
         own_statics[src] = dedupe_signatures(statics)
         privates[src] = hidden
 
@@ -4796,6 +4832,33 @@ def go_synced_vars(model, harness_code):
             if not v["const"] and harness_mentions(harness_code, v["name"])]
 
 
+def go_unsynced_opaque(model, synced):
+    """Une variable du paquet que le harnais NE nomme pas peut-elle garder un objet du harnais
+    hors de portée du parcours du serveur (moodit_rt.Autres) ? Fermeture (`[]func()`), canal,
+    `unsafe.Pointer`, ou interface (`any`, `interface{…}`, interface du code soumis : elle peut
+    contenir une fermeture). Si oui, une réussite est contre-vérifiée par le chemin direct :
+    `obs = append(obs, func() { c.Solde -= 10 })` ne fait pas réussir à tort un harnais qui
+    vérifie l'absence d'effet. Types de la bibliothèque (`sync.Map`…) et `error` : non suivis
+    (limite documentée). FONCTION PURE (testée)."""
+    types = {t["name"]: t for t in model.types}
+    seen = set()
+
+    def opaque(text, depth=0):
+        if depth > 32:
+            return True
+        for word in re.findall(r"[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)?", text or ""):
+            if word in ("func", "chan", "interface", "any", "unsafe.Pointer"):
+                return True
+            t = types.get(word)
+            if t is not None and word not in seen:
+                seen.add(word)
+                if t["kind"] == "interface" or opaque(t["underlying"], depth + 1):
+                    return True
+        return False
+    return any(opaque(v["type"]) for v in model.values
+               if not v["const"] and v["name"] != "_" and v["name"] not in synced)
+
+
 def go_imports_for(text, model):
     """Imports `moodit_p_…` qu'emploie un texte généré (Go refuse un import inutile)."""
     out = []
@@ -5732,7 +5795,7 @@ RUST_TYPES = {"i32": "i32", "i64": "i64", "f64": "f64", "bool": "bool", "String"
 
 def rust_signatures(source):
     """Fonctions de PREMIER NIVEAU du code étudiant → [(retour, nom, [types])]. PURE (testée)."""
-    depths = code_depths(source)
+    depths = _closings(source)[0]  # mémoïsé : une passe par texte, pas une par fonction
     hits = []
     for hit in RUST_FN.finditer(source or ""):
         ident, params, ret = hit.group(1), hit.group(2), hit.group(3)
@@ -6137,7 +6200,7 @@ def rust_root_names(source):
     `pub use geo::{Point, Carre};`). FONCTION PURE (testée). Un `as` ou un glob n'en amène pas
     ici : la structure reste alors non relayée, comme avant."""
     src_text = source or ""
-    depths = code_depths(src_text)
+    depths = _closings(src_text)[0]  # mémoïsé : une passe par texte, pas une par fonction
     names = set()
     for m in RUST_ROOT_USE.finditer(src_text):
         if depths[m.start()] != 0:
@@ -6159,7 +6222,7 @@ def rust_top_level(pattern, source):
     (revue #246). Réexportée (`pub use geo::Point;`), elle l'est : l'écarter notait 0 une
     réponse juste qui passait avant ce filtre."""
     src_text = source or ""
-    depths = code_depths(src_text)
+    depths = _closings(src_text)[0]  # mémoïsé : une passe par texte, pas une par fonction
     rooted = rust_root_names(src_text)
     # Nom remonté mais déclaré en structure dans PLUSIEURS modules (`a::Point`, `b::Point`) : le
     # `use` n'en remonte qu'un, et les retenir tous fusionnait leurs champs et méthodes en un
@@ -6233,7 +6296,7 @@ def rust_struct_fields(source):
     (`Rectangle { largeur: 3, hauteur: 4 }`) : c'est la forme qu'écrivent les profs, donc celle
     qu'il faut savoir proxifier."""
     field_list = {}
-    depths = code_depths(source or "")
+    depths = _closings(source or "")[0]  # mémoïsé : une passe par texte, pas une par fonction
     for match in rust_top_level(RUST_STRUCT_BODY, source):
         typ, body = match.groups()
         # Structure d'un MODULE (remontée par `use geo::Point;`) : le serveur, dans
@@ -6736,7 +6799,7 @@ def rust_without_main(source):
     depuis le module) : le renommer sans réécrire ses appels cassait la compilation d'une
     réponse juste. La profondeur vient de code_depths, comme pour rust_signatures."""
     text = source or ""
-    depths = code_depths(text)
+    depths = _closings(text)[0]  # mémoïsé : une passe par texte, pas une par fonction
 
     def rename(hit):
         if depths[hit.end(1)] != 0:
@@ -10345,7 +10408,13 @@ MOODIT_NOM(bool, "bool") MOODIT_NOM(char, "char") MOODIT_NOM(signed char, "signe
 MOODIT_NOM(unsigned char, "unsigned char") MOODIT_NOM(std::string, "string")
 template <class T> struct Nom<T *> { static std::string de() { return "ptr(" + Nom<T>::de() + ")"; } };
 template <class T> std::string nom() { return Nom<T>::de(); }
-template <auto V> std::string nom_v() { return std::to_string((long long) V); }
+template <auto V> std::string nom_v() {
+    // Non signé (`unsigned long long N = 0xFFFFFFFFFFFFFFFF`) : sa valeur, pas -1 — le serveur
+    // la nomme comme Python (cpp_wire_name).
+    // (sans <type_traits> : `T(-1) > T(0)` n'est vrai que pour un entier non signé)
+    if constexpr (decltype(V)(-1) > decltype(V)(0)) return std::to_string((unsigned long long) V);
+    else return std::to_string((long long) V);
+}
 // Champ public : lu et écrit sur le serveur à chaque accès.
 template <class T> struct Champ {
     const Objet *proprio; std::string (*classe)(); int membre;
@@ -12259,7 +12328,7 @@ def run_go_rpc(case_dir, env, timeout_s, case_index):
         return None, refusal
     # Un harnais qui ATTRAPE une panique du code soumis : le message relayé n'est pas la valeur
     # d'origine (panic(err)), ses réussites sont contre-vérifiées.
-    if harness_catches(harness, "go"):
+    if harness_catches(harness, "go") or go_unsynced_opaque(model, go_synced_vars(model, harness)):
         EXIT_STATE.verify_pass = True
     # 3. Instanciations des génériques qu'emploie le harnais : go/types lit un premier noteur
     #    (sans nonce ni runtime), dans le dossier privé du noteur.

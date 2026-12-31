@@ -7191,6 +7191,31 @@ class JavaOopProxyTest(unittest.TestCase):
                 self.assertEqual(sorted(["java.lang.Integer", "java.lang.Object"]),
                                  sorted(m[2][0] for m in shapes["P"]["methods"] if m[1] == "f"))
 
+    def test_erased_overload_is_judged_per_method(self):
+        """Décision PAR méthode : sous une mère du code soumis non générique, ou à côté du
+        `compareTo` de `Comparable<P>`, `f(Object)` reste une surcharge ; le vrai pont
+        `compareTo(Object)` et celui d'une mère générique `A<T>` (`f(T)`) sont écartés."""
+        def methods(javap, klass):
+            shapes = {t["name"]: t for t in supervisor.java_api_model(javap, klass, "")[1]}
+            return sorted((m[1], tuple(m[2])) for m in shapes[klass]["methods"])
+        plain = "\n".join([
+            'Compiled from "S.java"', "class A {", "  A();", "}",
+            'Compiled from "S.java"', "class B extends A {", "  B();",
+            "  public int f(java.lang.Integer);", "  public int f(java.lang.Object);", "}", ""])
+        self.assertEqual([("f", ("java.lang.Integer",)), ("f", ("java.lang.Object",))],
+                         methods(plain, "B"))
+        comparable = "\n".join([
+            'Compiled from "S.java"', "class P implements java.lang.Comparable<P> {", "  P();",
+            "  public int compareTo(P);", "  public int f(java.lang.Integer);",
+            "  public int f(java.lang.Object);", "  public int compareTo(java.lang.Object);", "}", ""])
+        self.assertEqual([("compareTo", ("P",)), ("f", ("java.lang.Integer",)),
+                          ("f", ("java.lang.Object",))], methods(comparable, "P"))
+        generic = "\n".join([
+            'Compiled from "S.java"', "class A<T> {", "  A();", "  public int f(T);", "}",
+            'Compiled from "S.java"', "class B extends A<java.lang.Integer> {", "  B();",
+            "  public int f(java.lang.Integer);", "  public int f(java.lang.Object);", "}", ""])
+        self.assertEqual([("f", ("java.lang.Integer",))], methods(generic, "B"))
+
     def test_stub_reproduces_the_hierarchy(self):
         javap = "\n".join([
             'Compiled from "S.java"', "interface Forme {", "  public abstract double aire();",
@@ -7846,6 +7871,8 @@ class GoTypesModelTest(unittest.TestCase):
         # Même liste des deux côtés : celle que le harnais nomme.
         self.assertEqual(["Compteur"], supervisor.go_synced_vars(model, "Compteur++\nreturn true"))
         self.assertEqual([], supervisor.go_synced_vars(model, "// Compteur\nreturn true"))
+        self.assertIn("go_unsynced_opaque(model, go_synced_vars(model, harness))",
+                      runner_source(supervisor.run_go_rpc))
         unsynced = supervisor.go_server_text(model, insts, finsts, [])
         self.assertNotIn("moodit_rt.Vars(", unsynced)
         # Non nommée par le harnais : parcourue par le serveur seul, jamais transportée.
@@ -7978,6 +8005,26 @@ class GoTypesModelTest(unittest.TestCase):
         self.assertIn("NONCE42", err)
         self.assertLess(elapsed, 3.0)  # 3 000 ajouts : différentiel typé, sans réencodage
 
+    def test_unsynced_closures_channels_and_interfaces_force_cross_checking(self):
+        """Une variable NON nommée par le harnais qui peut garder une fermeture, un canal ou une
+        interface échappe au parcours du serveur : une réussite est contre-vérifiée."""
+        model = supervisor.GoModel({"types": [
+            {"name": "Bus", "kind": "struct", "underlying": "struct{h []func()}", "fields": [],
+             "methods": [], "tparams": None},
+            {"name": "Forme", "kind": "interface", "underlying": "interface{Aire() int}",
+             "fields": [], "methods": [], "tparams": None},
+            {"name": "Rect", "kind": "struct", "underlying": "struct{L int}", "fields": [],
+             "methods": [], "tparams": None}],
+            "values": [{"name": n, "type": t, "const": False, "value": ""} for n, t in (
+                ("obs", "[]func()"), ("file", "chan *Rect"), ("b", "Bus"), ("f", "[]Forme"),
+                ("reg", "[]*Rect"), ("r", "*bufio.Reader"))],
+            "top_names": ["Bus", "Forme", "Rect", "obs", "file", "b", "f", "reg", "r"]})
+        self.assertFalse(supervisor.go_unsynced_opaque(model, ["obs", "file", "b", "f"]))
+        for name in ("obs", "file", "b", "f"):
+            with self.subTest(name=name):
+                others = [n for n in ("obs", "file", "b", "f") if n != name]
+                self.assertTrue(supervisor.go_unsynced_opaque(model, others))
+
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
     def test_real_pair_follows_unsynced_vars_and_signed_zeros(self):
@@ -7987,9 +8034,12 @@ class GoTypesModelTest(unittest.TestCase):
         src = "\n".join([
             "package main", "", "import \"math\"", "",
             "type Compte struct{ Solde int }",
-            "var registre []*Compte",
+            # `aa` (parcourue avant `registre`) partage son tableau, longueur 0 : le parcours
+            # va jusqu'à la capacité, sinon `c` serait caché derrière la même clé.
+            "var registre = make([]*Compte, 0, 4)",
             "var cache map[string]int",
-            "func Ouvre(c *Compte) { registre = append(registre, c) }",
+            "var aa []*Compte",
+            "func Ouvre(c *Compte) { aa = registre[:0]; registre = append(registre, c) }",
             "func Interets() { for _, c := range registre { c.Solde += 10 } }",
             "func Garde(m map[string]int) { cache = m }",
             "func Touche() { cache[\"x\"] = 1 }",
@@ -8436,6 +8486,54 @@ class CppRelayFormsTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("g++") and subprocess.run(
         [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
+        "g++ ou libclang absent (image C seulement) : inventaire clang non exécuté")
+    def test_real_inventory_resolves_dependent_names_by_scope(self):
+        """clang écrit un type dépendant sans qualificatif (`Boite<T>` dans `namespace a`) :
+        relu de la portée la plus proche à la plus lointaine. `Noeud` dans `Liste` est
+        `Liste::Noeud`, pas le `Noeud` global ; le défaut `class T = X` de `a` est `a::X`."""
+        src = "\n".join([
+            "namespace a {",
+            "struct X { int v = 1; };",
+            "template <class T> struct Boite { T v{}; Boite<T> copie() const { return *this; } };",
+            "template <class T = X> struct B { T x; };",
+            "}",
+            "template <class A, class C> struct Paire { A a; C c; };",
+            "struct Noeud { int v = 1; };",
+            "struct Liste { struct Noeud { int w = 2; }; template <class T> struct L {",
+            "    Paire<Noeud, T> p; }; };",
+            "int main() { return 0; }", ""])
+        work = tempfile.mkdtemp()
+        try:
+            path = os.path.join(work, "solution.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            types = json.loads(inv.stdout)["types"]
+            usr = {(tuple(t["ns"]), t["name"], t["outer"] is not None): t["usr"] for t in types}
+            by = {t["usr"]: t for t in types}
+            boite = by[usr[(("a",), "Boite", False)]]
+            copie = [m for m in boite["methods"] if m["name"] == "copie"]
+            self.assertEqual(1, len(copie), boite["methods"])
+            self.assertEqual(["t", boite["usr"], [["tp", 0, 0]]], copie[0]["ret"])
+            b = by[usr[(("a",), "B", False)]]
+            self.assertEqual(["t", usr[(("a",), "X", False)], []], b["tparams"][0][3])
+            inner = usr[((), "Noeud", True)]
+            l_type = [t for t in types if t["name"] == "L"][0]
+            field = [f for f in l_type["fields"] if f["name"] == "p"][0]
+            self.assertEqual(inner, field["type"][2][0][1], field)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_unsigned_value_parameter_is_named_like_python(self):
+        """`unsigned long long N = 0xFFFFFFFFFFFFFFFF` : le noteur et le serveur nomment
+        l'instanciation par sa valeur (18446744073709551615), pas -1 (cpp_wire_name)."""
+        self.assertIn("if constexpr (decltype(V)(-1) > decltype(V)(0)) return "
+                      "std::to_string((unsigned long long) V);", supervisor.CPP_GRADER_RUNTIME)
+
+    @unittest.skipUnless(shutil.which("g++") and subprocess.run(
+        [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
         "g++ ou libclang absent (image C seulement) : couple C++ non exécuté")
     def test_real_pair_const_object_fields_and_enum_rvalue_refs(self):
         """Champ objet `const P` / `const P &` : le serveur compile (const_cast de la poignée) et
@@ -8472,6 +8570,27 @@ class CppRelayFormsTest(unittest.TestCase):
             self.assertIn("NONCE42", err)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+
+class RequiredToolchainTest(unittest.TestCase):
+    """Dans une image runner (CI : MOODIT_REQUIRE_TOOLCHAIN=c|go|csharp), la chaîne des couples
+    RÉELS doit être là : sans elle, leurs tests seraient ignorés et le pas resterait vert."""
+
+    def test_required_toolchain_is_present(self):
+        lang = os.environ.get("MOODIT_REQUIRE_TOOLCHAIN", "")
+        if not lang:
+            self.skipTest("hors image runner : aucune chaîne exigée")
+        if lang == "c":
+            self.assertTrue(shutil.which("g++"), "g++ absent de l'image C")
+            self.assertEqual(0, subprocess.run([sys.executable, "-c", "import clang.cindex"],
+                                               capture_output=True).returncode, "libclang absent")
+        elif lang == "go":
+            self.assertTrue(shutil.which("go"), "go absent de l'image Go")
+            self.assertTrue(os.path.exists(supervisor.GO_API), "go_api absent de l'image Go")
+        elif lang == "csharp":
+            self.assertTrue(shutil.which("mcs") and shutil.which("mono"), "mono absent de l'image C#")
+        else:
+            self.fail("MOODIT_REQUIRE_TOOLCHAIN inconnu : " + lang)
 
 
 if __name__ == "__main__":

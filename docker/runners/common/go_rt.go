@@ -186,6 +186,10 @@ func inscrit(id int, v reflect.Value) *info {
 	}
 	noeuds[id] = n
 	ids[cleDe(v)] = id
+	if !typesNoeuds[v.Type()] {
+		typesNoeuds[v.Type()] = true
+		clear(atteintConnu) // un nouveau type de nœud peut rendre atteignable ce qui ne l'était pas
+	}
 	switch v.Kind() {
 	case reflect.Pointer:
 		n.base, n.taille = v.Pointer(), v.Type().Elem().Size()
@@ -1759,8 +1763,51 @@ func Autres(ptrs ...any) {
 	}
 }
 
+// Types des nœuds inscrits, et par type : peut-il ATTEINDRE l'un d'eux ? Le parcours des
+// variables non synchronisées saute en O(1) ce qui ne le peut pas (un cache `map[int][]int` de
+// 200 000 entrées coûtait 0,3 s par appel sans qu'aucun nœud `[]int` n'existe).
+var (
+	typesNoeuds = map[reflect.Type]bool{}
+	atteintConnu = map[reflect.Type]bool{}
+)
+
+func atteint(t reflect.Type) bool {
+	if b, ok := atteintConnu[t]; ok {
+		return b
+	}
+	b := atteintDe(t, map[reflect.Type]bool{})
+	atteintConnu[t] = b
+	return b
+}
+
+// Moindre point fixe : un type en cours de calcul (récursif) n'ajoute rien par lui-même.
+func atteintDe(t reflect.Type, cours map[reflect.Type]bool) bool {
+	if typesNoeuds[t] {
+		return true
+	}
+	if cours[t] {
+		return false
+	}
+	cours[t] = true
+	switch t.Kind() {
+	case reflect.Interface:
+		return true // type dynamique inconnu : vu à la valeur
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return atteintDe(t.Elem(), cours)
+	case reflect.Map:
+		return atteintDe(t.Key(), cours) || atteintDe(t.Elem(), cours)
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if atteintDe(t.Field(i).Type, cours) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *enc) connus(v reflect.Value, vu map[cle]bool, prof int) {
-	if !v.IsValid() || prof > profMax || sansNoeud(v.Type()) {
+	if !v.IsValid() || prof > profMax || !atteint(v.Type()) {
 		return
 	}
 	switch v.Kind() {
@@ -1797,9 +1844,12 @@ func (e *enc) connus(v reflect.Value, vu map[cle]bool, prof int) {
 		}
 		if v.Kind() == reflect.Pointer {
 			e.connus(v.Elem(), vu, prof+1)
-		} else if !sansNoeud(v.Type().Elem()) {
-			for i := 0; i < v.Len(); i++ {
-				e.connus(v.Index(i), vu, prof+1)
+		} else if atteint(v.Type().Elem()) {
+			// Jusqu'à la CAPACITÉ : `a := reg[:0]` vue d'abord (même clé que `reg`) ne doit
+			// pas cacher les éléments que `reg` atteint.
+			w := v.Slice3(0, v.Cap(), v.Cap())
+			for i := 0; i < w.Len(); i++ {
+				e.connus(w.Index(i), vu, prof+1)
 			}
 		}
 	case reflect.Interface:

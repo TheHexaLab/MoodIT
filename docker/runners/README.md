@@ -404,10 +404,12 @@ interfaces de contrainte (`~int | ~float64`) déclarées mais jamais enregistré
   précède le conteneur) reste un nœud à part. À chaque appel ne voyage que ce qui a changé depuis
   l'échange précédent : plage d'octets pour un type sans pointeur, éléments modifiés d'une slice,
   clés posées ou retirées d'une map (jamais vidée chez l'autre : un `range` du harnais en cours
-  ne perd pas d'entrée ; retraits appliqués avant les poses, `-0` et `+0` étant une même clé).
-  Une map sans nœud (clé et valeur scalaires, chaînes ou structures de scalaires) garde sa copie
-  du dernier échange en valeurs, typée pour les types prédéclarés courants (`map[string]int`…) :
-  son différentiel ne réencode rien. Les erreurs de la bibliothèque (`errors.New`, `fmt.Errorf` avec `%w`,
+  ne perd pas d'entrée ; retraits appliqués avant les poses, `-0` et `+0` étant une même clé
+  pour Go). Une map sans nœud ni flottant (clé et valeur scalaires, chaînes ou structures de
+  ceux-ci) garde sa copie du dernier échange en valeurs, typée pour les types prédéclarés
+  courants (`map[string]int`…, valeur flottante comprise, comparée au signe près) : son
+  différentiel ne réencode rien. Une clé flottante passe par le chemin encodé : la DÉTECTION
+  d'un changement y compare au bit près (une clé `+0` remplacée par `-0` voyage). Les erreurs de la bibliothèque (`errors.New`, `fmt.Errorf` avec `%w`,
   `errors.Join`, `*strconv.NumError`) voyagent comme des pointeurs, avec leur identité, et ses
   sentinelles (`io.EOF`, `strconv.ErrSyntax`…) sont un même nœud des deux côtés : `err == ErrVide`
   et `errors.Is` valent chez le noteur. Le noteur réécrit ses nœuds en place : identité, partage,
@@ -421,8 +423,12 @@ interfaces de contrainte (`~int | ~float64`) déclarées mais jamais enregistré
   deux sens (`go_synced_vars`) ; les autres restent chez le code soumis et ne voyagent jamais
   (une `var reader = bufio.NewReader(os.Stdin)` n'est pas transportée), mais le serveur les
   PARCOURT à chaque appel (`moodit_rt.Autres`) : un objet du harnais qu'elles gardent
-  (`registre = append(registre, c)`) renvoie les changements qu'un appel ultérieur y fait.
-  Clé flottante d'une map : chemin encodé, comparé au bit près (`-0` n'est pas `+0`). Chacune est un **nœud
+  (`registre = append(registre, c)`) renvoie les changements qu'un appel ultérieur y fait ; ce
+  parcours saute tout type qui ne peut atteindre aucun nœud connu. Une fermeture, un canal ou un
+  `unsafe.Pointer` ne se parcourent pas : si une telle variable peut en garder un (`[]func()`,
+  `chan *Compte`, interface), une réussite est contre-vérifiée par le chemin direct
+  (`go_unsynced_opaque`). Non suivis : un objet gardé dans un type de la bibliothèque à pointeur
+  brut (`sync.Map`) ou derrière une `error`. Chaque variable SYNCHRONISÉE est un **nœud
   partagé**, sous un numéro réservé des deux côtés (comme les sentinelles) : `Ajoute(&Compteur)`
   ou `Pose(&Tab[1])` vise la vraie variable chez le code soumis.
 
