@@ -37,6 +37,26 @@ MAX_WALK_DEPTH = 400
 RECORDS = (K.CLASS_DECL, K.STRUCT_DECL, K.CLASS_TEMPLATE, K.UNION_DECL)
 
 
+def merge_builtin_words(toks):
+    """Mots d'un type de base écrit en plusieurs mots (`unsigned int`, `long long`, `long int`…)
+    réunis en son nom de BUILTIN. FONCTION PURE."""
+    merged = []
+    for tk in toks:
+        if merged and merged[-1] in ("unsigned", "signed", "long", "short", "unsigned long",
+                                     "long long", "unsigned short", "unsigned long long",
+                                     "signed char") \
+                and tk in ("int", "long", "short", "char", "double"):
+            merged[-1] = merged[-1] + " " + tk
+        else:
+            merged.append(tk)
+    canon = {"unsigned": "unsigned int", "signed": "int", "long int": "long",
+             "unsigned long int": "unsigned long", "long long int": "long long",
+             "unsigned long long int": "unsigned long long", "short int": "short",
+             "unsigned short int": "unsigned short", "signed int": "int", "signed long": "long",
+             "signed short": "short", "signed long long": "long long"}
+    return [canon.get(t, t) for t in merged]
+
+
 def explicit(c):
     """Le mot-clé `explicit` précède-t-il le nom (lexeur de clang, jusqu'à la parenthèse) ?"""
     for tok in c.get_tokens():
@@ -155,6 +175,7 @@ class Inv:
                 toks.append(spelling[i:j]); i = j
             else:
                 return None
+        toks = merge_builtin_words(toks)
         pos = [0]
         names = {"::".join(t["ns"] + [t["name"]]): t["usr"] for t in self.types}
         params = [p[1] for p in (tparams or [])]
@@ -172,6 +193,8 @@ class Inv:
                 return ["tp", int(d), int(k)]
             if name in BUILTIN_NAMES:
                 return name
+            if name in ("std::string", "string"):
+                return "string"
             if name not in names:
                 raise ValueError
             args = []
@@ -227,10 +250,16 @@ class Inv:
         toks = [t.spelling for t in ch.get_tokens()]
         if "=" not in toks:
             return None
-        rest = " ".join(toks[toks.index("=") + 1:])
+        after = toks[toks.index("=") + 1:]
         if value:
-            return ["v", int(rest)] if rest.lstrip("-").isdigit() else None
-        return self.ref_dependent(rest.replace(" ", ""), list(previous)) if rest else None
+            # Jetons recollés : `- 1` (deux jetons) est -1 ; `true`/`false` valent 1/0.
+            text = "".join(after)
+            if text in ("true", "false"):
+                return ["v", int(text == "true")]
+            return ["v", int(text)] if text.lstrip("+-").isdigit() else None
+        # Espaces GARDÉS (`unsigned int`, `long long` : mots recollés par ref_dependent).
+        rest = " ".join(after).replace(" :: ", "::").replace("std::basic_string < char >", "std::string")
+        return self.ref_dependent(rest, list(previous)) if rest else None
 
     def tparams_of(self, c):
         out = []

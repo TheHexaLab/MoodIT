@@ -168,11 +168,11 @@ class ExitState:
         # expirée arrivait avec timed_out=False et passait pour une cause concluante : un code
         # lent à compiler se faisait accuser de sabotage.
         self.expired = False
-        # Le pont ne reproduit pas exactement la sémantique du code soumis : objet relayé par
-        # POIGNÉE dont la valeur compte (structure C#, égalité de valeur Java ou C#, type Go
-        # comparé, copié ou affiché), ou harnais Java/Go qui ATTRAPE une erreur (un plantage du
-        # code soumis lui arrive en exception attrapable). Un cas RÉUSSI y est aussi
-        # contre-vérifié (cross_check) — sinon une réponse fausse passait.
+        # Le pont ne reproduit pas exactement la sémantique du code soumis : relais INEXACT C++
+        # (pointeur ou référence vers un scalaire, une enum ou un paramètre de template,
+        # cpp_inexact_relays), ou harnais Java, C# ou Go qui ATTRAPE une erreur (un plantage du
+        # code soumis lui arrive en exception attrapable, harness_catches). Un cas RÉUSSI y est
+        # aussi contre-vérifié (cross_check) — sinon une réponse fausse passait.
         self.verify_pass = False
 
 
@@ -2977,7 +2977,7 @@ def java_transportable(t, tvars, known, students=frozenset(), returning=False):
     return None
 
 
-def java_drop_bridges(methods, general=frozenset(("java.lang.Object",))):
+def java_drop_bridges(methods, general=frozenset(("java.lang.Object",)), erased=True):
     """Méthodes d'une classe sans les PONTS que javac ajoute (`compareTo(java.lang.Object)` à côté
     de `compareTo(Base)`, `Forme copie()` à côté de `Carre copie()`). FONCTION PURE (testée).
 
@@ -2987,7 +2987,12 @@ def java_drop_bridges(methods, general=frozenset(("java.lang.Object",))):
     méthode qui suit une autre de même nom et de même arité dont elle ne diffère que par des
     paramètres EFFACÉS (`general` : java.lang.Object et l'effacement des bornes des variables de
     type du code soumis), ou par le seul type de retour (objet, covariant). Une vraie surcharge
-    `f(Forme)` puis `f(Carre)` reste : `Carre` n'est l'effacement d'aucune borne."""
+    `f(Forme)` puis `f(Carre)` reste : `Carre` n'est l'effacement d'aucune borne.
+
+    `erased=False` (classe sans parent) : seuls les ponts à MÊMES paramètres, qui ne diffèrent que
+    par le retour, sont écartés — `Point clone()` covariant a son pont `Object clone()` même
+    sans parent (clone est une méthode d'Object), et deux méthodes ne peuvent pas différer par le
+    seul retour dans un source Java ; `f(Integer)` puis `f(Object)` y est une vraie surcharge."""
     kept = []
     for method in methods:
         ret, name, types = method[0], method[1], method[2]
@@ -2997,6 +3002,8 @@ def java_drop_bridges(methods, general=frozenset(("java.lang.Object",))):
                 continue
             same_params = list(other[2]) == list(types)
             if same_params and other[0] == ret:
+                continue
+            if not erased and not same_params:
                 continue
             if all(a == b or (a in general and b not in JAVA_PRIMITIVE_TYPES)
                    for a, b in zip(types, other[2])) and (
@@ -3130,13 +3137,13 @@ def java_api_model(javap, klass, harness):
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
             if "default" in member["mods"]:
                 defaults_of[src].add(key)
-        # javac n'ajoute un pont que pour redéfinir la méthode d'un SUPERTYPE (générique ou à
-        # retour covariant) : une classe sans parent n'en a aucun, et `f(Integer)` suivie de
-        # `f(Object)` y est une vraie surcharge (écartée à tort, le harnais `f("x")` ne compilait
-        # plus — et la sonde de publication bloquait la question).
+        # Pont à paramètres EFFACÉS : seulement pour redéfinir la méthode générique d'un
+        # SUPERTYPE du code soumis — sans parent, `f(Integer)` suivie de `f(Object)` est une
+        # vraie surcharge (écartée à tort, le harnais `f("x")` ne compilait plus). Le pont de
+        # retour covariant reste écarté partout (`clone()` redéfinit Object::clone).
         parented = bool(header["implements"]) or bool(
             header["extends"] and java_type_base(header["extends"]) != "java.lang.Object")
-        apis[src] = (ctors, java_drop_bridges(instance, general) if parented else instance)
+        apis[src] = (ctors, java_drop_bridges(instance, general, erased=parented))
         own_statics[src] = dedupe_signatures(statics)
         privates[src] = hidden
 
@@ -4494,7 +4501,14 @@ def harness_catches(harness, language):
     réussissait donc par RPC sur une récursion sans garde, que le direct note fausse : ses
     réussites sont contre-vérifiées (ExitState.verify_pass). Large exprès."""
     word = {"java": r"\bcatch\b", "csharp": r"\bcatch\b", "go": r"\brecover\b"}[language]
-    return bool(re.search(word, blank_code(harness or "", backticks=(language == "go"))))
+    # C# : texte BRUT, sans blanchiment — blank_code ne connaît pas les chaînes verbatim
+    # (`@"C:\"` : la barre finale y était lue comme un échappement, et tout le harnais qui
+    # suit blanchi, son `catch` compris). Un `catch` dans un commentaire ou une chaîne ne fait
+    # qu'ajouter une contre-vérification.
+    text = harness or ""
+    if language != "csharp":
+        text = blank_code(text, backticks=(language == "go"))
+    return bool(re.search(word, text))
 
 
 # ───────────────────── Go : inventaire go/types, miroirs, transport par réflexion ─────────────────────
@@ -7287,22 +7301,26 @@ def cs_stub_source(model, main=None):
                 target = '"-"' if fd["static"] else self_expr
                 value_self = value and not fd["static"]
                 ft = fd["type"]
-                if (not value and not fd["static"] and not fd["readonly"] and isinstance(ft, tuple)
+                if ((fd["static"] or not value) and not fd["readonly"] and isinstance(ft, tuple)
                         and ft[0] == "t" and model[ft[1]]["kind"] == "struct"):
-                    # Champ STRUCTURE modifiable d'une classe : rendu PAR RÉFÉRENCE à une copie
-                    # locale, réécrite au serveur avant la requête suivante (MooditRpc.Attend).
-                    # En propriété ordinaire, `r.P.Y = 4` ne compilait pas (CS1612) ; `var p =
-                    # r.P; p.Y = 4;` copie, et laisse le champ intact, comme en C#.
+                    # Champ STRUCTURE modifiable d'une classe (ou statique) : rendu PAR RÉFÉRENCE
+                    # à une copie locale, réécrite au serveur avant la requête suivante
+                    # (MooditRpc.Attend). En propriété ordinaire, `r.P.Y = 4` ne compilait pas
+                    # (CS1612) ; `var p = r.P; p.Y = 4;` copie, et laisse le champ intact, comme
+                    # en C#. Un champ d'INSTANCE d'une structure ne le peut pas (`ref` vers un
+                    # champ de `this` interdit dans une structure) : propriété ordinaire.
                     c, v, k = "__mooditC%d" % fd["tok"], "__mooditV%d" % fd["tok"], fd["tok"]
-                    out.append("%sinternal %s %s;" % (ind, typ, c))
-                    out.append("%sinternal string %s;" % (ind, v))
+                    st = "static " if fd["static"] else ""
+                    key_expr = '"-"' if fd["static"] else target
+                    out.append("%sinternal %s%s %s;" % (ind, st, typ, c))
+                    out.append("%sinternal %sstring %s;" % (ind, st, v))
                     out.append(
-                        '%spublic ref %s @%s { get { string e; %s = %s.R<%s>(%s.Lire(%s, "%d", %s, out e)); '
-                        '%s = %s.EtatDe(%s); %s.Attend(%s + ":%d", () => { string s = %s.EtatDe(%s); '
+                        '%spublic %sref %s @%s { get { string e; %s = %s.R<%s>(%s.Lire(%s, "%d", %s, out e)); '
+                        '%s = %s.EtatDe(%s); %s.Attend(%s + ":%s:%d", () => { string s = %s.EtatDe(%s); '
                         'if (s != %s) { string e2; %s.Ecrire(%s, "%d", %s, %s, out e2); %s = s; } }); '
                         'return ref %s; } }' % (
-                            ind, typ, fd["name"], c, CS_RT, typ, CS_RT, ty, k, target,
-                            v, CS_RT, c, CS_RT, target, k, CS_RT, c,
+                            ind, st, typ, fd["name"], c, CS_RT, typ, CS_RT, ty, k, target,
+                            v, CS_RT, c, CS_RT, key_expr, t["id"], k, CS_RT, c,
                             v, CS_RT, ty, k, target, c, v, c))
                     continue
                 parts = ["get { %s }" % cs_relay_body(
@@ -7345,14 +7363,23 @@ def cs_stub_source(model, main=None):
                                                          cs_relay_body(call, ret, ctx, value)))
                 continue
             it = model[iref[1]]
-            for m in it["methods"]:
+            # Mêmes arités que la déclaration de l'interface (cs_exact_first, members) : un
+            # paramètre optionnel y déclare aussi `F(int)`, que la classe relais doit fournir
+            # (CS0535 sinon : noteur cassé pour toute interface à paramètre optionnel).
+            done = set()
+            for m, n in cs_exact_first(it["methods"]):
                 if m["static"]:
                     continue
                 ret = cs_subst(m["ret"], iref[2])
                 ps = [cs_subst(p, iref[2]) for p, _ in m["params"]]
                 if ret is None or None in ps or not cs_ok(ret, model) or not all(cs_ok(p, model) for p in ps):
                     continue
-                mctx = ctx.with_method([n for n, _ in m["gparams"]])
+                ps = ps[:n]
+                mctx = ctx.with_method([g for g, _ in m["gparams"]])
+                sig = (m["name"], len(m["gparams"]), tuple(cs_render(p, mctx) for p in ps))
+                if sig in done:
+                    continue
+                done.add(sig)
                 decl = ", ".join("%s a%d" % (cs_render(p, mctx), k) for k, p in enumerate(ps))
                 mg = ("%s.Mg(%s)" % (CS_RT, ", ".join("typeof(@%s)" % g for g, _ in m["gparams"]))
                       if m["gparams"] else "null")
@@ -9700,9 +9727,21 @@ class CppModel:
             nt = len(t["tparams"])
             t["methods"] = [m for m in t["methods"] if self.entry_ok(m, nt, True)]
             t["ctors"] = [c for c in t["ctors"] if self.params_ok(c.get("params"), nt)]
+            # Champ RÉFÉRENCE (`int &cible;`, `const std::string &nom;`) : vu comme l'objet visé
+            # — `Champ<int &>` ne compilait pas (valeurs par défaut), et une référence const
+            # n'est pas const-qualifiée pour clang (le serveur écrivait `s->nom = v`). Une
+            # référence const est en lecture seule ; une `&&` est écartée.
+            for f in t["fields"]:
+                ft = f.get("type")
+                if isinstance(ft, list) and len(ft) == 2 and ft[0] in ("ref", "cref"):
+                    f["type"] = ft[1]
+                    f["reference"] = True  # pas d'initialisation d'agrégat relayée
+                    if ft[0] == "cref":
+                        f["const"] = True
             t["fields"] = [f for f in t["fields"]
                            if cpp_name_ok(f.get("name")) and self.ref_ok(f.get("type"), nt, 0)
-                           and f.get("type") != "void"]
+                           and f.get("type") != "void"
+                           and not (isinstance(f.get("type"), list) and f["type"][0] == "rref")]
             # TOUTES les bases qui sont des types soumis, avec leur accès et leur virtualité : le
             # bouchon reproduit la hiérarchie telle quelle (la recherche des noms du harnais est
             # celle du code soumis). Une base de la bibliothèque standard parmi
@@ -10479,9 +10518,14 @@ def cpp_inexact_relays(model, harness):
     scalaire rendue (écriture à travers perdue). FONCTION PURE (testée)."""
     def inexact(entry):
         refs = [p[0] for p in entry.get("params", [])] + [entry.get("ret")]
-        return any(r is not None and not isinstance(r, str) and len(r) == 2 and isinstance(r[1], str)
-                   and (r[0] in ("ptr", "cptr") or (r[0] == "ref" and r is entry.get("ret")))
-                   for r in refs)
+        return any(r is not None and not isinstance(r, str) and len(r) == 2 and (
+            (isinstance(r[1], str) and (r[0] in ("ptr", "cptr") or (r[0] == "ref" and r is entry.get("ret"))))
+            # Référence NON CONSTANTE vers une enum, ou vers un paramètre de template (scalaire
+            # une fois instancié) : l'argument n'est pas réécrit chez le harnais (moodit::Ref
+            # ne vise qu'un scalaire nommé) — une écriture perdue ferait passer un code faux.
+            or (r[0] in ("ref", "ptr") and isinstance(r[1], list) and (
+                r[1][0] == "tp" or (r[1][0] == "t" and model.types[r[1][1]]["kind"] == "enum"))))
+            for r in refs)
     entries = [(f["name"], f) for f in model.functions]
     for t in model.types.values():
         if t["kind"] != "enum":
@@ -10680,7 +10724,7 @@ def cpp_class_body(model, t):
             ctors = [{"params": [], "implicit": True}]
             # Agrégat : un constructeur par champs, dans l'ordre (`V{1, 2}`).
             inst = [f for f in t["fields"] if not f.get("static")]
-            if (inst and not t.get("bases_all") and all(not f.get("const") for f in inst)
+            if (inst and not t.get("bases_all") and all(not f.get("const") and not f.get("reference") for f in inst)
                     and all(cpp_aggregate_field_ok(f["type"]) for f in inst)):
                 ctors.append({"params": [[f["type"], True] for f in inst], "aggregate": True})
         for k, c in enumerate(ctors):
@@ -11083,6 +11127,10 @@ class CppServer:
         if tag in ("cref", "ref", "rref") and isinstance(r[1], str):
             if tag == "cref":
                 return self.read(r[1], var)
+            if tag == "rref":
+                # `int &&`, `std::string &&` : une valeur TEMPORAIRE (prvalue) s'y lie.
+                lines, ex = self.read(r[1], var)
+                return lines, "static_cast<%s>(%s)" % (self.cpp(r[1]), ex)
             raise ValueError("référence à un scalaire")
         if tag == "t" and m.types[r[1]]["kind"] == "enum":
             return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = (%s) moodit_lit_ll(moodit_jeton());" % (self.cpp(r), var, self.cpp(r))], var)
@@ -11274,7 +11322,7 @@ class CppServer:
         if not t["has_user_ctor"]:
             ctors = [{"params": []}]
             inst = [f for f in t["fields"] if not f.get("static")]
-            if (inst and not t.get("bases_all") and all(not f.get("const") for f in inst)
+            if (inst and not t.get("bases_all") and all(not f.get("const") and not f.get("reference") for f in inst)
                     and all(cpp_aggregate_field_ok(f["type"]) for f in inst)):
                 ctors.append({"params": [[f["type"], True] for f in inst], "aggregate": True})
         for ci_, c in enumerate(ctors):
@@ -11649,15 +11697,20 @@ def cpp_parse_spelling(model, spelling):
             args = []
             if pos[0] < len(toks) and toks[pos[0]] == "<":
                 pos[0] += 1
-                while True:
-                    args.append(one())
-                    if toks[pos[0]] == ",":
-                        pos[0] += 1
-                        continue
-                    if toks[pos[0]] == ">":
-                        pos[0] += 1
-                        break
-                    raise ValueError
+                # `B<>` : clang n'écrit pas les arguments égaux à leur défaut (`B<int>` y est
+                # relu `B<>`) — les défauts sont repris par cpp_full_args.
+                if toks[pos[0]] == ">":
+                    pos[0] += 1
+                else:
+                    while True:
+                        args.append(one())
+                        if toks[pos[0]] == ",":
+                            pos[0] += 1
+                            continue
+                        if toks[pos[0]] == ">":
+                            pos[0] += 1
+                            break
+                        raise ValueError
             r = ["t", names[name], args]
         else:
             raise ValueError(name)
@@ -12318,8 +12371,8 @@ def substitute_placeholders(case_dir, mapping):
 #
 # Ce chemin est FALSIFIABLE (le harnais y est dans le processus étudiant) et ne sert donc
 # qu'à DOUTER : son « vrai » ne fait jamais réussir un cas, il l'envoie en relecture. Seule
-# exception, la réussite CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont
-# la sémantique de valeur compte, ou harnais qui attrape une erreur) : le noteur a déjà réussi, et le « vrai » direct la garde —
+# exception, la réussite CONTRE-VÉRIFIÉE (ExitState.verify_pass : relais inexact C++, ou harnais
+# qui attrape une erreur) : le noteur a déjà réussi, et le « vrai » direct la garde —
 # un code qui forge ce « vrai » retrouve la réussite qu'il avait sans contre-vérification. Un code
 # soumis qui le forge n'obtient que ce qu'il obtient déjà en ne fournissant pas l'API de l'énoncé.
 # Il voit en revanche le harnais de CE cas, après son verdict RPC : aucune sortie de ce chemin ne
@@ -12332,12 +12385,12 @@ DIRECT_NO_BUILD = ("Contre-vérification impossible : le chemin du noteur a tour
                    "soumis ne compile pas avec le harnais appelé directement")
 DIRECT_BUILD_DISAGREES = ("Contre-vérification en désaccord : le code soumis ne compile pas seul, "
                           "mais compile avec le harnais appelé directement")
-# Réussite du noteur CONTRE-VÉRIFIÉE (ExitState.verify_pass : objet relayé par poignée dont la
-# sémantique de valeur compte) que le chemin direct n'accorde pas. Le code soumis compile et le
+# Réussite du noteur CONTRE-VÉRIFIÉE (ExitState.verify_pass : relais inexact C++, ou harnais
+# qui attrape une erreur) que le chemin direct n'accorde pas. Le code soumis compile et le
 # harnais a tourné : ni une API absente, ni un échec — à trancher par l'enseignant.
 DIRECT_PASS_DISAGREES = ("Contre-vérification en désaccord : le noteur, dont le pont ne reproduit "
-                         "pas exactement le code soumis (objets par poignée, ou erreur du code "
-                         "soumis attrapée par le harnais), a réussi ce cas, mais appelé "
+                         "pas exactement le code soumis (pointeur ou référence C++, ou erreur du "
+                         "code soumis attrapée par le harnais), a réussi ce cas, mais appelé "
                          "directement le harnais rend faux — à vérifier par l'enseignant")
 DIRECT_PASS_UNCONFIRMED = ("Contre-vérification inachevée : le noteur, dont le pont ne reproduit "
                            "pas exactement le code soumis, a réussi ce cas, mais le harnais appelé "
@@ -12851,11 +12904,10 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return outcome, compile_error
     if (outcome is not None and outcome.passed and verify_pass and outcome.ran
             and not (outcome.skipped or outcome.timed_out or outcome.killed or outcome.cause)):
-        # Objet relayé par poignée dont la sémantique de VALEUR compte (ExitState.verify_pass :
-        # structure C#, égalité de valeur Java ou C#, type Go comparé ou copié) : la réussite du noteur
-        # ne vaut que si le chemin direct, sémantique réelle, l'accorde. Son jeton
-        # n'est pas secret : un faussaire qui l'imite garde la réussite, mais une réponse
-        # honnêtement fausse (copie attendue, partage obtenu) ne passe plus.
+        # Pont inexact (ExitState.verify_pass : relais inexact C++, harnais qui attrape une
+        # erreur) : la réussite du noteur ne vaut que si le chemin direct, sémantique réelle,
+        # l'accorde. Son jeton n'est pas secret : un faussaire qui l'imite garde la réussite,
+        # mais une réponse honnêtement fausse (écriture perdue, plantage attrapé) ne passe plus.
         verdict, diag = direct()
         if verdict == DIRECT_PASS:
             return outcome, compile_error

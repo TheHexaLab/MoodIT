@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"reflect"
@@ -126,6 +127,17 @@ type info struct {
 	// tous les nœuds atteints, la réflexion par visite coûtait l'essentiel du temps.
 	mem     []byte // mémoire de la région (nil : map)
 	carte   bool   // nœud map
+	// Map dont clé et valeur n'atteignent aucun nœud : son contenu au dernier échange est
+	// gardé en VALEURS (copie), comparées sans réencodage — encoder chaque entrée en hexadécimal
+	// à chaque appel rendait 5 000 ajouts à une map[string]int trente fois plus lents qu'à une
+	// slice. nil : à renvoyer en entier.
+	simple bool
+	copie  map[interface{}]interface{}
+	// Map de types prédéclarés courants (map[string]int…) : copie TYPÉE et comparaison sans
+	// réflexion par entrée (rapides) ; `rt` est son type sans nom.
+	rapide *rapideT
+	rt     reflect.Type
+	copieT any
 	feuille bool   // la région n'atteint aucun autre nœud
 	brut    bool   // la région est sans pointeur (plage d'octets)
 }
@@ -180,7 +192,14 @@ func inscrit(id int, v reflect.Value) *info {
 	case reflect.Slice:
 		n.base, n.taille = v.Pointer(), uintptr(v.Cap())*v.Type().Elem().Size()
 	}
-	if n.carte = v.Kind() == reflect.Map; !n.carte {
+	if n.carte = v.Kind() == reflect.Map; n.carte {
+		n.simple = sansNoeud(v.Type().Key()) && sansNoeud(v.Type().Elem())
+		kt, et := v.Type().Key(), v.Type().Elem()
+		if kt.PkgPath() == "" && et.PkgPath() == "" && kt.Name() != "" && et.Name() != "" {
+			n.rt = reflect.MapOf(kt, et)
+			n.rapide = rapides[n.rt]
+		}
+	} else {
 		n.mem = octets(v)
 		n.feuille, n.brut = sansNoeud(v.Type().Elem()), brut(v.Type().Elem())
 	}
@@ -710,6 +729,10 @@ func (e *enc) element(n *info, v reflect.Value, i int, seul bool) {
 // sait ; seules les clés posées ou retirées partent. La map n'est jamais vidée chez l'autre : un
 // parcours du harnais en cours ne perd pas ses entrées.
 func (e *enc) carte(id int, n *info) {
+	if n.simple {
+		e.carteSimple(id, n)
+		return
+	}
 	v := n.v
 	kids := []int{}
 	e.kids = &kids
@@ -772,6 +795,220 @@ func (e *enc) carte(id int, n *info) {
 	} else {
 		n.entrees = cur
 	}
+}
+
+// Map sans nœud : rien à visiter (le relevé s'arrête là), et le différentiel se calcule sur les
+// valeurs. Une clé qui n'est pas égale à elle-même (NaN) rend le différentiel impossible : la
+// map repart en entier.
+func (e *enc) carteSimple(id int, n *info) {
+	if e.releve || e.err != "" {
+		return
+	}
+	if n.rapide != nil {
+		e.carteRapide(id, n)
+		return
+	}
+	v := n.v
+	var poses []reflect.Value
+	vues, dup := 0, false
+	it := v.MapRange()
+	for it.Next() {
+		k := it.Key().Interface()
+		if k != k {
+			dup = true
+			break
+		}
+		if n.copie == nil {
+			continue
+		}
+		old, ok := n.copie[k]
+		if ok {
+			vues++
+		}
+		if !ok || old != it.Value().Interface() {
+			poses = append(poses, it.Key())
+		}
+	}
+	if n.copie != nil && !dup && len(poses) == 0 && vues == len(n.copie) {
+		return
+	}
+	muet := e.muet
+	e.muet = 0
+	defer func() { e.muet = muet }()
+	e.ecris("x" + itoa(id) + ":")
+	if n.copie == nil || dup {
+		e.ecris("e" + itoa(v.Len()) + ":")
+		it := v.MapRange()
+		for it.Next() {
+			e.valeur(it.Key())
+			e.valeur(it.Value())
+		}
+		n.copie = nil
+		if !dup {
+			n.copie = copieDe(v)
+		}
+		return
+	}
+	var retirees []interface{}
+	if vues < len(n.copie) {
+		for k := range n.copie {
+			if !v.MapIndex(reflect.ValueOf(k)).IsValid() {
+				retirees = append(retirees, k)
+			}
+		}
+	}
+	e.ecris("d" + itoa(len(poses)) + "," + itoa(len(retirees)) + ":")
+	for _, k := range poses {
+		val := v.MapIndex(k)
+		e.valeur(k)
+		e.valeur(val)
+		n.copie[k.Interface()] = val.Interface()
+	}
+	kt := v.Type().Key()
+	for _, k := range retirees {
+		e.valeur(reflect.ValueOf(k).Convert(kt))
+		delete(n.copie, k)
+	}
+}
+
+// Opérations TYPÉES d'une map de types prédéclarés : différentiel et copie sans réflexion par
+// entrée (une map[string]int de 10 000 entrées visitée à chaque appel coûtait l'essentiel du temps).
+type rapideT struct {
+	diff  func(cur, old any) (poses, retirees []any, nan bool)
+	clone func(cur any) any
+}
+
+var rapides = map[reflect.Type]*rapideT{}
+
+func rapideDe[K comparable, V comparable]() {
+	rapides[reflect.TypeOf(map[K]V(nil))] = &rapideT{
+		diff: func(c, o any) (p, r []any, nan bool) {
+			cm := c.(map[K]V)
+			om, _ := o.(map[K]V)
+			vues := 0
+			for k, v := range cm {
+				if k != k {
+					return nil, nil, true
+				}
+				ov, ok := om[k]
+				if ok {
+					vues++
+				}
+				if !ok || ov != v {
+					p = append(p, k)
+				}
+			}
+			if vues < len(om) {
+				for k := range om {
+					if _, ok := cm[k]; !ok {
+						r = append(r, k)
+					}
+				}
+			}
+			return p, r, false
+		},
+		clone: func(c any) any { return maps.Clone(c.(map[K]V)) },
+	}
+}
+
+func rapidesDe[K comparable]() {
+	rapideDe[K, int]()
+	rapideDe[K, int64]()
+	rapideDe[K, int32]()
+	rapideDe[K, uint8]()
+	rapideDe[K, float64]()
+	rapideDe[K, string]()
+	rapideDe[K, bool]()
+}
+
+func init() {
+	rapidesDe[string]()
+	rapidesDe[int]()
+	rapidesDe[int64]()
+	rapidesDe[int32]()
+	rapidesDe[uint8]()
+	rapidesDe[float64]()
+	rapidesDe[bool]()
+}
+
+func (e *enc) carteRapide(id int, n *info) {
+	v := n.v
+	cur := v.Convert(n.rt).Interface()
+	if n.copieT == nil {
+		e.carteEntiere(id, n)
+		return
+	}
+	poses, retirees, nan := n.rapide.diff(cur, n.copieT)
+	if nan {
+		e.carteEntiere(id, n)
+		return
+	}
+	if len(poses) == 0 && len(retirees) == 0 {
+		return
+	}
+	muet := e.muet
+	e.muet = 0
+	defer func() { e.muet = muet }()
+	kt := v.Type().Key()
+	old := reflect.ValueOf(n.copieT)
+	cv := reflect.ValueOf(cur)
+	e.ecris("x" + itoa(id) + ":d" + itoa(len(poses)) + "," + itoa(len(retirees)) + ":")
+	for _, k := range poses {
+		kv := reflect.ValueOf(k)
+		e.valeur(kv.Convert(kt))
+		e.valeur(v.MapIndex(kv.Convert(kt)))
+		old.SetMapIndex(kv, cv.MapIndex(kv)) // copie tenue à jour entrée par entrée
+	}
+	for _, k := range retirees {
+		kv := reflect.ValueOf(k)
+		e.valeur(kv.Convert(kt))
+		old.SetMapIndex(kv, reflect.Value{})
+	}
+}
+
+// Map rapide envoyée EN ENTIER (premier échange, clé NaN) ; copie typée gardée sauf clé NaN.
+func (e *enc) carteEntiere(id int, n *info) {
+	v := n.v
+	muet := e.muet
+	e.muet = 0
+	defer func() { e.muet = muet }()
+	e.ecris("x" + itoa(id) + ":e" + itoa(v.Len()) + ":")
+	nan := false
+	it := v.MapRange()
+	for it.Next() {
+		if k := it.Key(); !k.Equal(k) {
+			nan = true
+		}
+		e.valeur(it.Key())
+		e.valeur(it.Value())
+	}
+	n.copieT = nil
+	if !nan {
+		n.copieT = n.rapide.clone(v.Convert(n.rt).Interface())
+	}
+}
+
+// Copie typée après réception (même état des deux côtés) ; nil sur une clé NaN.
+func recopieRapide(n *info) {
+	cur := n.v.Convert(n.rt).Interface()
+	if _, _, nan := n.rapide.diff(cur, nil); nan {
+		n.copieT = nil
+		return
+	}
+	n.copieT = n.rapide.clone(cur)
+}
+
+func copieDe(v reflect.Value) map[interface{}]interface{} {
+	c := make(map[interface{}]interface{}, v.Len())
+	it := v.MapRange()
+	for it.Next() {
+		k := it.Key().Interface()
+		if k != k {
+			return nil
+		}
+		c[k] = it.Value().Interface()
+	}
+	return c
 }
 
 func egales(a, b map[string]string) bool {
@@ -1237,6 +1474,56 @@ func (d *dec) carte(n *info) {
 		}
 		// Clés disparues retirées une à une : la map n'est pas vidée (un parcours du harnais en
 		// cours sauterait des entrées).
+		if n.rapide != nil && n.copieT != nil && !dup {
+			// Même logique, sur la copie typée.
+			old := reflect.ValueOf(n.copieT)
+			kept := make(map[interface{}]bool, len(ps))
+			for _, p := range ps {
+				kept[p.k.Interface()] = true
+			}
+			it := old.MapRange()
+			for it.Next() {
+				if !kept[it.Key().Interface()] {
+					v.SetMapIndex(it.Key().Convert(kt), reflect.Value{})
+				}
+			}
+			for _, p := range ps {
+				ov := old.MapIndex(p.k.Convert(n.rt.Key()))
+				if !ov.IsValid() || !ov.Equal(p.e.Convert(n.rt.Elem())) {
+					v.SetMapIndex(p.k, p.e)
+				}
+			}
+			recopieRapide(n)
+			return
+		}
+		if n.rapide != nil {
+			if v.Len() > 0 {
+				v.Clear()
+			}
+			for _, p := range ps {
+				v.SetMapIndex(p.k, p.e)
+			}
+			recopieRapide(n)
+			return
+		}
+		if n.simple && n.copie != nil && !dup {
+			kept := make(map[interface{}]bool, len(ps))
+			for _, p := range ps {
+				kept[p.k.Interface()] = true
+			}
+			for k := range n.copie {
+				if !kept[k] {
+					v.SetMapIndex(reflect.ValueOf(k).Convert(kt), reflect.Value{})
+				}
+			}
+			for _, p := range ps {
+				if old, ok := n.copie[p.k.Interface()]; !ok || old != p.e.Interface() {
+					v.SetMapIndex(p.k, p.e)
+				}
+			}
+			n.copie = copieDe(v)
+			return
+		}
 		if n.entrees != nil && !dup {
 			for ks := range n.entrees {
 				if _, ok := neuf[ks]; !ok {
@@ -1258,28 +1545,57 @@ func (d *dec) carte(n *info) {
 		} else {
 			n.entrees = neuf
 		}
+		if n.simple {
+			n.entrees, n.copie = nil, copieDe(v)
+		}
 	case 'd':
 		x := d.entiers(corps, 2)
 		if d.err != "" || x[0] > len(d.s) || x[1] > len(d.s) {
 			d.echec("différentiel de map")
 			return
 		}
+		type pose struct {
+			k, e   reflect.Value
+			ks, vs string
+		}
+		poses := make([]pose, 0, x[0])
 		for i := 0; i < x[0] && d.err == ""; i++ {
 			kv, ks := d.lu(kt)
 			ev, vs := d.lu(et)
-			if d.err == "" {
-				v.SetMapIndex(kv, ev)
-				if n.entrees != nil {
-					n.entrees[ks] = vs
-				}
-			}
+			poses = append(poses, pose{kv, ev, ks, vs})
 		}
+		// Retraits AVANT les poses : une clé `-0` posée et la clé `+0` retirée sont la même
+		// clé pour Go — dans l'autre ordre, le retrait effaçait l'entrée tout juste posée.
 		for i := 0; i < x[1] && d.err == ""; i++ {
 			kv, ks := d.lu(kt)
 			if d.err == "" {
 				v.SetMapIndex(kv, reflect.Value{})
 				delete(n.entrees, ks)
+				if n.copie != nil {
+					delete(n.copie, kv.Interface())
+				}
+				if n.copieT != nil {
+					reflect.ValueOf(n.copieT).SetMapIndex(kv.Convert(n.rt.Key()), reflect.Value{})
+				}
 			}
+		}
+		if d.err != "" {
+			return
+		}
+		for _, p := range poses {
+			v.SetMapIndex(p.k, p.e)
+			if n.entrees != nil {
+				n.entrees[p.ks] = p.vs
+			}
+			if n.copie != nil {
+				n.copie[p.k.Interface()] = p.e.Interface()
+			}
+			if n.copieT != nil {
+				reflect.ValueOf(n.copieT).SetMapIndex(p.k.Convert(n.rt.Key()), p.e.Convert(n.rt.Elem()))
+			}
+		}
+		if n.rapide != nil && n.copieT == nil {
+			recopieRapide(n)
 		}
 	default:
 		d.echec("contenu de map")
@@ -1315,7 +1631,24 @@ func (d *dec) majs() {
 var (
 	vars    []reflect.Value
 	inclues []bool
+	// Numéro RÉSERVÉ de chaque variable incluse, nœud partagé des deux côtés (101, 103… : au-
+	// dessus des sentinelles, sous les numéros attribués) : `Ajoute(&Compteur)` vise la VRAIE
+	// variable chez le serveur — synchronisée par valeur, elle y avait une copie indépendante
+	// du pointeur, et l'une des deux écritures se perdait. 0 : au-delà, synchronisée par valeur.
+	varIds []int
 )
+
+// Inscrit les variables incluses comme nœuds partagés (même numéro des deux côtés), après
+// l'ouverture : leur contenu part au premier échange (instantané vide).
+func partageVars() {
+	varIds = make([]int, len(vars))
+	for i, v := range vars {
+		if id := 101 + 2*i; inclues[i] && id < 1000 && v.CanAddr() {
+			inscrit(id, v.Addr())
+			varIds[i] = id
+		}
+	}
+}
 
 func Vars(ptrs ...any) {
 	for _, p := range ptrs {
@@ -1349,7 +1682,12 @@ func transportable(t reflect.Type, vu map[reflect.Type]bool) bool {
 
 func (e *enc) lesVars() {
 	for i, v := range vars {
-		if inclues[i] {
+		if !inclues[i] {
+			continue
+		}
+		if varIds != nil && varIds[i] > 0 {
+			e.valeur(v.Addr()) // le nœud de la variable : son contenu suit s'il a changé
+		} else {
 			e.valeur(v)
 		}
 	}
@@ -1357,7 +1695,13 @@ func (e *enc) lesVars() {
 
 func (d *dec) lesVars() {
 	for i, v := range vars {
-		if inclues[i] && d.err == "" {
+		if !inclues[i] || d.err != "" {
+			continue
+		}
+		if varIds != nil && varIds[i] > 0 {
+			// Pointeur lu puis écarté : la variable est mise à jour EN PLACE par son nœud.
+			d.valeur(reflect.New(v.Addr().Type()).Elem())
+		} else {
 			d.valeur(v)
 		}
 	}
@@ -1428,6 +1772,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 				marques.WriteString("0")
 			}
 		}
+		partageVars()
 		e := nouvelEnc()
 		e.lesVars()
 		e.vide()
@@ -1539,6 +1884,7 @@ func ouvre() {
 	for i := range vars {
 		inclues[i] = parts[0][i] == '1'
 	}
+	partageVars()
 	d := &dec{s: parts[1]}
 	d.lesVars()
 	d.majs()

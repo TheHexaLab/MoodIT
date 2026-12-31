@@ -6602,9 +6602,9 @@ class DirectCrossCheckTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         return result, calls
 
-    def test_csharp_struct_success_is_cross_checked(self):
-        # Objet visé = structure C# (verify_pass) : la réussite du noteur (bouchon classe,
-        # partage par référence) n'est gardée que si le chemin direct l'accorde.
+    def test_a_cross_checked_success_needs_the_direct_path(self):
+        # verify_pass posé (harnais C# qui attrape une erreur, harness_catches) : la réussite du
+        # noteur n'est gardée que si le chemin direct l'accorde.
         state = supervisor.ExitState(0)
         state.verify_pass = True
         passed = self.outcome(passed=True, detail="")
@@ -6635,7 +6635,7 @@ class DirectCrossCheckTest(unittest.TestCase):
         (out, err), _ = self.run_cross(passed, None, (supervisor.DIRECT_PASS, None),
                                        language="csharp", state=state)
         self.assertIs(passed, out)
-        # Sans structure : une réussite n'est jamais contre-vérifiée.
+        # Sans verify_pass : une réussite n'est jamais contre-vérifiée.
         (out, _), calls = self.run_cross(passed, None, (supervisor.DIRECT_FAIL, None), language="csharp")
         self.assertIs(passed, out)
         self.assertEqual([], calls)
@@ -7150,6 +7150,19 @@ class JavaOopProxyTest(unittest.TestCase):
         # Le pont de Base (qui a un parent) reste écarté.
         self.assertEqual([("int", "compareTo", ["Base"])], shapes["Base"]["methods"])
 
+    def test_covariant_clone_bridge_is_dropped_without_parent(self):
+        """`Point clone()` covariant dans une classe SANS parent : javac ajoute quand même le
+        pont `Object clone()` (clone redéfinit Object::clone). Recopié, il donnait deux
+        `clone()` au bouchon — « method clone() is already defined », noteur cassé."""
+        javap = "\n".join([
+            'Compiled from "S.java"', "class Point {", "  Point(int);", "  public int x();",
+            "  public Point clone();",
+            "  public java.lang.Object clone() throws java.lang.CloneNotSupportedException;",
+            "}", ""])
+        shapes = {t["name"]: t for t in supervisor.java_api_model(
+            javap, "Point", "return new Point(1).clone().x() == 1;")[1]}
+        self.assertEqual([("int", "x", []), ("Point", "clone", [])], shapes["Point"]["methods"])
+
     def test_stub_reproduces_the_hierarchy(self):
         javap = "\n".join([
             'Compiled from "S.java"', "interface Forme {", "  public abstract double aire();",
@@ -7493,6 +7506,9 @@ class CsharpReflectionStubTest(unittest.TestCase):
         self.assertIn('verbe == "msg"', server)
         self.assertTrue(supervisor.harness_catches("try { f(); } catch (Exception) { return true; }",
                                                    "csharp"))
+        # Après une chaîne verbatim qui finit par une barre oblique : le `catch` reste vu.
+        self.assertTrue(supervisor.harness_catches(
+            'string p = @"C:\\";\ntry { f(); return false; } catch (Exception) { return true; }', "csharp"))
 
     def test_exact_arity_wins_over_an_omitted_optional(self):
         """`F(int a, int b = 10)` déclarée AVANT `F(int a)` : l'arité 1 revient à la vraie
@@ -7516,7 +7532,7 @@ class CsharpReflectionStubTest(unittest.TestCase):
         stub = supervisor.cs_stub_source(supervisor.cs_api_model(dump))
         self.assertIn("internal global::@Point __mooditC5;", stub)
         self.assertIn("public ref global::@Point @P { get {", stub)
-        self.assertIn('Attend("o" + MooditH + ":5"', stub)
+        self.assertIn('Attend("o" + MooditH + ":3:5"', stub)
         self.assertIn("return ref __mooditC5; } }", stub)
         # En lecture seule : propriété ordinaire (une écriture ne compile pas non plus en C#).
         self.assertNotIn("__mooditC6", stub)
@@ -7589,6 +7605,61 @@ class CsharpReflectionStubTest(unittest.TestCase):
             done = subprocess.run(["mcs", "-main:MooditGrader", "-out:" + os.path.join(tmp, "n.exe"), path],
                                   capture_output=True, text=True)
             self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+
+    @unittest.skipUnless(shutil.which("mcs") and shutil.which("mono"), "mcs et mono requis")
+    def test_real_pair_relays_exceptions_struct_fields_and_optional_interfaces(self):
+        """Couple RÉEL noteur/serveur sous mono (image C#) : exception soumise attrapée par son
+        type et ses membres, champ structure écrit par référence (`r.P.Y = 4`, statique compris),
+        interface à paramètre optionnel (implémentations explicites de chaque arité)."""
+        student = "\n".join([
+            "using System;",
+            "public class Solde : InvalidOperationException { public int Manque;",
+            "    public Solde(string m, int k) : base(m) { Manque = k; } }",
+            "public class Compte { public void Retirer(int m) { if (m > 10) throw new Solde(\"insuffisant\", m - 10); } }",
+            "public struct Pt { public int X; public int Y; }",
+            "public class R { public Pt P; public static Pt O; public int Aire() { return P.X * P.Y; }",
+            "    public static int OX() { return O.X; } }",
+            "public interface IF { int F(int a, int b = 0); }",
+            "public class C : IF { public int F(int a, int b = 0) { return a + b; } }"])
+        cases = [
+            ('try { new Compte().Retirer(50); return false; } catch (Solde e) '
+             '{ return e.Manque == 40 && e.Message == "insuffisant"; }', True),
+            ("var r = new R(); r.P.X = 2; r.P.Y = 4; var c = r.P; c.Y = 9; R.O.X = 3; "
+             "return r.Aire() == 8 && r.P.Y == 4 && R.OX() == 3;", True),
+            ("IF i = new C(); return i.F(2) == 2 && new C().F(2, 3) == 5;", True),
+            ("try { new Compte().Retirer(5); return false; } catch (Solde) { return true; }", False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            def put(name, text):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            put("solution.cs", student)
+            put("serveur.cs", supervisor.cs_server_source())
+            built = subprocess.run(["mcs", "-main:MooditSrv.MooditServer", "-out:etu.exe", "serveur.cs",
+                                    "solution.cs"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(0, built.returncode, built.stdout + built.stderr)
+            api = subprocess.run(["mono", "etu.exe", "--api"], cwd=tmp, capture_output=True, text=True,
+                                 timeout=60)
+            model = supervisor.cs_api_model(api.stdout)
+            for harness, expected in cases:
+                with self.subTest(harness=harness[:40]):
+                    put("noteur.cs", supervisor.cs_grader_source(harness, "NONCE42", model))
+                    built = subprocess.run(["mcs", "-main:MooditGrader", "-out:noteur.exe", "noteur.cs"],
+                                           cwd=tmp, capture_output=True, text=True)
+                    self.assertEqual(0, built.returncode, built.stdout + built.stderr)
+                    grader = subprocess.Popen(["mono", "noteur.exe"], cwd=tmp, stdin=subprocess.PIPE,
+                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    server = subprocess.Popen(["mono", "etu.exe"], cwd=tmp, stdin=grader.stdout,
+                                              stdout=grader.stdin, stderr=subprocess.DEVNULL)
+                    grader.stdout.close()
+                    grader.stdin.close()
+                    try:
+                        err = grader.stderr.read().decode("utf-8", "replace")
+                        grader.wait(timeout=60)
+                    finally:
+                        server.kill()
+                        server.wait()
+                        grader.stderr.close()
+                    self.assertEqual(expected, "NONCE42" in err, err[-800:])
 
 GO_SRC = '''package main
 
@@ -7831,6 +7902,112 @@ class GoTypesModelTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.run_pair(harness, code, nonce, label == "panique bornée")
 
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_pair_shares_package_vars_and_diffs_maps(self):
+        """Pointeur vers une variable du paquet (`Ajoute(&Compteur)`) : la VRAIE variable chez le
+        serveur (nœud partagé) ; map de types prédéclarés en différentiel typé, zéro signé en
+        clé (retraits avant poses), et 3 000 ajouts sous le temps limite."""
+        src = "\n".join([
+            "package main", "", "import \"math\"", "",
+            "var Compteur int", "var Tab [3]int", "",
+            "func Ajoute(p *int) { Compteur += 10; *p += 1 }",
+            "func Pose(p *int) { *p = 9 }",
+            "func Lire() int { return Compteur }",
+            "type Annuaire struct{ m map[string]int }",
+            "func Nouvel() *Annuaire { return &Annuaire{m: map[string]int{}} }",
+            "func (a *Annuaire) Ajouter(n string, v int) { a.m[n] = v }",
+            "func (a *Annuaire) Retirer(n string) { delete(a.m, n) }",
+            "func (a *Annuaire) Taille() int { return len(a.m) }",
+            "func Neg(m map[float64]int) { m[math.Copysign(0, -1)] = 2 }",
+            "func Taille(m map[float64]int) int { return len(m) }",
+            "func main() {}", ""])
+        harness = "\n".join([
+            "Ajoute(&Compteur)",
+            "if Compteur != 11 || Lire() != 11 { return false }",
+            "Pose(&Tab[1])",
+            "if Tab[1] != 9 { return false }",
+            "a := Nouvel()",
+            "for i := 0; i < 3000; i++ { a.Ajouter(fmt.Sprint(i), i) }",
+            "a.Retirer(\"7\")",
+            "if a.Taille() != 2999 { return false }",
+            "m := map[float64]int{0: 1}",
+            "Neg(m)",
+            "return len(m) == 1 && Taille(m) == 1 && m[0] == 2"])
+        code, err, elapsed = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        self.assertIn("NONCE42", err)
+        self.assertLess(elapsed, 3.0)  # 3 000 ajouts : différentiel typé, sans réencodage
+
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_grader_refuses_a_forged_server_reply(self):
+        """Le décodeur du noteur n'écrit qu'à travers un type vérifié : un serveur qui forge sa
+        réponse (écriture au-delà d'une région, pointeur intérieur hors région, numéro de la
+        parité du noteur, numéro démesuré, slice sans région) est refusé, jamais suivi."""
+        forged = "\n".join([
+            "package main", "", "import (", "\t\"bufio\"", "\t\"os\"", "\t\"strings\"", ")", "",
+            "func Get(p *int) *int { return p }", "",
+            "func init() {",
+            "\tr, w, _ := os.Pipe()",
+            "\treal := os.Stdin",
+            "\tos.Stdin = r",
+            "\tgo func() {",
+            "\t\trd := bufio.NewReader(real)",
+            "\t\tfor {",
+            "\t\t\tl, err := rd.ReadString('\\n')",
+            "\t\t\tif err != nil {", "\t\t\t\tw.Close()", "\t\t\t\treturn", "\t\t\t}",
+            "\t\t\tf := strings.SplitN(strings.TrimRight(l, \"\\n\"), \"|\", 4)",
+            "\t\t\tif len(f) == 4 && f[1] == \"c\" {",
+            "\t\t\t\tos.Stdout.WriteString(\"\\n\" + f[0] + \"|ok|\" + REPONSE + \"\\n\")",
+            "\t\t\t\tcontinue", "\t\t\t}",
+            "\t\t\tw.WriteString(l)",
+            "\t\t}", "\t}()", "}", ""])
+        harness = ("a := [2]int{1, 2}\nq := Get(&a[0])\nif q != nil { *q = 5 }\n"
+                   "return a[1] == 5 || a[0] == 77")
+        for label, body in (("au-delà de la région",
+                             "p1001;n;x1001:R0,16:4d000000000000004d00000000000000;"),
+                            ("intérieur hors région", "p1001;q1001,8;"),
+                            ("parité du noteur", "p1001;p1003;"),
+                            ("numéro démesuré", "p1001;p99999998;"),
+                            ("slice sans région", "p1001;n;")):
+            with self.subTest(label=label):
+                code, err, _ = self.pair_from_source(
+                    forged.replace("REPONSE", '"' + body + '"'), harness)
+                self.assertNotEqual(0, code, err[-800:])
+                self.assertNotIn("NONCE42", err)
+
+    def pair_from_source(self, src, harness):
+        """Couple Go réel depuis un code soumis (inventaire go_api) : (code, stderr du noteur,
+        durée de l'échange seul, compilation exclue)."""
+        work = tempfile.mkdtemp()
+        try:
+            alone = os.path.join(work, "seul")
+            supervisor.go_write_module(alone, "moodit_seul", [("solution.go", src)], private=False)
+            inv = subprocess.run([supervisor.GO_API, "--api", alone], capture_output=True, text=True,
+                                 timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            model = supervisor.GoModel(json.loads(inv.stdout))
+            server, grader = os.path.join(work, "etu"), os.path.join(work, "noteur")
+            supervisor.go_write_module(server, "moodit_etu", [
+                ("solution.go", supervisor.go_student_without_main(src)),
+                ("serveur.go", supervisor.go_server_text(model, (), (),
+                                                         supervisor.go_synced_vars(model, harness)))],
+                private=False)
+            supervisor.go_write_module(grader, "moodit_noteur", [
+                ("noteur.go", supervisor.go_grader_text(model, harness, "NONCE42", ()))],
+                private=False)
+            env = dict(os.environ, CGO_ENABLED="0", GOFLAGS="-mod=mod")
+            for d in (server, grader):
+                built = subprocess.run(["go", "build", "-o", "bin", "."], cwd=d, env=env,
+                                       capture_output=True, text=True, timeout=300)
+                self.assertEqual(0, built.returncode, built.stderr[-1500:])
+            start = time.monotonic()
+            code, err = go_pump(os.path.join(grader, "bin"), os.path.join(server, "bin"))
+            return code, err, time.monotonic() - start
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
     def run_pair(self, harness, expected_code, nonce, bounded):
         work = tempfile.mkdtemp()
         try:
@@ -7983,6 +8160,52 @@ class CppFirstCleanReviewTest(unittest.TestCase):
         self.assertIn("template <class T, class U = T> struct Paire;",
                       supervisor.cpp_grader_source(model, "return true;", "N"))
 
+    def test_go_runtime_has_the_second_review_fixes(self):
+        with open(os.path.join(os.path.dirname(supervisor.__file__), "go_rt.go"), encoding="utf-8") as f:
+            rt = f.read()
+        for needle in ("func partageVars() {", "func (e *enc) carteRapide(id int, n *info) {",
+                       "// Retraits AVANT les poses", "if e.releve || e.err != \"\" {\n\t\treturn"):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, rt)
+
+    def test_second_review_cpp_forms(self):
+        paire = {"usr": "c:@ST>1#T@B", "name": "B", "ns": [], "outer": None, "kind": "struct",
+                 "tparams": [["type", "T", None, "int"]], "bases": [], "ctors": [], "methods": [],
+                 "fields": [], "deleted": [], "abstract": False, "final": False,
+                 "polymorphic": False, "has_user_ctor": False}
+        enum = {"usr": "c:@E@Couleur", "name": "Couleur", "ns": [], "outer": None, "kind": "enum",
+                "scoped": False, "underlying": "unsigned int", "values": [["Rouge", 0]]}
+        ref = {"usr": "c:@S@Compteur", "name": "Compteur", "ns": [], "outer": None, "kind": "struct",
+               "tparams": [], "bases": [], "ctors": [], "methods": [], "deleted": [],
+               "fields": [{"name": "cible", "type": ["ref", "int"], "const": False},
+                          {"name": "nom", "type": ["cref", "string"], "const": False},
+                          {"name": "tmp", "type": ["rref", "int"], "const": False}],
+               "abstract": False, "final": False, "polymorphic": False, "has_user_ctor": True}
+        change = {"name": "change", "ret": "bool", "params": [[["ref", ["t", "c:@E@Couleur", []]], False]],
+                  "tparams": [], "variadic": False, "ns": [], "defined": True}
+        retirer = {"name": "retirer", "ret": "bool", "params": [[["ref", ["tp", 0, 0]], False]],
+                   "tparams": [["type", "T"]], "variadic": False, "ns": [], "defined": True}
+        plus = {"name": "plus", "ret": "int", "params": [[["rref", "int"], False]],
+                "tparams": [], "variadic": False, "ns": [], "defined": True}
+        model = cpp_model(self.inv_with([paire, enum, ref], [change, retirer, plus]))
+        # `B<>` : clang n'écrit pas les arguments égaux à leur défaut.
+        self.assertEqual(["t", "c:@ST>1#T@B", []], supervisor.cpp_parse_spelling(model, "B<>"))
+        self.assertEqual(["t", "c:@ST>1#T@B", ["int"]],
+                         supervisor.cpp_full_args(model, supervisor.cpp_parse_spelling(model, "B<>")))
+        # Champ référence : vu comme l'objet visé, const en lecture seule, `&&` écarté.
+        fields = {f["name"]: f for f in model.types["c:@S@Compteur"]["fields"]}
+        self.assertEqual("int", fields["cible"]["type"])
+        self.assertFalse(fields["cible"]["const"])
+        self.assertTrue(fields["nom"]["const"])
+        self.assertNotIn("tmp", fields)
+        # Écriture perdue à travers `Enum &` ou `T &` : contre-vérifiée.
+        self.assertEqual(["change", "retirer"], supervisor.cpp_inexact_relays(
+            model, "Couleur c; int x; return !change(c) && !retirer(x);"))
+        # `int &&` : relayé, le serveur passe une valeur temporaire.
+        self.assertTrue(model.ref_ok(["rref", "int"], 0, 0))
+        server = supervisor.cpp_server_source(model, CPP_SRC)
+        self.assertIn("static_cast<int>(", server)
+
     def test_a_clean_inventory_failure_goes_to_the_teacher(self):
         source = runner_source(supervisor.run_c_rpc)
         self.assertIn("if code is not None and code > 0:", source)
@@ -7991,6 +8214,8 @@ class CppFirstCleanReviewTest(unittest.TestCase):
         self.assertIn("MAX_DEPTH = 16", api)
         self.assertIn("except RecursionError:", api)
         self.assertIn("self.tparam_default(ch, False, out)", api)
+        self.assertIn('return ["v", int(text == "true")]', api)
+        self.assertIn("toks = merge_builtin_words(toks)", api)
 
 
 class CppRelayFormsTest(unittest.TestCase):

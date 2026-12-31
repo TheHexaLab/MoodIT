@@ -503,11 +503,12 @@ jobs:
       - name: Construire les images runner
         run: bash docker/runners/build.sh
 
-      # Les couples RÉELS du superviseur (inventaire libclang, go/types, transport moodit_rt)
-      # n'ont leurs chaînes que dans les images C et Go : sur l'hôte, ces tests sont ignorés.
-      - name: Tests unitaires du superviseur dans les images C et Go
+      # Les couples RÉELS du superviseur (inventaire libclang, go/types, transport moodit_rt,
+      # noteur et serveur C# sous mono) n'ont leurs chaînes que dans les images C, Go et C# :
+      # sur l'hôte, ces tests sont ignorés.
+      - name: Tests unitaires du superviseur dans les images C, Go et C#
         run: |
-          for lang in c go; do
+          for lang in c go csharp; do
             docker run --rm --network none --entrypoint python3 \
               -v "$PWD/docker/runners/common:/t:ro" "moodit-runner-$lang:latest" -B /t/test_supervisor.py
           done
