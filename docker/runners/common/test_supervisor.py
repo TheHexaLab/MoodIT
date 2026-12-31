@@ -4404,6 +4404,15 @@ class Review246bTest(unittest.TestCase):
         self.assertEqual(supervisor.java_qualify_lang("java.lang.String a; x.Long; @Override Longue"),
                          "java.lang.String a; x.Long; @Override Longue")
 
+    def test_rust_main_in_a_top_level_string_is_left_alone(self):
+        """Un `fn main() {}` dans une chaîne de premier niveau n'est pas réécrit (repéré sur le
+        texte blanchi) ; le vrai `main` l'est."""
+        src = 'const R: &str = r#"\nfn main() {}\n"#;\nconst S: &str = "fn main()";\nfn main() { }\n'
+        out = supervisor.rust_without_main(src)
+        self.assertIn('r#"\nfn main() {}\n"#', out)
+        self.assertIn('"fn main()"', out)
+        self.assertIn("\nfn __moodit_student_main() { }", out)
+
     def test_rust_main_with_modifiers_is_renamed(self):
         # `pub fn main()` restait en place : deux `main` avec celui du serveur (E0428), et 0
         # sur une réponse juste.
@@ -6628,6 +6637,12 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIn("func (T) main() {}", out)
         self.assertEqual("func __moodit_student_main() {\n}\n",
                          supervisor.go_student_without_main("func main() {\n}\n"))
+        # `func` seul en fin de ligne, ou après une autre déclaration sur la même ligne.
+        self.assertEqual("func\n__moodit_student_main() {}\n",
+                         supervisor.go_student_without_main("func\nmain() {}\n"))
+        self.assertEqual("var X = 1; func __moodit_student_main() {}\n",
+                         supervisor.go_student_without_main("var X = 1; func main() {}\n"))
+        self.assertEqual("x := afunc main()", supervisor.go_student_without_main("x := afunc main()"))
 
     def test_box_filled_during_the_run_is_space_not_review(self):
         """/box saturé par le code soumis pendant l'appel RPC : le chemin direct ne peut plus
@@ -6863,7 +6878,7 @@ class DirectCrossCheckTest(unittest.TestCase):
                 # `init` soumis qui détourne os.Stdout et os.Args : l'enveloppe les a figés avant
                 # (avant : aucun marqueur, une relecture au lieu du 0).
                 hijack = ("package main\n\nimport \"os\"\n\nfunc init() { os.Stdout = os.Stderr; "
-                          "os.Args = []string{\"x\", \"FAUX\"} }\n"
+                          "os.Args[1] = \"FAUX\"; os.Args = []string{\"x\", \"FAUX\"} }\n"
                           "func Longueur(s string) int { return 0 }\nfunc main() {}\n")
                 for k, (student, harness, expected) in enumerate((
                         (student, 'return Longueur("ete") == 3', ":1"),
@@ -7469,6 +7484,30 @@ class JavaOopProxyTest(unittest.TestCase):
             with self.subTest(body=body[:60]):
                 student = ("public class Solution { public static void main(String[] a) {} }\n"
                            + boite + body)
+                verdict, err = self._pair(student, harness)
+                self.assertEqual("PASS", verdict, err)
+
+    def test_flattened_statics_and_inherited_interface_members_by_erasure(self):
+        """Statiques aplaties dans la principale dédoublonnées par signature EFFACÉE
+        (`A.k(Object)` contre `B.<U>k(U)`, `k(Boite<String>)` contre `k(Boite<Integer>)`,
+        instance `Solution.k(Object)` contre `B.<U>k(U)`) ; membre privé d'une mère retiré s'il
+        heurte ce qu'un descendant HÉRITE d'une interface (`default int h()`)."""
+        cases = [
+            ("class A { static int k(Object o) { return 1; } }\n"
+             "class B { static <U> int k(U u) { return 2; } }\n", "return Solution.f(3) == 3;"),
+            ("class Boite<X> { }\nclass A { static int k(Boite<String> b) { return 1; } }\n"
+             "class B { static int k(Boite<Integer> b) { return 2; } }\n", "return Solution.f(3) == 3;"),
+            ("class B { static <U> int k(U u) { return 2; } }\n", "return Solution.f(3) == 3;"),
+            ("interface I { default int h() { return 1; } }\n"
+             "class Base { private String h() { return \"b\"; } int k() { return 2; } }\n"
+             "class D extends Base implements I { }\n",
+             "return new Base().k() == 2 && new D().h() == 1;"),
+        ]
+        for k, (body, harness) in enumerate(cases):
+            with self.subTest(case=k):
+                inst = "    int k(Object o) { return 0; }\n" if k == 2 else ""
+                student = ("public class Solution {\n    static int f(int x) { return x; }\n" + inst
+                           + "    public static void main(String[] a) {}\n}\n" + body)
                 verdict, err = self._pair(student, harness)
                 self.assertEqual("PASS", verdict, err)
 
@@ -8916,6 +8955,22 @@ class CppRelayFormsTest(unittest.TestCase):
              "struct C { void g(K &x) { x = K::Y; } template <class T> void h(T &x) const { x = B; } };\n",
              "E e = A; f(e); K k = K::X; C c; c.g(k); E e2 = A; c.h(e2); return e == B && k == K::Y"
              " && e2 == B;", 0),
+            # `T &&` sur un champ : rien ne se déduit (jamais `f<int>(int &&)`, qui perdrait
+            # l'écriture et ferait réussir ce code faux) — sans aiguillage, le chemin direct
+            # tranche ; surcharges templates statique et non statique
+            # (pas de relais de transfert) ; champ d'un objet const vers `T &` ; espace de noms
+            # (qualifié, ADL) ; défaut de paramètre de type d'une fonction libre.
+            ("template_rref_field_wrong", "struct P { int v = 1; };\n"
+             "template <class T> void f(T &&x) { x = 2; }\n", "P p; f(p.v); return p.v == 1;", 3),
+            ("template_forms_round9", "namespace a { struct P { int x = 4; };\n"
+             "  template <class T> T id(T v) { return v; }\n"
+             "  template <class T> int g(const P &, T v) { return v; } }\n"
+             "struct Q { int v = 1; };\ntemplate <class T> int get(T &x) { return x; }\n"
+             "template <class T, class U = int> T dft(T a) { return a + sizeof(U) - 4; }\n"
+             "struct C { template <class T> int g(T) const { return 1; }\n"
+             "  template <class T> static int g(T, T) { return 2; } };\n",
+             "a::P p; const Q q; C c; int v = 4; return a::id(p.x) == 4 && g(p, p.x) == 4"
+             " && get(q.v) == 1 && dft(v) == 4 && dft(p.x) == 4 && c.g(1) == 1 && C::g(1, 2) == 2;", 0),
         ]
         work = tempfile.mkdtemp()
         try:

@@ -713,8 +713,32 @@ def discover(path, gcc_dir=None):
 
         actual = [bare(a.type) for a in call.get_arguments()]
         parent = tmpl.semantic_parent
-        out = []
-        for cand in (parent.get_children() if parent is not None else ()):
+
+        def siblings():
+            # Un espace de noms est rouvert à chaque déclaration (cpp_ns_wrap) : les relais
+            # templates sont dans les AUTRES blocs de même USR, pas dans celui du relais de
+            # transfert — `a::id(p.x)` partait sans aiguillage.
+            if parent is None:
+                return
+            if parent.kind != K.NAMESPACE:
+                yield from parent.get_children()
+                return
+            usr = parent.get_usr()
+
+            def blocks(c, depth=0):
+                for ch in c.get_children():
+                    if ch.kind == K.NAMESPACE and depth < MAX_DEPTH:
+                        if ch.get_usr() == usr:
+                            yield ch
+                        yield from blocks(ch, depth + 1)
+            for block in blocks(tu.cursor):
+                yield from block.get_children()
+
+        out, seen_cands = [], set()
+        for cand in siblings():
+            if cand.get_usr() in seen_cands:
+                continue
+            seen_cands.add(cand.get_usr())
             if cand.kind != K.FUNCTION_TEMPLATE or cand.spelling != f.spelling or cand == tmpl:
                 continue
             kinds = [ch.kind for ch in cand.get_children()
@@ -749,9 +773,27 @@ def discover(path, gcc_dir=None):
                             unify(a, b, depth + 1)
             for a, b in zip(tps, actual):
                 a = a.get_canonical()
+                if a.kind == T.RVALUEREFERENCE and re.fullmatch(
+                        r"type-parameter-0-\d+", a.get_pointee().get_canonical().spelling):
+                    # Référence de TRANSFERT (`T &&`) : un champ déballé est une lvalue, T vaut
+                    # `int &` et non `int` — rien ne se déduit ici (sans aiguillage, relecture),
+                    # jamais `f<int>(int &&)` sur une valeur temporaire qui perd l'écriture.
+                    ok[0] = False
+                    break
                 while a.kind in (T.LVALUEREFERENCE, T.RVALUEREFERENCE):
                     a = a.get_pointee().get_canonical()
                 unify(a, b)
+            # Paramètre non déduit à DÉFAUT de type de base (`class U = int`) : ce défaut, que
+            # clang rend aussi pour un appel direct. Un autre défaut : rien (sans aiguillage).
+            tparams = [ch for ch in cand.get_children() if ch.kind == K.TEMPLATE_TYPE_PARAMETER]
+            for i, tp in enumerate(tparams):
+                if i in bound:
+                    continue
+                toks = [t.spelling for t in tp.get_tokens()]
+                if "=" in toks:
+                    text = " ".join(merge_builtin_words(toks[toks.index("=") + 1:]))
+                    if text in BUILTIN_NAMES:
+                        bound[i] = text
             if ok[0] and len(bound) == len(kinds):
                 out.append([bound[i] for i in range(len(kinds))])
         return out

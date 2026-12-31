@@ -2881,6 +2881,24 @@ def java_erasure(t, tvars):
     return "java.lang.Object" if base in seen else base
 
 
+def java_erased_signature(sig, class_tvars=None):
+    """(nom, types EFFACÉS) d'une signature (ret, nom, types) du modèle, le critère de javac
+    pour « name clash » : variables de la classe (`class_tvars`, aucune pour un statique) et
+    celles de la méthode, lues en tête de `ret` (`<U extends X> int`). PURE (testée)."""
+    ret, name, types = sig
+    scope = dict(class_tvars or {})
+    ret = (ret or "").strip()
+    if ret.startswith("<"):
+        depth = 0
+        for i, ch in enumerate(ret):
+            depth += (ch == "<") - (ch == ">")
+            if depth == 0:
+                scope.update(java_type_vars(ret[:i + 1]))
+                break
+    return (name, tuple(java_erasure(t.replace("...", "").replace("[]", ""), scope)
+                        + "[]" * (t.count("[]") + t.count("...")) for t in types))
+
+
 def java_member(line):
     """Ligne membre de `javap -p` → dict(mods, tparams, ret, name, params), ou None (champ,
     initialiseur, en-tête). `ret` vaut None pour un constructeur. FONCTION PURE (testée)."""
@@ -3288,7 +3306,13 @@ def java_api_model(javap, klass, harness):
             seen_up.add(up)
             descendants[up].add(src)
             stack.extend(p for p, _ in parent_links(up))
-    declared_erased = {src: set(erased_keys[src].values()) for src in entries}
+    # Plus ce que le descendant HÉRITE sans le redéclarer (méthode `default` ou abstraite d'une
+    # interface : `class D extends Base implements I`, `I.h()` contre `private String h()` de
+    # Base — « cannot implement »).
+    declared_erased = {src: set(erased_keys[src].values())
+                       | {java_erased_signature(m, java_type_vars(headers[src]["tparams"]))
+                          for m in merged(src)}
+                       for src in entries}
     blocked = {src: {k for k in privates[src]
                      if any(erased_keys[src][k] in declared_erased[d] for d in descendants[src])}
                for src in entries}
@@ -3371,9 +3395,19 @@ def java_api_model(javap, klass, harness):
     # Statiques de TOUTES les classes, aplaties dans la principale (principale d'abord, héritées
     # comprises : leur signature est celle que Java résout pour `Solution.util(3)`), sans celles
     # qui heurteraient une méthode d'instance visible de la principale ou une méthode d'Object.
-    flat = dedupe_signatures(list(main_statics) + [m for src in emitted for m in own_statics[src]])
-    main_visible = {(m[1], tuple(m[2])) for m in merged(klass)} if klass in entries else set()
-    method_list = [m for m in flat if (m[1], tuple(m[2])) not in main_visible
+    # Dédoublonnées par SIGNATURE EFFACÉE (principale d'abord) : `A.k(Object)` et
+    # `B.<U>k(U)`, ou `k(Boite<String>)` et `k(Boite<Integer>)`, ont le même effacement — deux
+    # bouchons dans la même classe, « name clash », le noteur ne compilait plus. Une statique
+    # écartée reste appelable par le bouchon de sa propre classe.
+    flat, seen_erased = [], set()
+    for m in dedupe_signatures(list(main_statics) + [m for src in emitted for m in own_statics[src]]):
+        e = java_erased_signature(m)
+        if e not in seen_erased:
+            seen_erased.add(e)
+            flat.append(m)
+    main_visible = ({java_erased_signature(m, java_type_vars(headers[klass]["tparams"]))
+                     for m in merged(klass)} if klass in entries else set())
+    method_list = [m for m in flat if java_erased_signature(m) not in main_visible
                    and (m[1], tuple(m[2])) not in JAVA_OBJECT_KEYS]
     stubbed = [headers[src]["binary"] for src in emitted]
     return method_list, shapes, stubbed, main_statics
@@ -4319,11 +4353,35 @@ public final class MooditServer {
         if (handle < 0 || handle >= OBJETS.size()) { throw new IllegalArgumentException("poignee"); }
         Object instance = OBJETS.get(handle);
         // Classe de l'objet D'ABORD, puis ses classes meres : une methode heritee (`aire()` de
-        // `Forme` sur un `Carre`) est declaree par le bouchon, elle doit etre trouvee ici.
+        // `Forme` sur un `Carre`) est declaree par le bouchon, elle doit etre trouvee ici. Une
+        // methode PRIVEE d'une mere n'est pas heritee : elle passe apres la methode `default`
+        // d'une interface (`D extends Base implements I`, `I.h()` contre `private h()` de Base),
+        // en dernier recours seulement (harnais imbrique qui l'appelle sur une Base).
+        for (int passe = 0; passe < 2; passe++) {
+        if (passe == 1) {
+            for (Method m : instance.getClass().getMethods()) {
+                if (!m.isDefault() || !m.getName().equals(nom)
+                        || !signe(m.getParameterTypes(), appel, args.length)) {
+                    continue;
+                }
+                Class<?>[] types = m.getParameterTypes();
+                Object[] convertis = new Object[args.length];
+                for (int i = 0; i < args.length; i++) {
+                    convertis[i] = convertit(types[i], (String) args[i]);
+                }
+                return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
+                        + encode(m.invoke(instance, convertis), m.getReturnType()) + "}";
+            }
+        }
         for (Class<?> k = instance.getClass(); k != null; k = k.getSuperclass()) {
             for (Method m : k.getDeclaredMethods()) {
                 if (!m.getName().equals(nom) || java.lang.reflect.Modifier.isStatic(m.getModifiers())
                         || !signe(m.getParameterTypes(), appel, args.length)) {
+                    continue;
+                }
+                boolean heritee = k == instance.getClass()
+                        || !java.lang.reflect.Modifier.isPrivate(m.getModifiers());
+                if (heritee == (passe == 1)) {
                     continue;
                 }
                 // Méthode d'une classe du JDK (equals d'Object, d'ArrayList…) : publique, invoquée
@@ -4338,20 +4396,6 @@ public final class MooditServer {
                         + encode(m.invoke(instance, convertis), m.getReturnType()) + "}";
             }
         }
-        // Methode `default` d'une interface, non redefinie : ni la classe ni ses meres ne la
-        // declarent, getMethods() la rend (publique par construction).
-        for (Method m : instance.getClass().getMethods()) {
-            if (!m.isDefault() || !m.getName().equals(nom)
-                    || !signe(m.getParameterTypes(), appel, args.length)) {
-                continue;
-            }
-            Class<?>[] types = m.getParameterTypes();
-            Object[] convertis = new Object[args.length];
-            for (int i = 0; i < args.length; i++) {
-                convertis[i] = convertit(types[i], (String) args[i]);
-            }
-            return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
-                    + encode(m.invoke(instance, convertis), m.getReturnType()) + "}";
         }
         throw new NoSuchMethodException(nom);
     }
@@ -4964,7 +5008,10 @@ def go_instantiations(model, found):
 # (`func main() /* entrée */ {`), elle échappait au motif ancré, le `main` restait à côté de
 # celui du code généré (« main redeclared ») et une réponse qui compile seule valait 0 ; une
 # ligne `func main() {` dans une chaîne brute, elle, n'est plus réécrite.
-GO_MAIN_DECL = re.compile(r"^[ \t]*func[ \t]+(main)[ \t]*\(\s*\)", re.M)
+# Sans ancre : sur le texte blanchi, `func` suivi d'un identifiant n'est qu'une déclaration de
+# premier niveau — `func` seul en fin de ligne (`main() {` à la suivante) ou après une autre
+# déclaration (`var X = 1; func main() {}`) échappaient au motif ancré.
+GO_MAIN_DECL = re.compile(r"(?<![\w.])func\s+(main)\s*\(\s*\)")
 
 
 def go_student_without_main(source):
@@ -6817,13 +6864,18 @@ def rust_without_main(source):
     réponse juste. La profondeur vient de code_depths, comme pour rust_signatures."""
     text = source or ""
     depths = _closings(text)[0]  # mémoïsé : une passe par texte, pas une par fonction
-
-    def rename(hit):
+    # Repéré sur le texte BLANCHI (mêmes positions) : un `fn main() {}` dans une chaîne de
+    # premier niveau (`r#"…"#`) était réécrit, et une fonction qui rend ce texte changeait.
+    blanked = blank_code(text, rust=True)
+    if len(blanked) != len(text):
+        blanked = text
+    out, last = [], 0
+    for hit in RUST_MAIN.finditer(blanked):
         if depths[hit.end(1)] != 0:
-            return hit.group(0)
-        return hit.group(1) + "fn __moodit_student_main()"
-
-    return RUST_MAIN.sub(rename, text)
+            continue
+        out.append(text[last:hit.end(1)] + "fn __moodit_student_main()")
+        last = hit.end(0)
+    return "".join(out) + text[last:]
 
 
 # ─────────────────── C# : bouchon et aiguillage TYPÉS, protocole texte ───────────────────
@@ -10015,10 +10067,11 @@ class CppModel:
         nm = len(tps)
         if e.get("variadic"):
             return False
-        # Défauts des paramètres de template d'une MÉTHODE (recopiés dans sa déclaration) :
-        # validés comme ceux des types — un entier normalisé ou un type retenu ; un défaut
-        # écarté retire ceux qui le précèdent (en queue en C++).
-        if member and nm and not ntparams:
+        # Défauts des paramètres de template d'une MÉTHODE ou d'une FONCTION LIBRE (recopiés dans
+        # sa déclaration) : validés comme ceux des types — un entier normalisé ou un type retenu ;
+        # un défaut écarté retire ceux qui le précèdent (en queue en C++). Sans eux, `template
+        # <class T, class U = int> T id(T)` ne se déduisait pas au noteur.
+        if nm and (not member or not ntparams):
             for k, p in enumerate(tps):
                 d = p[3] if len(p) > 3 else None
                 if d is None:
@@ -10030,7 +10083,7 @@ class CppModel:
                         p[3] = d = ["v", cpp_norm_value(p[2], d[1])]
                 else:
                     ok = (d != "void" and not (isinstance(d, list) and d and d[0] in ("v", "cstr", "cptr"))
-                          and self.ref_ok(d, 0, k))
+                          and (self.ref_ok(d, 0, k) if member else self.ref_ok(d, k, 0)))
                 if not ok:
                     p[3] = None
             missing = False
@@ -10490,6 +10543,9 @@ template <class T> struct Champ {
     ~Champ() { attente().erase(this); }
     T lire() const { return appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
     operator T() const { return lire(); }
+    // Champ d'un objet CONST passé à un `T &` (T = const int) : une lvalue const, lue au serveur.
+    mutable T lu{};
+    const T &lie() const { lu = lire(); return lu; }
     // Référence NON CONSTANTE (`int &r = p.x;`, argument `int &`) : vers une copie locale, lue
     // au serveur, réécrite (vide) avant la requête suivante si le harnais l'a changée.
     operator T &() {
@@ -10528,6 +10584,8 @@ template <> struct Champ<std::string> {
     ~Champ() { attente().erase(this); }
     std::string v() const { return appel<std::string>("get", classe(), membre, 0, proprio->moodit_h); }
     operator std::string() const { return v(); }
+    mutable std::string lu;
+    const std::string &lie() const { lu = v(); return lu; }
     operator std::string &() {
         copie = v(); vu = copie;
         attente()[this] = &Champ::reecris;
@@ -10592,7 +10650,7 @@ template <class T> decltype(auto) deballe(T &&a) {
     if constexpr (!est_champ_v<T>) { return static_cast<T &&>(a); }
     else {
         using U = typename est_champ<std::remove_cvref_t<T>>::type;
-        if constexpr (std::is_const_v<std::remove_reference_t<T>>) { return static_cast<U>(a); }
+        if constexpr (std::is_const_v<std::remove_reference_t<T>>) { return a.lie(); }
         else { return static_cast<U &>(a); }
     }
 }
@@ -10691,7 +10749,9 @@ def cpp_inexact_relays(model, harness):
             # Référence NON CONSTANTE vers une enum, ou vers un paramètre de template (scalaire
             # une fois instancié) : l'argument n'est pas réécrit chez le harnais (moodit::Ref
             # ne vise qu'un scalaire nommé) — une écriture perdue ferait passer un code faux.
-            or (r[0] in ("ref", "ptr") and isinstance(r[1], list) and (
+            # `T &&` aussi : une lvalue du harnais (variable, champ) y est relayée comme une
+            # valeur temporaire, l'écriture à travers perdue.
+            or (r[0] in ("ref", "ptr", "rref") and isinstance(r[1], list) and (
                 r[1][0] == "tp" or (r[1][0] == "t" and model.types[r[1][1]]["kind"] == "enum"))))
             for r in refs)
     entries = [(f["name"], f) for f in model.functions]
@@ -11076,8 +11136,15 @@ def cpp_champ_forwarders(entries, member):
     ils le déballent (moodit::deballe) et rappellent le relais. Un opérateur n'en a pas (un
     `operator+` variadique est mal formé). PURE."""
     out, seen = [], set()
+    # Méthode à surcharges templates statiques ET non statiques : deux relais `f(MooditA &&...)`
+    # ne différeraient que par `static` (« cannot be overloaded », le noteur ne compilait pour
+    # aucun harnais) — aucun relais de transfert pour ce nom (un champ part sans aiguillage).
+    kinds = collections.defaultdict(set)
     for e in entries:
-        if not any(p[0] == "type" for p in e["tparams"]) or e["name"].startswith("operator"):
+        kinds[e["name"]].add(bool(member and e.get("static")))
+    for e in entries:
+        if not any(p[0] == "type" for p in e["tparams"]) or e["name"].startswith("operator") \
+                or len(kinds[e["name"]]) > 1:
             continue
         static = member and e.get("static")
         const = member and e.get("const") and not static
@@ -11105,13 +11172,17 @@ def cpp_free_function(model, f, n):
     tn = [p[1] for p in f["tparams"]]
     head = ""
     ty = '""'
+    decl_head = ""
     if f["tparams"]:
         head = cpp_relay_template_head(f["tparams"]) + cpp_relay_requires(f["tparams"])
+        decl_head = cpp_relay_template_head(f["tparams"], model) + cpp_relay_requires(f["tparams"])
         ty = cpp_targs_wire(f["tparams"])
     ret = cpp_spell(model, f["ret"], tn)
-    sig = "%s%s %s(%s)" % (head, ret, f["name"], cpp_params_decl(model, f["params"], n, tn))
+    rest = "%s %s(%s)" % (ret, f["name"], cpp_params_decl(model, f["params"], n, tn))
+    sig = head + rest
     body = sig + ' { return ::moodit::appel<%s>("fcall", %s, %d, %d, 0%s); }' % (ret, ty, f["id"], n, cpp_args_list(model, f["params"], n, tn))
-    return sig + ";", body
+    # Défauts à la DÉCLARATION seulement (une définition ne les répète pas).
+    return decl_head + rest + ";", body
 
 
 # ───────────────────────── Instanciations ─────────────────────────
@@ -13000,8 +13071,11 @@ GO_DIRECT_HELPER = (
     "package moodit_aide\n\nimport (\n    \"fmt\"\n    \"os\"\n)\n\n"
     # Sortie et arguments FIGÉS à l'initialisation de ce paquet, avant tout `init` du paquet
     # soumis : un `os.Stdout = os.Stderr` soumis détournait le marqueur (aucun verdict direct,
-    # une relecture au lieu du 0) — comme `var sortie` de moodit_rt côté serveur.
-    "var sortie = os.Stdout\nvar args = os.Args\n\n"
+    # une relecture au lieu du 0) — comme `var sortie` de moodit_rt côté serveur. Les arguments
+    # COPIÉS (`os.Args[1] = "x"` changeait le tableau partagé). Limite assumée : le fd 1 lui-même
+    # (`syscall.Dup2(2, 1)`, fermeture) reste à la portée du code soumis — chemin direct
+    # falsifiable, il n'en obtient qu'une relecture, comme un « 1 » forgé.
+    "var sortie = os.Stdout\nvar args = append([]string(nil), os.Args...)\n\n"
     "func essai(h func() bool) (r bool) {\n"
     "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
     "    return h()\n}\n\n"
