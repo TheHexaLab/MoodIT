@@ -4874,7 +4874,7 @@ class Review246eTest(unittest.TestCase):
         self.assertFalse(supervisor.harness_catches("return Fact(5) == 120", "go"))
         # Branchés dans les runners (le drapeau n'a d'effet que posé là).
         go_src = runner_source(supervisor.run_go_rpc)
-        self.assertIn('harness_catches(harness, "go")', go_src)
+        self.assertIn("    EXIT_STATE.verify_pass = True\n", go_src)
         java_src = inspect.getsource(supervisor.run_java_rpc)
         self.assertIn('harness_catches(harness, "java")', java_src)
         # L'égalité Java n'en a plus besoin : equals est relayé au code soumis (MooditObjet).
@@ -7359,6 +7359,20 @@ class JavaOopProxyTest(unittest.TestCase):
                 verdict, err = self._pair(self.GEN, harness)
                 self.assertEqual("PASS", verdict, err)
 
+    def test_private_generic_parent_method_does_not_clash_with_child_overloads(self):
+        """`private int g(T)` de `Base<T>` sous `E extends Base<Integer>` qui déclare `g(Integer)`
+        et `g(Object)` : la méthode privée n'est pas relayée par le bouchon de la mère (même
+        effacement que `g(Object)` : « name clash », le noteur ne compilait plus)."""
+        student = ("public class Solution { public static void main(String[] a) {} }\n"
+                   "class Base<T> { private int g(T t) { return 0; } public int h(T t) { return 0; } }\n"
+                   "class E extends Base<Integer> { public int g(Integer x) { return 1; }"
+                   " public int g(Object o) { return 2; } }\n")
+        verdict, err = self._pair(student, "E e = new E(); return e.g(1) == 1 && e.g(\"x\") == 2"
+                                           " && e.h(3) == 0;")
+        self.assertEqual("PASS", verdict, err)
+        verdict, _ = self._pair(student, "return new E().g(\"x\") == 1;")
+        self.assertEqual("FAIL", verdict)
+
 
 class CsharpReflectionStubTest(unittest.TestCase):
     """POO COMPLÈTE dans les bouchons C# (décision #116). L'API est l'inventaire par réflexion du
@@ -7913,8 +7927,6 @@ class GoTypesModelTest(unittest.TestCase):
         # Même liste des deux côtés : celle que le harnais nomme.
         self.assertEqual(["Compteur"], supervisor.go_synced_vars(model, "Compteur++\nreturn true"))
         self.assertEqual([], supervisor.go_synced_vars(model, "// Compteur\nreturn true"))
-        self.assertIn("go_unsynced_opaque(model, go_synced_vars(model, harness))",
-                      runner_source(supervisor.run_go_rpc))
         unsynced = supervisor.go_server_text(model, insts, finsts, [])
         self.assertNotIn("moodit_rt.Vars(", unsynced)
         # Non nommée par le harnais : parcourue par le serveur seul, jamais transportée.
@@ -8047,46 +8059,17 @@ class GoTypesModelTest(unittest.TestCase):
         self.assertIn("NONCE42", err)
         self.assertLess(elapsed, 3.0)  # 3 000 ajouts : différentiel typé, sans réencodage
 
-    def test_unsynced_closures_channels_and_interfaces_force_cross_checking(self):
-        """Une variable NON nommée par le harnais qui peut garder une fermeture, un canal ou une
-        interface échappe au parcours du serveur : une réussite est contre-vérifiée."""
-        model = supervisor.GoModel({"types": [
-            {"name": "Bus", "kind": "struct", "underlying": "struct{h []func()}", "fields": [],
-             "methods": [], "tparams": None},
-            {"name": "Forme", "kind": "interface", "underlying": "interface{Aire() int}",
-             "fields": [], "methods": [], "tparams": None},
-            {"name": "Rect", "kind": "struct", "underlying": "struct{L int}", "fields": [],
-             "methods": [], "tparams": None}],
-            "values": [{"name": n, "type": t, "const": False, "value": ""} for n, t in (
-                ("obs", "[]func()"), ("file", "chan *Rect"), ("b", "Bus"), ("f", "[]Forme"),
-                ("reg", "[]*Rect"), ("r", "*bufio.Reader"))],
-            "top_names": ["Bus", "Forme", "Rect", "obs", "file", "b", "f", "reg", "r"]})
-        for name in ("obs", "file", "b", "f"):
-            with self.subTest(name=name):
-                others = [n for n in ("obs", "file", "b", "f") if n != name]
-                self.assertTrue(supervisor.go_unsynced_opaque(model, others))
-        # NOMMÉE mais non transportable (`Obs = nil` dans le harnais) : exclue du transport à
-        # l'ouverture, donc tout aussi opaque ; une interface nommée voyage.
-        self.assertTrue(supervisor.go_unsynced_opaque(model, ["obs", "file", "b", "f"]))
-        plain = supervisor.GoModel({"types": [
-            {"name": "Forme", "kind": "interface", "underlying": "interface{Aire() int}",
-             "fields": [], "methods": [], "tparams": None}],
-            "values": [{"name": "f", "type": "[]Forme", "const": False, "value": ""},
-                       {"name": "reg", "type": "[]*int", "const": False, "value": ""}],
-            "top_names": ["Forme", "f", "reg"]})
-        self.assertFalse(supervisor.go_unsynced_opaque(plain, ["f"]))
-        self.assertTrue(supervisor.go_unsynced_opaque(plain, []))
-        # Types de la bibliothèque, écrits comme go_api les écrit : opaques sauf connus sûrs.
-        for typ, opaque in (("moodit_p_unsafe.Pointer", True), ("[]moodit_p_fmt.Stringer", True),
-                            ("*moodit_p_bufio.Reader", True), ("moodit_p_strings.Builder", False),
-                            ("moodit_p_math_big.Int", False), ("map[string]int", False),
-                            ("*moodit_p_container_list.List", True)):
-            with self.subTest(typ=typ):
-                lib = supervisor.GoModel({"types": [], "values": [
-                    {"name": "v", "type": typ, "const": False, "value": ""}], "top_names": ["v"],
-                    "imports": ["unsafe", "fmt", "bufio", "strings", "math/big", "container/list"]})
-                self.assertEqual(1, len(lib.values), typ)
-                self.assertEqual(opaque, supervisor.go_unsynced_opaque(lib, []))
+    def test_every_go_pass_is_cross_checked(self):
+        """TOUTE réussite Go est contre-vérifiée par le chemin direct (goroutine, conversion
+        `(*[2]int)(s[1:3])`, `uintptr`, fermeture derrière une `error` : autant de façons de
+        garder un objet du harnais hors du parcours du serveur), sans condition sur le harnais
+        ni sur l'inventaire."""
+        src = runner_source(supervisor.run_go_rpc)
+        line = "    EXIT_STATE.verify_pass = True\n"
+        self.assertIn(line, src)
+        before = src[:src.index(line)].rstrip().splitlines()[-1]
+        self.assertTrue(before.lstrip().startswith("#"), before)
+        self.assertFalse(hasattr(supervisor, "go_unsynced_opaque"))
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
@@ -8108,6 +8091,13 @@ class GoTypesModelTest(unittest.TestCase):
             "func Touche() { cache[\"x\"] = 1 }",
             "func SigneCle(m map[float64]int) bool { for k := range m { return math.Signbit(k) }; return false }",
             "func SigneVal(m map[string]float64) bool { return math.Signbit(m[\"a\"]) }",
+            # Pointeur et slice vers l'INTÉRIEUR d'un objet du harnais (typesInterieurs) : un
+            # `*int` et un `[]int` qu'aucun nœud n'a pour type atteignent quand même `c`.
+            "type Hist struct{ Solde int; T [4]int }",
+            "var solde *int",
+            "var vue []int",
+            "func Suit(h *Hist) { solde = &h.Solde; vue = h.T[1:3] }",
+            "func Debite() { *solde -= 10; vue[0] = 7 }",
             "func main() {}", ""])
         harness = "\n".join([
             "c := &Compte{100}", "Ouvre(c)", "Interets()",
@@ -8119,7 +8109,9 @@ class GoTypesModelTest(unittest.TestCase):
             "if !SigneCle(k) { return false }",
             "v := map[string]float64{\"a\": 0}", "if SigneVal(v) { return false }",
             "v[\"a\"] = math.Copysign(0, -1)",
-            "return SigneVal(v)"])
+            "if !SigneVal(v) { return false }",
+            "h := &Hist{Solde: 100}", "Suit(h)", "Debite()",
+            "return h.Solde == 90 && h.T[1] == 7"])
         code, err, _ = self.pair_from_source(src, harness)
         self.assertEqual(0, code, err[-1500:])
         self.assertIn("NONCE42", err)
@@ -8661,10 +8653,11 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertEqual(["v", 8], parse(Bare, "'\\010'"))
         self.assertIsNone(parse(Bare, "'ab'"))
 
-    def test_member_template_instantiations_and_explicit_specializations(self):
-        """Méthode template d'une classe non template : chaque instanciation découverte donne
-        une spécialisation EXPLICITE au noteur (pas de définition générale : un appel non
-        découvert échoue à l'édition des liens, relecture) et une entrée au serveur."""
+    def test_member_template_instantiations_and_generic_relays(self):
+        """Méthode template d'une classe non template : au noteur, une définition GÉNÉRALE qui
+        nomme ses arguments à l'instanciation (le noteur compile toujours) ; au serveur, une
+        entrée par instanciation découverte qui convient à la surcharge (nature des arguments,
+        pas de pointeur vers un scalaire par substitution), les défauts recopiés validés."""
         inv = json.loads(json.dumps(CPP_INV))
         rect = next(t for t in inv["types"] if t["name"] == "Rect")
         rect["methods"].append({"name": "fois", "ret": "int", "params": [["int", False]],
@@ -8672,25 +8665,37 @@ class CppRelayFormsTest(unittest.TestCase):
                                 "const": True, "virtual": False, "conversion": False,
                                 "explicit": False, "variadic": False})
         rect["methods"].append({"name": "id", "ret": ["tp", 0, 0], "params": [[["tp", 0, 0], False]],
-                                "tparams": [["type", "U"]], "static": True,
+                                "tparams": [["type", "U", None, "int"]], "static": True,
                                 "const": False, "virtual": False, "conversion": False,
+                                "explicit": False, "variadic": False})
+        rect["methods"].append({"name": "fois", "ret": "int", "params": [[["ptr", ["tp", 0, 0]], False]],
+                                "tparams": [["type", "T"]], "static": False,
+                                "const": True, "virtual": False, "conversion": False,
                                 "explicit": False, "variadic": False})
         model = cpp_model(inv)
         found = {"errors": [], "types": [], "funcs": [["Rect::fois", 1, ["-1"]],
+                                                       ["Rect::fois", 1, ["int"]],
                                                        ["Rect::id", 1, ["double"]]]}
         insts, finsts = supervisor.cpp_instantiations(model, found)
         usr = rect["usr"]
         fois = next(m for m in model.types[usr]["methods"] if m["name"] == "fois")
         ident = next(m for m in model.types[usr]["methods"] if m["name"] == "id")
-        self.assertIn(((usr, fois["id"]), [["v", 4294967295]]), finsts)
-        self.assertIn(((usr, ident["id"]), ["double"]), finsts)
-        grader = supervisor.cpp_grader_source(model, "return true;", "N", insts, finsts)
+        fois_ptr = [m for m in model.types[usr]["methods"] if m["name"] == "fois"][1]
+        # Valeur pour `unsigned N`, normalisée ; `int` ne va pas à `unsigned N`, et `T *` avec
+        # `T = int` n'est pas servi ; `-1` ne va pas à `class T`.
+        self.assertEqual(sorted([((usr, fois["id"]), [["v", 4294967295]]),
+                                 ((usr, ident["id"]), ["double"])]), sorted(finsts))
+        self.assertNotIn(fois_ptr["id"], [k[1] for k, _a in finsts])
+        grader = supervisor.cpp_grader_source(model, "return true;", "N", insts)
         self.assertIn("template <unsigned int N> int fois(int a0) const;", grader)
-        self.assertIn('template <> int Rect::fois<4294967295>(int a0) const { return '
-                      '::moodit::appel<int>("call<4294967295>"', grader)
-        self.assertIn('template <> double Rect::id<double>(double a0) { return '
-                      '::moodit::appel<double>("scall<double>"', grader)
-        self.assertNotIn("template <unsigned int N> int Rect::fois", grader)
+        self.assertIn("template <class U = int> static U id(U a0);", grader)
+        self.assertIn('template <unsigned int N> int Rect::fois(int a0) const { return '
+                      '::moodit::appel<int>(std::string("call") + std::string("<") + '
+                      '::moodit::nom_v<N>() + ">"', grader)
+        self.assertIn('template <class U> U Rect::id(U a0) { return ::moodit::appel<U>('
+                      'std::string("scall") + std::string("<") + ::moodit::nom<U>() + ">"', grader)
+        self.assertNotIn("template <> int Rect::", grader)
+        self.assertNotIn("template <> double Rect::", grader)
         server = supervisor.cpp_server_source(model, "", insts, finsts)
         self.assertIn('moodit_egal(moodit_op, "call<4294967295>")', server)
         self.assertIn("moodit_s->template fois<4294967295>(", server)
@@ -8703,8 +8708,9 @@ class CppRelayFormsTest(unittest.TestCase):
         """Bout en bout (inventaire, découverte, noteur, serveur) : `::N` et `::Boite` masqués
         par un homonyme d'espace de noms (argument, tête, défaut), classe imbriquée contre
         globale, valeurs non signées / bool / char, méthodes templates (déduites, valeur,
-        explicites, statique, espace de noms) ; un code faux échoue ; un appel que la
-        découverte ne voit pas (adresse de spécialisation) ne compile pas (relecture)."""
+        explicites, statique, espace de noms, surcharges de même nom, `T *` à côté de `T`,
+        défaut, référence universelle) ; un code faux échoue ; un appel que la découverte ne
+        voit pas fait échouer le couple, le noteur compilant toujours."""
         pre = ("template <class A, class C> struct Paire { A a; C c; };\n"
                "struct N { int v = 1; int g() const { return 10; } };\n"
                "namespace x { struct N { int v = 2; int g() const { return 20; } };\n")
@@ -8743,8 +8749,24 @@ class CppRelayFormsTest(unittest.TestCase):
              " && l.lit(p) == 4 && l.fois<3>(2) == 6 && l.bc<true, 'a'>() == 98;", 0),
             ("member_template_wrong", "struct L { template <class T> static int f(T x) { return 0; "
              "} };\n", "return L::f(3) == 1;", 1),
+            # Non découvert (adresse de spécialisation, lambda générique) : le noteur compile,
+            # le serveur refuse l'appel (sortie 3, « appel refusé »), échec du couple — que le
+            # chemin direct contre-vérifie (relecture pour une réponse juste, cross_check).
             ("member_template_undiscovered", "struct L { template <class T> static int f(T x) "
-             "{ return 1; } };\n", "auto p = &L::f<int>; return p(3) == 1;", None),
+             "{ return 1; } };\n", "auto p = &L::f<int>; return p(3) == 1;", 3),
+            ("member_template_lambda", "struct L { template <class T> int g(T x) const { return 2; "
+             "} };\n", "L l; auto h = [&](auto v) { return l.g(v); }; return h(3) == 2;", 3),
+            # Surcharges de même nom : chaque instanciation va à la surcharge qui lui convient.
+            ("member_template_overloads", "struct C { template <class T> int f(T) const { return 1; }"
+             "\n  template <int N> int f() const { return N; } };\n",
+             "C c; return c.f<int>(3) == 1 && c.f<5>() == 5 && c.f(2.5) == 1;", 0),
+            ("member_template_pointer", "struct C { template <class T> int f(T *p) const { return *p; "
+             "}\n  template <class T> int f(T x) const { return 7; } };\n",
+             "C c; double d = 1; return c.f(d) == 7;", 0),
+            ("member_template_default", "struct C { template <class T = int> T zero() const "
+             "{ return T(4); } };\n", "C c; return c.zero() == 4 && c.zero<double>() == 4.0;", 0),
+            ("member_template_forward", "struct C { template <class T> int add(T &&x) const "
+             "{ return 1; } };\n", "C c; return c.add(3) == 1;", 0),
         ]
         work = tempfile.mkdtemp()
         try:
@@ -8768,7 +8790,7 @@ class CppRelayFormsTest(unittest.TestCase):
                     grader = os.path.join(work, name + "_g.cpp")
                     server = os.path.join(work, name + "_s.cpp")
                     with open(grader, "w", encoding="utf-8") as f:
-                        f.write(supervisor.cpp_grader_source(model, harness, "NONCE42", insts, finsts))
+                        f.write(supervisor.cpp_grader_source(model, harness, "NONCE42", insts))
                     with open(server, "w", encoding="utf-8") as f:
                         f.write(supervisor.cpp_server_source(model, src, insts, finsts))
                     built = [subprocess.run(["g++", "-std=c++20", "-O0", p, "-o", p[:-4]],
@@ -8786,7 +8808,7 @@ class CppRelayFormsTest(unittest.TestCase):
 
 
 class RequiredToolchainTest(unittest.TestCase):
-    """Dans une image runner (CI : MOODIT_REQUIRE_TOOLCHAIN=c|go|csharp), la chaîne des couples
+    """Dans une image runner (CI : MOODIT_REQUIRE_TOOLCHAIN=c|go|csharp|java), la chaîne des couples
     RÉELS doit être là : sans elle, leurs tests seraient ignorés et le pas resterait vert."""
 
     def test_required_toolchain_is_present(self):
@@ -8802,6 +8824,9 @@ class RequiredToolchainTest(unittest.TestCase):
             self.assertTrue(os.path.exists(supervisor.GO_API), "go_api absent de l'image Go")
         elif lang == "csharp":
             self.assertTrue(shutil.which("mcs") and shutil.which("mono"), "mono absent de l'image C#")
+        elif lang == "java":
+            self.assertTrue(shutil.which("javac") and shutil.which("javap") and shutil.which("java"),
+                            "javac, javap ou java absent de l'image Java")
         else:
             self.fail("MOODIT_REQUIRE_TOOLCHAIN inconnu : " + lang)
 

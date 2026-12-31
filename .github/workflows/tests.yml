@@ -504,12 +504,13 @@ jobs:
         run: bash docker/runners/build.sh
 
       # Les couples RÉELS du superviseur (inventaire libclang, go/types, transport moodit_rt,
-      # noteur et serveur C# sous mono) n'ont leurs chaînes que dans les images C, Go et C# :
-      # sur l'hôte, ces tests sont ignorés. MOODIT_REQUIRE_TOOLCHAIN fait ÉCHOUER le pas si
-      # l'image a perdu sa chaîne (les couples réels seraient sinon ignorés en silence).
-      - name: Tests unitaires du superviseur dans les images C, Go et C#
+      # noteur et serveur C# sous mono, javac/javap et noteur Java) n'ont leurs chaînes que dans
+      # les images C, Go, C# et Java : sur l'hôte, ces tests sont ignorés.
+      # MOODIT_REQUIRE_TOOLCHAIN fait ÉCHOUER le pas si l'image a perdu sa chaîne (les couples
+      # réels seraient sinon ignorés en silence).
+      - name: Tests unitaires du superviseur dans les images C, Go, C# et Java
         run: |
-          for lang in c go csharp; do
+          for lang in c go csharp java; do
             docker run --rm --network none --entrypoint python3 -e MOODIT_REQUIRE_TOOLCHAIN="$lang" \
               -v "$PWD/docker/runners/common:/t:ro" "moodit-runner-$lang:latest" -B /t/test_supervisor.py
           done
