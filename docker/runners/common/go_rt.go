@@ -193,12 +193,15 @@ func inscrit(id int, v reflect.Value) *info {
 		n.base, n.taille = v.Pointer(), uintptr(v.Cap())*v.Type().Elem().Size()
 	}
 	if n.carte = v.Kind() == reflect.Map; n.carte {
-		n.simple = sansNoeud(v.Type().Key()) && sansNoeud(v.Type().Elem())
+		// `==` confond `-0` et `+0` : une clé flottante reste au chemin encodé (comparé au bit
+		// près) ; une valeur flottante aussi, sauf au différentiel typé (comparé avec le signe).
 		kt, et := v.Type().Key(), v.Type().Elem()
-		if kt.PkgPath() == "" && et.PkgPath() == "" && kt.Name() != "" && et.Name() != "" {
+		if kt.PkgPath() == "" && et.PkgPath() == "" && kt.Name() != "" && et.Name() != "" &&
+			!flottant(kt) {
 			n.rt = reflect.MapOf(kt, et)
 			n.rapide = rapides[n.rt]
 		}
+		n.simple = n.rapide != nil || (sansNoeud(kt) && sansNoeud(et) && !flottant(kt) && !flottant(et))
 	} else {
 		n.mem = octets(v)
 		n.feuille, n.brut = sansNoeud(v.Type().Elem()), brut(v.Type().Elem())
@@ -368,6 +371,37 @@ func brut(t reflect.Type) bool {
 	}
 	brutConnu[t] = r
 	return r
+}
+
+// Type qui contient un flottant ou un complexe (structures et tableaux compris).
+func flottant(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return true
+	case reflect.Array:
+		return flottant(t.Elem())
+	case reflect.Struct:
+		for i := 0; i < t.NumField(); i++ {
+			if flottant(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Égalité au SIGNE près pour un flottant (`-0` et `+0` diffèrent, comme sur le fil).
+func meme[V comparable](a, b V) bool {
+	if a != b {
+		return false
+	}
+	switch x := any(a).(type) {
+	case float64:
+		return math.Signbit(x) == math.Signbit(any(b).(float64))
+	case float32:
+		return math.Signbit(float64(x)) == math.Signbit(float64(any(b).(float32)))
+	}
+	return true
 }
 
 // Type qui n'atteint aucun nœud (scalaires et chaînes, en tableaux et structures) : un élément
@@ -881,6 +915,14 @@ type rapideT struct {
 var rapides = map[reflect.Type]*rapideT{}
 
 func rapideDe[K comparable, V comparable]() {
+	// Valeur flottante : égalité au signe près (`meme`), décidée UNE fois pour le type.
+	var zero V
+	_, f64 := any(zero).(float64)
+	_, f32 := any(zero).(float32)
+	egal := func(a, b V) bool { return a == b }
+	if f64 || f32 {
+		egal = meme[V]
+	}
 	rapides[reflect.TypeOf(map[K]V(nil))] = &rapideT{
 		diff: func(c, o any) (p, r []any, nan bool) {
 			cm := c.(map[K]V)
@@ -894,7 +936,7 @@ func rapideDe[K comparable, V comparable]() {
 				if ok {
 					vues++
 				}
-				if !ok || ov != v {
+				if !ok || !egal(ov, v) {
 					p = append(p, k)
 				}
 			}
@@ -1487,11 +1529,9 @@ func (d *dec) carte(n *info) {
 					v.SetMapIndex(it.Key().Convert(kt), reflect.Value{})
 				}
 			}
+			// Toutes posées : une valeur `-0` égale à `+0` pour Equal doit quand même changer.
 			for _, p := range ps {
-				ov := old.MapIndex(p.k.Convert(n.rt.Key()))
-				if !ov.IsValid() || !ov.Equal(p.e.Convert(n.rt.Elem())) {
-					v.SetMapIndex(p.k, p.e)
-				}
+				v.SetMapIndex(p.k, p.e)
 			}
 			recopieRapide(n)
 			return
@@ -1693,6 +1733,88 @@ func (e *enc) lesVars() {
 	}
 }
 
+// Variables NON synchronisées (le harnais ne les nomme pas) : elles restent chez le code
+// soumis, mais peuvent garder un objet du harnais reçu à un appel précédent (registre,
+// observateur : `registre = append(registre, c)`). Parcourues EN LECTURE seule, sans rien
+// inscrire : tout nœud CONNU qu'elles atteignent est visité, ses changements reviennent au
+// noteur (sinon `c.Solde += 10` fait plus tard par `Interets()` se perdait).
+func (e *enc) lesAutres() {
+	vu := map[cle]bool{}
+	for i, v := range vars {
+		if !inclues[i] {
+			e.connus(v, vu, 0)
+		}
+	}
+	for _, v := range autres {
+		e.connus(v, vu, 0)
+	}
+}
+
+// Variables du code soumis que le harnais ne nomme pas (serveur seulement : jamais au fil).
+var autres []reflect.Value
+
+func Autres(ptrs ...any) {
+	for _, p := range ptrs {
+		autres = append(autres, reflect.ValueOf(p).Elem())
+	}
+}
+
+func (e *enc) connus(v reflect.Value, vu map[cle]bool, prof int) {
+	if !v.IsValid() || prof > profMax || sansNoeud(v.Type()) {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map:
+		if v.IsNil() {
+			return
+		}
+		k := cleDe(v)
+		if vu[k] {
+			return
+		}
+		vu[k] = true
+		if id, ok := ids[k]; ok {
+			e.visite(id)
+			return
+		}
+		if v.Kind() == reflect.Map {
+			if sansNoeud(v.Type().Key()) && sansNoeud(v.Type().Elem()) {
+				return
+			}
+			it := v.MapRange()
+			for it.Next() {
+				e.connus(it.Key(), vu, prof+1)
+				e.connus(it.Value(), vu, prof+1)
+			}
+			return
+		}
+		// Pointeur ou slice vers l'INTÉRIEUR d'une région connue : la région est visitée.
+		if v.Kind() == reflect.Pointer || v.Cap() > 0 {
+			if id, _, ok := dedans(v.Pointer(), func(*info, uintptr) bool { return true }); ok {
+				e.visite(id)
+				return
+			}
+		}
+		if v.Kind() == reflect.Pointer {
+			e.connus(v.Elem(), vu, prof+1)
+		} else if !sansNoeud(v.Type().Elem()) {
+			for i := 0; i < v.Len(); i++ {
+				e.connus(v.Index(i), vu, prof+1)
+			}
+		}
+	case reflect.Interface:
+		e.connus(v.Elem(), vu, prof+1)
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			e.connus(v.Field(i), vu, prof+1)
+		}
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			e.connus(v.Index(i), vu, prof+1)
+		}
+	}
+}
+
 func (d *dec) lesVars() {
 	for i, v := range vars {
 		if !inclues[i] || d.err != "" {
@@ -1806,6 +1928,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	for _, a := range args {
 		avant.valeur(a)
 	}
+	avant.lesAutres()
 	avant.vide()
 	var res []reflect.Value
 	if ent.variadic {
@@ -1821,6 +1944,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	for _, r := range res {
 		e.valeur(r)
 	}
+	e.lesAutres()
 	// Nœuds de la requête que les racines n'atteignent plus : leurs changements reviennent aussi.
 	for _, id := range d.touches {
 		e.visite(id)

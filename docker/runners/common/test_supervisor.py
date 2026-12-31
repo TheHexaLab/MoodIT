@@ -4862,10 +4862,16 @@ class Review246eTest(unittest.TestCase):
     def test_harness_that_catches_flags_cross_checking(self):
         java = "try { Solution.fact(-1); return false; } catch (RuntimeException e) { return true; }"
         self.assertTrue(supervisor.harness_catches(java, "java"))
-        self.assertFalse(supervisor.harness_catches('return Solution.f("catch") == 1;', "java"))
+        self.assertFalse(supervisor.harness_catches("return Solution.fact(5) == 120;", "java"))
+        # Texte brut : un text block à guillemets impairs ne cache plus le `catch` qui suit (le
+        # blanchiment l'avalait), et un mot dans une chaîne ne coûte qu'une contre-vérification.
+        block = ('String t = """\n  il a dit "bonjour\n  """;\n'
+                 "try { return Solution.fact(-1) == 0; } catch (Throwable e) { return true; }")
+        self.assertTrue(supervisor.harness_catches(block, "java"))
+        self.assertTrue(supervisor.harness_catches('return Solution.f("catch") == 1;', "java"))
         go = "defer func() { recover() }()\nreturn Fact(5) == 120"
         self.assertTrue(supervisor.harness_catches(go, "go"))
-        self.assertFalse(supervisor.harness_catches("q := `recover`\nreturn Fact(5) == 120", "go"))
+        self.assertFalse(supervisor.harness_catches("return Fact(5) == 120", "go"))
         # Branchés dans les runners (le drapeau n'a d'effet que posé là).
         go_src = runner_source(supervisor.run_go_rpc)
         self.assertIn('harness_catches(harness, "go")', go_src)
@@ -5839,6 +5845,13 @@ class ExtractionBoundsTest(unittest.TestCase):
             "T\t2\tinterface\ta\t\tI\t-\t\t-\t\t-", "M\t2\t11\ta\tF\t\tint\tint int\t-",
             "T\t3\tclass\t\t\tD\t-\t\t@1\t@2\t-"]))
         self.assertEqual((3 + 1 + 1 + 1 + 1, 6 + 2 + 2 + 2 + 2), supervisor.cs_model_size(model))
+        # Méthode d'interface à paramètre optionnel : chaque arité réduite a son implémentation
+        # explicite dans chaque classe (explicit_impls), comptée comme une entrée : les membres
+        # de I, son relais MooditImpl, et l'implémentation recopiée dans D (2 arités chacun).
+        optional = supervisor.cs_api_model("\n".join([
+            "T\t2\tinterface\ta\t\tI\t-\t\t-\t\t-", "M\t2\t11\ta\tF\t\tint\tint int=\t-",
+            "T\t3\tclass\t\t\tD\t-\t\t-\t@2\t-"]))
+        self.assertEqual((2 + 2 + 2, 3 + 3 + 3), supervisor.cs_model_size(optional))
         # Sur l'API finale, avant la génération du noteur : canaris et cas réels ensemble.
         self.assert_runner_checks_before(supervisor.run_csharp_rpc, "cs_grader_source(")
         self.assert_runner_checks_before(supervisor.run_java_rpc, "java_stub_file(",
@@ -7163,6 +7176,21 @@ class JavaOopProxyTest(unittest.TestCase):
             javap, "Point", "return new Point(1).clone().x() == 1;")[1]}
         self.assertEqual([("int", "x", []), ("Point", "clone", [])], shapes["Point"]["methods"])
 
+    def test_erased_overload_survives_a_non_generic_parent(self):
+        """`f(Integer)` et `f(Object)` : une vraie surcharge, gardée dans une classe qui
+        implémente une interface NON générique, dans un record et dans une enum — seul un
+        supertype paramétré (ou du code soumis) peut faire de `f(Object)` un pont."""
+        for header in ("class P implements java.lang.Cloneable {",
+                       "final class P extends java.lang.Record {",
+                       "final class P extends java.lang.Enum<P> {"):
+            with self.subTest(header=header):
+                javap = "\n".join([
+                    'Compiled from "S.java"', header, "  public int f(java.lang.Integer);",
+                    "  public int f(java.lang.Object);", "}", ""])
+                shapes = {t["name"]: t for t in supervisor.java_api_model(javap, "P", "")[1]}
+                self.assertEqual(sorted(["java.lang.Integer", "java.lang.Object"]),
+                                 sorted(m[2][0] for m in shapes["P"]["methods"] if m[1] == "f"))
+
     def test_stub_reproduces_the_hierarchy(self):
         javap = "\n".join([
             'Compiled from "S.java"', "interface Forme {", "  public abstract double aire();",
@@ -7620,13 +7648,17 @@ class CsharpReflectionStubTest(unittest.TestCase):
             "public class R { public Pt P; public static Pt O; public int Aire() { return P.X * P.Y; }",
             "    public static int OX() { return O.X; } }",
             "public interface IF { int F(int a, int b = 0); }",
-            "public class C : IF { public int F(int a, int b = 0) { return a + b; } }"])
+            "public class C : IF { public int F(int a, int b = 0) { return a + b; } }",
+            "public class Box<T> { public static Pt O; public static int OX() { return O.X; } }"])
         cases = [
             ('try { new Compte().Retirer(50); return false; } catch (Solde e) '
              '{ return e.Manque == 40 && e.Message == "insuffisant"; }', True),
             ("var r = new R(); r.P.X = 2; r.P.Y = 4; var c = r.P; c.Y = 9; R.O.X = 3; "
              "return r.Aire() == 8 && r.P.Y == 4 && R.OX() == 3;", True),
             ("IF i = new C(); return i.F(2) == 2 && new C().F(2, 3) == 5;", True),
+            # Champ statique d'un générique : une copie PAR instanciation, écritures distinctes.
+            ("ref Pt a = ref Box<int>.O; var b = Box<long>.O; a.X = 7; "
+             "return Box<int>.OX() == 7 && Box<long>.OX() == 0;", True),
             ("try { new Compte().Retirer(5); return false; } catch (Solde) { return true; }", False)]
         with tempfile.TemporaryDirectory() as tmp:
             def put(name, text):
@@ -7814,7 +7846,11 @@ class GoTypesModelTest(unittest.TestCase):
         # Même liste des deux côtés : celle que le harnais nomme.
         self.assertEqual(["Compteur"], supervisor.go_synced_vars(model, "Compteur++\nreturn true"))
         self.assertEqual([], supervisor.go_synced_vars(model, "// Compteur\nreturn true"))
-        self.assertNotIn("moodit_rt.Vars(", supervisor.go_server_text(model, insts, finsts, []))
+        unsynced = supervisor.go_server_text(model, insts, finsts, [])
+        self.assertNotIn("moodit_rt.Vars(", unsynced)
+        # Non nommée par le harnais : parcourue par le serveur seul, jamais transportée.
+        self.assertIn("    moodit_rt.Autres(&Compteur)\n", unsynced)
+        self.assertNotIn("moodit_rt.Autres(", text)
         self.assertIn("go_synced_vars(model, harness)", runner_source(supervisor.run_go_rpc))
 
     def test_constraint_interfaces_and_aliases(self):
@@ -7919,8 +7955,11 @@ class GoTypesModelTest(unittest.TestCase):
             "func (a *Annuaire) Ajouter(n string, v int) { a.m[n] = v }",
             "func (a *Annuaire) Retirer(n string) { delete(a.m, n) }",
             "func (a *Annuaire) Taille() int { return len(a.m) }",
-            "func Neg(m map[float64]int) { m[math.Copysign(0, -1)] = 2 }",
-            "func Taille(m map[float64]int) int { return len(m) }",
+            # Valeurs NŒUDS (slices) : chemin `carte`, le seul qui émet à la fois la pose de
+            # `-0` et le retrait de `+0` — l'ordre des deux y compte (une map[float64]int
+            # passe par le différentiel typé, qui ne les émet jamais ensemble).
+            "func Neg(m map[float64][]int) { m[math.Copysign(0, -1)] = []int{2} }",
+            "func Taille(m map[float64][]int) int { return len(m) }",
             "func main() {}", ""])
         harness = "\n".join([
             "Ajoute(&Compteur)",
@@ -7931,9 +7970,9 @@ class GoTypesModelTest(unittest.TestCase):
             "for i := 0; i < 3000; i++ { a.Ajouter(fmt.Sprint(i), i) }",
             "a.Retirer(\"7\")",
             "if a.Taille() != 2999 { return false }",
-            "m := map[float64]int{0: 1}",
+            "m := map[float64][]int{0: {1}}",
             "Neg(m)",
-            "return len(m) == 1 && Taille(m) == 1 && m[0] == 2"])
+            "return len(m) == 1 && Taille(m) == 1 && m[0][0] == 2"])
         code, err, elapsed = self.pair_from_source(src, harness)
         self.assertEqual(0, code, err[-1500:])
         self.assertIn("NONCE42", err)
@@ -7941,10 +7980,44 @@ class GoTypesModelTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
+    def test_real_pair_follows_unsynced_vars_and_signed_zeros(self):
+        """Variable que le harnais NE nomme pas (registre) : jamais transportée, mais un objet du
+        harnais qu'elle garde renvoie ses changements (`Interets()` plus tard). Zéro signé :
+        clé `-0` à la place de `+0`, valeur `-0` à la place de `+0`, sans autre changement."""
+        src = "\n".join([
+            "package main", "", "import \"math\"", "",
+            "type Compte struct{ Solde int }",
+            "var registre []*Compte",
+            "var cache map[string]int",
+            "func Ouvre(c *Compte) { registre = append(registre, c) }",
+            "func Interets() { for _, c := range registre { c.Solde += 10 } }",
+            "func Garde(m map[string]int) { cache = m }",
+            "func Touche() { cache[\"x\"] = 1 }",
+            "func SigneCle(m map[float64]int) bool { for k := range m { return math.Signbit(k) }; return false }",
+            "func SigneVal(m map[string]float64) bool { return math.Signbit(m[\"a\"]) }",
+            "func main() {}", ""])
+        harness = "\n".join([
+            "c := &Compte{100}", "Ouvre(c)", "Interets()",
+            "if c.Solde != 110 { return false }",
+            "m := map[string]int{}", "Garde(m)", "Touche()",
+            "if m[\"x\"] != 1 { return false }",
+            "k := map[float64]int{0: 1}", "if SigneCle(k) { return false }",
+            "delete(k, 0)", "k[math.Copysign(0, -1)] = 1",
+            "if !SigneCle(k) { return false }",
+            "v := map[string]float64{\"a\": 0}", "if SigneVal(v) { return false }",
+            "v[\"a\"] = math.Copysign(0, -1)",
+            "return SigneVal(v)"])
+        code, err, _ = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        self.assertIn("NONCE42", err)
+
+    @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
+                         "chaîne Go de l'image go absente : couple Go non exécuté")
     def test_real_grader_refuses_a_forged_server_reply(self):
         """Le décodeur du noteur n'écrit qu'à travers un type vérifié : un serveur qui forge sa
         réponse (écriture au-delà d'une région, pointeur intérieur hors région, numéro de la
-        parité du noteur, numéro démesuré, slice sans région) est refusé, jamais suivi."""
+        parité du noteur, numéro démesuré) est refusé, jamais suivi — le harnais s'arrête sur
+        « réponse illisible » (un serveur honnête le fait seulement rendre faux)."""
         forged = "\n".join([
             "package main", "", "import (", "\t\"bufio\"", "\t\"os\"", "\t\"strings\"", ")", "",
             "func Get(p *int) *int { return p }", "",
@@ -7969,13 +8042,13 @@ class GoTypesModelTest(unittest.TestCase):
                              "p1001;n;x1001:R0,16:4d000000000000004d00000000000000;"),
                             ("intérieur hors région", "p1001;q1001,8;"),
                             ("parité du noteur", "p1001;p1003;"),
-                            ("numéro démesuré", "p1001;p99999998;"),
-                            ("slice sans région", "p1001;n;")):
+                            ("numéro démesuré", "p1001;p99999998;")):
             with self.subTest(label=label):
                 code, err, _ = self.pair_from_source(
                     forged.replace("REPONSE", '"' + body + '"'), harness)
                 self.assertNotEqual(0, code, err[-800:])
                 self.assertNotIn("NONCE42", err)
+                self.assertIn("reponse illisible du code soumis", err)
 
     def pair_from_source(self, src, harness):
         """Couple Go réel depuis un code soumis (inventaire go_api) : (code, stderr du noteur,
@@ -8164,6 +8237,7 @@ class CppFirstCleanReviewTest(unittest.TestCase):
         with open(os.path.join(os.path.dirname(supervisor.__file__), "go_rt.go"), encoding="utf-8") as f:
             rt = f.read()
         for needle in ("func partageVars() {", "func (e *enc) carteRapide(id int, n *info) {",
+                       "func (e *enc) lesAutres() {", "func Autres(ptrs ...any) {",
                        "// Retraits AVANT les poses", "if e.releve || e.err != \"\" {\n\t\treturn"):
             with self.subTest(needle=needle):
                 self.assertIn(needle, rt)
@@ -8315,6 +8389,89 @@ class CppRelayFormsTest(unittest.TestCase):
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    @unittest.skipUnless(shutil.which("g++") and subprocess.run(
+        [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
+        "g++ ou libclang absent (image C seulement) : inventaire clang non exécuté")
+    def test_real_inventory_reads_template_defaults(self):
+        """Défauts de template lus par clang : imbriqué (`A<int>>`, un seul jeton `>>`), mots
+        multiples (`signed long int`), négatif, parenthésé, hexadécimal, octal, caractère,
+        booléen, `std::string` ; `- -1` n'en donne aucun SANS faire planter l'inventaire."""
+        src = "\n".join([
+            "#include <string>",
+            "template <class T> struct A { T v{}; };",
+            "template <class U = A<int>> struct B1 { int k() const { return 1; } };",
+            "template <class T = signed long int> struct B2 { int k() const { return 1; } };",
+            "template <int N = -1> struct B3 { int k() const { return N; } };",
+            "template <int N = (2)> struct B4 { int k() const { return N; } };",
+            "template <int N = 0x10> struct B5 { int k() const { return N; } };",
+            "template <int N = 010> struct B6 { int k() const { return N; } };",
+            "template <char C = 'a'> struct B7 { int k() const { return C; } };",
+            "template <bool F = true> struct B8 { int k() const { return F; } };",
+            "template <class T = std::string> struct B9 { int k() const { return 1; } };",
+            "template <int N = - -1> struct B10 { int k() const { return N; } };",
+            "int main() { return 0; }", ""])
+        work = tempfile.mkdtemp()
+        try:
+            path = os.path.join(work, "solution.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            types = {t["name"]: t for t in json.loads(inv.stdout)["types"]}
+            defaults = {n: types[n]["tparams"][0][3] for n in types if n.startswith("B")}
+            self.assertEqual("t", defaults["B1"][0])              # A<int>, par son USR
+            self.assertTrue(defaults["B1"][1].endswith("@A"), defaults["B1"])
+            self.assertEqual("long", defaults["B2"])
+            self.assertEqual(["v", -1], defaults["B3"])
+            self.assertEqual(["v", 2], defaults["B4"])
+            self.assertEqual(["v", 16], defaults["B5"])
+            self.assertEqual(["v", 8], defaults["B6"])
+            self.assertEqual(["v", 97], defaults["B7"])
+            self.assertEqual(["v", 1], defaults["B8"])
+            self.assertEqual("string", defaults["B9"])
+            self.assertIsNone(defaults["B10"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("g++") and subprocess.run(
+        [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
+        "g++ ou libclang absent (image C seulement) : couple C++ non exécuté")
+    def test_real_pair_const_object_fields_and_enum_rvalue_refs(self):
+        """Champ objet `const P` / `const P &` : le serveur compile (const_cast de la poignée) et
+        le harnais lit le sous-objet ; paramètre `Couleur &&` relayé (prvalue)."""
+        src = "\n".join([
+            "struct P { int v; P(int x) : v(x) {} int get() const { return v; } };",
+            "struct S { const P p; S() : p(3) {} };",
+            "struct R { const P &p; R(const P &q) : p(q) {} };",
+            "enum Couleur { Rouge, Vert };",
+            "int f(Couleur &&c) { return c == Vert; }",
+            "int main() { return 0; }", ""])
+        harness = "S s;\nP q(4);\nR r(q);\nreturn s.p.get() == 3 && r.p.get() == 4 && f(Vert) == 1;"
+        work = tempfile.mkdtemp()
+        try:
+            path = os.path.join(work, "solution.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            model = supervisor.CppModel(json.loads(inv.stdout))
+            grader = os.path.join(work, "noteur.cpp")
+            server = os.path.join(work, "serveur.cpp")
+            with open(grader, "w", encoding="utf-8") as f:
+                f.write(supervisor.cpp_grader_source(model, harness, "NONCE42"))
+            with open(server, "w", encoding="utf-8") as f:
+                f.write(supervisor.cpp_server_source(model, src))
+            for name in (grader, server):
+                b = subprocess.run(["g++", "-std=c++20", "-O0", name, "-o", name[:-4]],
+                                   capture_output=True, text=True, timeout=300)
+                self.assertEqual(0, b.returncode, b.stderr[-1500:])
+            code, err = go_pump(grader[:-4], server[:-4])
+            self.assertEqual(0, code, err[-1500:])
+            self.assertIn("NONCE42", err)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

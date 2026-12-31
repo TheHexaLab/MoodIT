@@ -3137,12 +3137,17 @@ def java_api_model(javap, klass, harness):
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
             if "default" in member["mods"]:
                 defaults_of[src].add(key)
-        # Pont à paramètres EFFACÉS : seulement pour redéfinir la méthode générique d'un
-        # SUPERTYPE du code soumis — sans parent, `f(Integer)` suivie de `f(Object)` est une
-        # vraie surcharge (écartée à tort, le harnais `f("x")` ne compilait plus). Le pont de
-        # retour covariant reste écarté partout (`clone()` redéfinit Object::clone).
-        parented = bool(header["implements"]) or bool(
-            header["extends"] and java_type_base(header["extends"]) != "java.lang.Object")
+        # Pont à paramètres EFFACÉS : seulement pour redéfinir la méthode d'un supertype
+        # GÉNÉRIQUE (clause paramétrée `Comparable<Rect>`) ou du code soumis (dont la hiérarchie
+        # peut l'être). Sinon `f(Integer)` suivie de `f(Object)` est une vraie surcharge — sans
+        # parent, avec `implements Cloneable`, dans un record ou une enum (`Enum<P>` ne
+        # paramètre aucune méthode redéfinissable) : écartée à tort, le harnais `f("x")` ne
+        # compilait plus. Le pont de retour covariant reste écarté partout (`clone()`).
+        def bridging(clause):
+            base = java_type_base(clause)
+            return base in students or ("<" in clause and base != "java.lang.Enum")
+        parented = any(bridging(c) for c in header["implements"]) or bool(
+            header["extends"] and bridging(header["extends"]))
         apis[src] = (ctors, java_drop_bridges(instance, general, erased=parented))
         own_statics[src] = dedupe_signatures(statics)
         privates[src] = hidden
@@ -4501,14 +4506,12 @@ def harness_catches(harness, language):
     réussissait donc par RPC sur une récursion sans garde, que le direct note fausse : ses
     réussites sont contre-vérifiées (ExitState.verify_pass). Large exprès."""
     word = {"java": r"\bcatch\b", "csharp": r"\bcatch\b", "go": r"\brecover\b"}[language]
-    # C# : texte BRUT, sans blanchiment — blank_code ne connaît pas les chaînes verbatim
-    # (`@"C:\"` : la barre finale y était lue comme un échappement, et tout le harnais qui
-    # suit blanchi, son `catch` compris). Un `catch` dans un commentaire ou une chaîne ne fait
-    # qu'ajouter une contre-vérification.
-    text = harness or ""
-    if language != "csharp":
-        text = blank_code(text, backticks=(language == "go"))
-    return bool(re.search(word, text))
+    # Texte BRUT, sans blanchiment, dans tous les langages : blank_code ne connaît ni les
+    # chaînes verbatim C# (`@"C:\"` : la barre finale lue comme un échappement) ni les text
+    # blocks Java (`"""` à guillemets impairs) — tout le harnais qui suit était blanchi, son
+    # `catch` compris. Un `catch` dans un commentaire ou une chaîne ne fait qu'ajouter une
+    # contre-vérification.
+    return bool(re.search(word, harness or ""))
 
 
 # ───────────────────── Go : inventaire go/types, miroirs, transport par réflexion ─────────────────────
@@ -4784,10 +4787,11 @@ def go_registered_types(model, insts):
 
 def go_synced_vars(model, harness_code):
     """Variables du paquet synchronisées à chaque appel : celles que le HARNAIS nomme. FONCTION
-    PURE (testée). Les autres restent chez le code soumis, qui seul les lit : les transporter ne
-    servait à rien, et une variable d'un type non transportable (`bufio.NewReader(os.Stdin)`,
-    champ `*os.File` derrière une interface) faisait échouer CHAQUE appel. Même liste, même ordre,
-    des deux côtés."""
+    PURE (testée). Les autres restent chez le code soumis : les transporter ne servait à rien,
+    et une variable d'un type non transportable (`bufio.NewReader(os.Stdin)`, champ `*os.File`
+    derrière une interface) faisait échouer CHAQUE appel. Le serveur les PARCOURT quand même
+    (moodit_rt.Autres) : un objet du harnais qu'elles gardent renvoie ses changements. Même
+    liste, même ordre, des deux côtés."""
     return [v["name"] for v in model.values
             if not v["const"] and harness_mentions(harness_code, v["name"])]
 
@@ -4853,7 +4857,13 @@ def go_server_text(model, insts=(), finsts=(), synced=None):
     if synced is None:
         synced = [v["name"] for v in model.values if not v["const"]]
     varlist = ", ".join("&" + n for n in synced)
+    # Variables que le harnais NE nomme pas : jamais transportées, mais parcourues par le
+    # serveur à chaque appel (moodit_rt.Autres) — un objet du harnais qu'elles gardent
+    # (registre, observateur) renvoie ses changements.
+    others = ", ".join("&" + v["name"] for v in model.values
+                       if not v["const"] and v["name"] != "_" and v["name"] not in synced)
     body = ("func main() {\n" + ("    moodit_rt.Vars(%s)\n" % varlist if varlist else "")
+            + ("    moodit_rt.Autres(%s)\n" % others if others else "")
             + "".join(x + "\n" for x in regs + lines) + "    moodit_rt.Sert()\n}\n")
     return ("package main\n\nimport (\n" + '    moodit_rt "moodit_etu/moodit_rt"\n'
             + go_imports_for(body, model) + ")\n\n" + body)
@@ -7311,7 +7321,9 @@ def cs_stub_source(model, main=None):
                     # champ de `this` interdit dans une structure) : propriété ordinaire.
                     c, v, k = "__mooditC%d" % fd["tok"], "__mooditV%d" % fd["tok"], fd["tok"]
                     st = "static " if fd["static"] else ""
-                    key_expr = '"-"' if fd["static"] else target
+                    # Clé : type À L'EXÉCUTION compris — `Box<int>.O` et `Box<long>.O` ont
+                    # chacun leur copie, leurs écritures en attente sont distinctes.
+                    key_expr = (ty + ' + ":-"') if fd["static"] else target
                     out.append("%sinternal %s%s %s;" % (ind, st, typ, c))
                     out.append("%sinternal %sstring %s;" % (ind, st, v))
                     out.append(
@@ -7534,8 +7546,11 @@ def cs_model_size(model):
             found = CS_KEPT[(iref[1], len(iref[2]))][1]
             return len(found), sum(len(ps) for _r, _n, ps in found)
         it = model[iref[1]]
-        return (len(it["methods"]) + len(it["props"]),
-                sum(len(m["params"]) for m in it["methods"]) + sum(len(p["params"]) + 1 for p in it["props"]))
+        # Chaque arité réduite d'une méthode à paramètres optionnels a son implémentation
+        # explicite (explicit_impls) : comptée comme une entrée.
+        arities = [n for m in it["methods"] for n in cs_arities(m["params"])]
+        return (len(arities) + len(it["props"]),
+                sum(arities) + sum(len(p["params"]) + 1 for p in it["props"]))
 
     entries = params = 0
     for t in model.values():
@@ -11135,7 +11150,11 @@ class CppServer:
         if tag == "t" and m.types[r[1]]["kind"] == "enum":
             return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = (%s) moodit_lit_ll(moodit_jeton());" % (self.cpp(r), var, self.cpp(r))], var)
         if tag in ("cref", "ref", "rref") and r[1][0] == "t" and m.types[r[1][1]]["kind"] == "enum":
-            return self.read(r[1], var)
+            lines, ex = self.read(r[1], var)
+            if tag == "rref":
+                # `Couleur &&` : la valeur lue est une lvalue, une prvalue seule s'y lie.
+                return lines, "static_cast<%s>(%s)" % (self.cpp(r[1]), ex)
+            return lines, ex
         if tag == "t" or (tag in ("cref", "ref", "rref", "ptr") and r[1][0] == "t"):
             obj = r if tag == "t" else r[1]
             if not self.known(obj):
@@ -11410,7 +11429,11 @@ class CppServer:
                 if cpp_subobject(self.model, ft):
                     if not self.known(ft):
                         raise ValueError("type inconnu")
-                    L.append("        moodit_rend_%s(moodit_id, &moodit_s->%s, 0);" % (self.k_index(ft), f["name"]))
+                    # Champ objet `const P` (ou `const P &`) : la poignée rendue ne s'écrit que
+                    # par les membres const du bouchon ; sans le const_cast, le serveur ne
+                    # compilait pas (`const P *` vers `P *`), et tout cas partait en relecture.
+                    L.append("        moodit_rend_%s(moodit_id, const_cast<%s *>(&moodit_s->%s), 0);"
+                             % (self.k_index(ft), self.cpp(ft), f["name"]))
                     L.append("        return 1;")
                     L.append("    }")
                     continue

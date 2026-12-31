@@ -44,7 +44,8 @@ def merge_builtin_words(toks):
     for tk in toks:
         if merged and merged[-1] in ("unsigned", "signed", "long", "short", "unsigned long",
                                      "long long", "unsigned short", "unsigned long long",
-                                     "signed char") \
+                                     "signed char", "signed long", "signed short",
+                                     "signed long long") \
                 and tk in ("int", "long", "short", "char", "double"):
             merged[-1] = merged[-1] + " " + tk
         else:
@@ -53,7 +54,9 @@ def merge_builtin_words(toks):
              "unsigned long int": "unsigned long", "long long int": "long long",
              "unsigned long long int": "unsigned long long", "short int": "short",
              "unsigned short int": "unsigned short", "signed int": "int", "signed long": "long",
-             "signed short": "short", "signed long long": "long long"}
+             "signed short": "short", "signed long long": "long long",
+             "signed long int": "long", "signed short int": "short",
+             "signed long long int": "long long"}
     return [canon.get(t, t) for t in merged]
 
 
@@ -254,9 +257,26 @@ class Inv:
         if value:
             # Jetons recollés : `- 1` (deux jetons) est -1 ; `true`/`false` valent 1/0.
             text = "".join(after)
+            while len(text) > 2 and text[0] == "(" and text[-1] == ")":
+                text = text[1:-1]
             if text in ("true", "false"):
                 return ["v", int(text == "true")]
-            return ["v", int(text)] if text.lstrip("+-").isdigit() else None
+            if len(text) == 3 and text[0] == text[2] == "'" and text[1] not in "\\'":
+                return ["v", ord(text[1])]
+            # Entier décimal, hexadécimal, octal ou binaire, signe compris ; autre chose
+            # (`- -1`, recollé en `--1`, une expression) : pas de défaut, sans planter.
+            text = text.rstrip("uUlL")
+            digits = text.lstrip("+-")
+            if len(digits) > 1 and digits[0] == "0" and digits.isdigit():
+                text = text[:len(text) - len(digits)] + "0o" + digits[1:]   # octal C++ `010`
+            try:
+                return ["v", int(text, 0)]
+            except ValueError:
+                return None
+        # `A<int>>` : le lexeur rend `>>` d'un seul jeton, chevron fermant de la LISTE compris.
+        if after and after[-1] == ">>" and \
+                sum(t.count(">") for t in after) > sum(t.count("<") for t in after):
+            after = after[:-1] + [">"]
         # Espaces GARDÉS (`unsigned int`, `long long` : mots recollés par ref_dependent).
         rest = " ".join(after).replace(" :: ", "::").replace("std::basic_string < char >", "std::string")
         return self.ref_dependent(rest, list(previous)) if rest else None
