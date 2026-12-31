@@ -2059,16 +2059,13 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	if e.err != "" {
 		return refus(e.err)
 	}
-	// Nœuds connus que le code soumis GARDE (variables non synchronisées, `autres`) : le noteur
-	// renvoie à l'appel suivant ceux que le harnais y a changés, même hors des arguments
-	// (`c.Solde = 50; Total()`). Une liste, et non tout l'historique des nœuds : le coût d'un
-	// appel reste celui de l'état gardé.
-	garde := nouvelEnc()
-	garde.muet, garde.releve = 1, true
-	garde.lesAutres()
-	garde.vide()
+	// Nœuds que cette réponse a PARCOURUS — l'état que le code soumis garde (variables non
+	// synchronisées, `autres`, lesAutres) plus ceux de l'appel : le noteur les renvoie à l'appel
+	// suivant s'il les a changés, même hors des arguments (`c.Solde = 50; Total()`). Une liste
+	// déjà calculée (pas un troisième parcours) et non tout l'historique des nœuds : le coût
+	// d'un appel reste celui de l'état gardé et de l'appel précédent.
 	var ids strings.Builder
-	for i, id := range garde.file {
+	for i, id := range e.file {
 		if i > 0 {
 			ids.WriteByte(',')
 		}

@@ -3179,6 +3179,7 @@ def java_api_model(javap, klass, harness, report=None):
     erased_keys = {}
     generic_keys = {}
     partial_names = set()
+    foreign_super = set()
     dropped_names = collections.defaultdict(set)
     for src, (header, block) in entries.items():
         headers[src] = header
@@ -3188,6 +3189,15 @@ def java_api_model(javap, klass, harness, report=None):
         ctors, instance, statics, hidden = [], [], [], set()
         erased_keys[src] = {}
         generic_keys[src] = set()
+        # Supertype hors code soumis (`extends ArrayList<Integer>`) : ses méthodes manquent au
+        # bouchon, javac liait l'appel à une surcharge soumise moins précise ou à une statique
+        # aplatie — classe rapportée partielle, lignée de la principale sans aplatissement.
+        if any(java_type_base(c) not in ("java.lang.Object", "java.lang.Enum", "java.lang.Record")
+               and java_type_base(c) not in JAVA_KEPT_INTERFACES
+               and java_type_base(c) not in by_binary
+               for c in ([header["extends"]] if header["extends"] else []) + list(header["implements"])):
+            foreign_super.add(src)
+            partial_names.add(simple)
         defaults_of[src] = set()
         for line in block.splitlines()[1:]:
             member = java_member(line)
@@ -3206,6 +3216,10 @@ def java_api_model(javap, klass, harness, report=None):
                 generic_keys[src].add(key)
             if "private" in member["mods"]:
                 hidden.add(key)
+                # Membre PRIVÉ relayé public par le bouchon : javac le voyait applicable dans le
+                # harnais (`k(String)` privée à côté de `k(Object)`), le vrai Java non — réussite
+                # contre-vérifiée si le harnais le nomme.
+                partial_names.add(simple if member["ret"] is None else member["name"])
             if member["ret"] is None:
                 if (member["name"].split("$")[-1] != simple and member["name"] != header["binary"]) \
                         or header["kind"] == "interface" or header["abstract"] or enum:
@@ -3489,7 +3503,8 @@ def java_api_model(javap, klass, harness, report=None):
     for k, m in enumerate(dedupe_signatures(
             list(main_statics) + [m for src in emitted for m in own_statics[src]])):
         e = java_erased_signature(m)
-        if e in seen_erased or (m not in main_statics and m[1] in main_names):
+        if e in seen_erased or (m not in main_statics and (
+                m[1] in main_names or lineage & foreign_super)):
             continue
         seen_erased.add(e)
         flat.append(m)
@@ -10037,9 +10052,19 @@ class CppModel:
                 m["id"] = k
         # Dédoublonnage (déclaration puis définition) : même nom, mêmes paramètres.
         seen, funcs = {}, []
+        # Nom présent DANS et HORS d'un espace anonyme du même espace : le serveur appelle
+        # `::f(…)` qualifié, et la recherche qualifiée n'entre dans l'anonyme que si l'espace
+        # nommé ne déclare rien de ce nom — `f(double)` anonyme partait vers `f(int)` et un code
+        # faux RÉUSSISSAIT. Nom écarté (pas de bouchon : le harnais ne compile pas, relecture).
+        anon_sides = collections.defaultdict(set)
+        for f in listed("functions"):
+            if isinstance(f, dict) and isinstance(f.get("ns"), list):
+                anon_sides[(repr(f["ns"]), f.get("name"))].add(f.get("anon") is True)
+        mixed = {k for k, sides in anon_sides.items() if len(sides) > 1}
         for f in listed("functions"):
             if not isinstance(f, dict) or not self.entry_ok(f, 0, False) \
-                    or not cpp_names_ok(f.setdefault("ns", [])):
+                    or not cpp_names_ok(f.setdefault("ns", [])) \
+                    or (repr(f["ns"]), f.get("name")) in mixed:
                 continue
             # Paramètres de template SANS leurs noms ni leurs défauts : `template <class T, class
             # U = int> T id(T);` puis `template <class T, class U> T id(T a) {…}` (le défaut
@@ -12271,6 +12296,18 @@ def cpp_parse_spelling(model, spelling):
     names = {}
     for t in model.types.values():
         names[model.plain(t["usr"])] = t["usr"]
+    # clang écrit un type d'un espace `inline` SANS cet espace (`a::B<int>` pour `a::v1::B`) :
+    # nom court aussi, s'il n'est pas ambigu — sinon aucune instanciation n'était servie.
+    if getattr(model, "inline_ns", None):
+        short = {}
+        for full, usr in names.items():
+            parts = full.split("::")
+            kept = [p for k, p in enumerate(parts[:-1])
+                    if tuple(parts[:k + 1]) not in model.inline_ns] + parts[-1:]
+            alias = "::".join(kept)
+            if alias != full and alias not in names:
+                short[alias] = usr if short.get(alias, usr) == usr else None
+        names.update({a: u for a, u in short.items() if u is not None})
     toks, i = [], 0
     sp = spelling.replace("std::basic_string<char>", "string").replace("std::string", "string")
     while i < len(sp):

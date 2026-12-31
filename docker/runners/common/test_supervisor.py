@@ -7562,6 +7562,32 @@ class JavaOopProxyTest(unittest.TestCase):
         # `A.k(String)` homonyme d'une surcharge écartée de la principale : non aplatie, le
         # harnais `Solution.k("x")` part vers `k(Object)` (vrai Java : k(CharSequence) — le
         # chemin direct tranche) et jamais vers A.
+        # run_java_rpc contre-vérifie la réussite quand le harnais nomme un nom rapporté.
+        source = runner_source(supervisor.run_java_rpc)
+        self.assertIn('if any(harness_mentions(harness, n) for n in report.get("partial", ())):\n'
+                      '        EXIT_STATE.verify_pass = True', source)
+        # Membre PRIVÉ (relayé public par le bouchon, invisible au vrai Java) et supertype du JDK
+        # (ses méthodes manquent au bouchon) : rapportés ; pas d'aplatissement d'une statique
+        # étrangère dans une lignée à supertype du JDK.
+        for student, name in (
+                ("public class Solution { static int k(Object o) { return 0; }\n"
+                 "    private static int k(String s) { return 3; }\n    public static void main(String[] a) {} }\n", "k"),
+                ("public class Solution { int k(Object o) { return 0; }\n"
+                 "    private int k(String s) { return 3; }\n    public static void main(String[] a) {} }\n", "k"),
+                ("public class Solution { public Solution(Object o) {}\n    private Solution(String s) {}\n"
+                 "    int v() { return 3; }\n    public static void main(String[] a) {} }\n", "Solution"),
+                ("public class Solution extends java.util.ArrayList<Integer> {\n"
+                 "    public static void main(String[] a) {} }\nclass A { static int size() { return 3; } }\n",
+                 "Solution")):
+            with self.subTest(name=name, student=student[:60]):
+                self._pair(student, "return new Solution(\"x\") != null;" if "Solution(Object" in student
+                           else "return true;")
+                self.assertIn(name, JAVA_PAIR_REPORT.get("partial", []))
+        verdict, err = self._pair(
+            "public class Solution extends java.util.ArrayList<Integer> {\n"
+            "    public static void main(String[] a) {} }\nclass A { static int size() { return 3; } }\n",
+            "return new Solution().size() == 3;")
+        self.assertNotEqual("PASS", verdict, err)
         verdict, err = self._pair(
             "public class Solution { static int k(CharSequence c) { return 0; }\n"
             "    static int k(Object o) { return 5; }\n    public static void main(String[] a) {} }\n"
@@ -8355,11 +8381,20 @@ class GoTypesModelTest(unittest.TestCase):
             "var tab [3]int",
             "func Vue() []int { return tab[:] }",
             "func Somme() int { return tab[0] + tab[1] + tab[2] }",
+            # Gardé dans une map et dans une interface (`any`).
+            "var reg = map[string]*Compte{}",
+            "func Ouvre(k string, c *Compte) { reg[k] = c }",
+            "func TotalReg() int { t := 0; for _, c := range reg { t += c.Solde }; return t }",
+            "var obs []any",
+            "func Observe(c *Compte) { obs = append(obs, c) }",
+            "func TotalObs() int { t := 0; for _, o := range obs { t += o.(*Compte).Solde }; return t }",
             "func main() {}", ""])
         harness = "\n".join([
             "c := Nouveau()", "c.Solde = 50", "d := Nouveau()", "d.Solde = 7",
             "if Total() != 57 { return false }",
             "p := Compteur()", "*p = 5", "if Valeur() != 5 { return false }",
+            "m := &Compte{}", "Ouvre(\"a\", m)", "m.Solde = 4", "if TotalReg() != 4 { return false }",
+            "o := &Compte{}", "Observe(o)", "o.Solde = 6", "if TotalObs() != 6 { return false }",
             "v := Vue()", "v[0] = 3", "return Somme() == 3"])
         code, err, _ = self.pair_from_source(src, harness)
         self.assertEqual(0, code, err[-1500:])
@@ -8924,6 +8959,20 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertEqual(["v", 8], parse(Bare, "'\\010'"))
         self.assertIsNone(parse(Bare, "'ab'"))
 
+    def test_name_both_in_and_out_of_an_anonymous_namespace_is_dropped(self):
+        """`int f(int)` et `namespace { int f(double); }` : le serveur appelle `::f(…)` qualifié,
+        qui n'entre pas dans l'anonyme quand `::f` existe — `f(3.0)` partait vers `f(int)` et un
+        code faux réussissait. Le nom est écarté (relecture) ; un nom seul dans l'anonyme reste."""
+        def fn(name, ptype, anon):
+            f = {"name": name, "ns": [], "ret": "int", "params": [[ptype, False]], "tparams": [],
+                 "variadic": False, "defined": True}
+            if anon:
+                f["anon"] = True
+            return f
+        model = supervisor.CppModel({"functions": [
+            fn("f", "int", False), fn("f", "double", True), fn("g", "int", True)]})
+        self.assertEqual(["g"], sorted({f["name"] for f in model.functions}))
+
     def test_wire_name_fills_nested_defaults_with_five_element_tparams(self):
         """tparams à 5 éléments (`written` en dernier) : le défaut omis d'un argument IMBRIQUÉ est
         lu à l'index 3 — avant, `[-1]` rendait un booléen (TypeError, erreur interne)."""
@@ -9129,6 +9178,11 @@ class CppRelayFormsTest(unittest.TestCase):
              "template <class T, class C = std::less<T>> bool lt(T a, T b) { return C()(a, b); }\n"
              "template <class C = std::less<int>, class T> bool lt2(T a, T b) { return C()(a, b); }\n",
              "return lt(1, 2) && lt2(1, 2) && lt2<std::less<int>>(1, 2);", 3),
+            # Template d'un espace `inline` : clang l'écrit `a::B<int>`, instanciation servie.
+            ("inline_ns_template", "namespace a { inline namespace v1 { template <class T> struct B {"
+             " T v{}; T get() const { return v + 1; } }; struct P { int k = 4; }; } }\n"
+             "template <class T> int get(const T &p) { return p.k; }\n",
+             "a::B<int> b; a::P p; return b.get() == 1 && get(p) == 4;", 0),
         ]
         work = tempfile.mkdtemp()
         try:

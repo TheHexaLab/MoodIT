@@ -486,7 +486,7 @@ class Inv:
                            "values": [[e.spelling, e.enum_value] for e in c.get_children()
                                       if e.kind == K.ENUM_CONSTANT_DECL]})
 
-    def scope(self, c, ns, depth=0):
+    def scope(self, c, ns, depth=0, anon=False):
         if depth > MAX_DEPTH:
             return
         for ch in c.get_children():
@@ -499,13 +499,13 @@ class Inv:
                 # refusé et le bouchon manquait. Espace `inline` : gardé et noté (inline_ns),
                 # recréé `inline` au noteur : `a::f` comme `a::v1::f` compilent.
                 if not ch.spelling:
-                    self.scope(ch, ns, depth + 1)
+                    self.scope(ch, ns, depth + 1, True)
                     continue
                 first = next(iter(ch.get_tokens()), None)
                 if first is not None and first.spelling == "inline":
                     if ns + [ch.spelling] not in self.inline_ns:
                         self.inline_ns.append(ns + [ch.spelling])
-                self.scope(ch, ns + [ch.spelling], depth + 1)
+                self.scope(ch, ns + [ch.spelling], depth + 1, anon)
             elif ch.kind in RECORDS and ch.is_definition():
                 self.record(ch, ns, None)
             elif ch.kind == K.ENUM_DECL and ch.is_definition():
@@ -518,9 +518,11 @@ class Inv:
                 if f is not None:
                     f["ns"] = list(ns)
                     f["defined"] = ch.is_definition()
+                    if anon:
+                        f["anon"] = True
                     self.functions.append(f)
             elif ch.kind == K.LINKAGE_SPEC:
-                self.scope(ch, ns, depth + 1)
+                self.scope(ch, ns, depth + 1, anon)
             elif ch.kind in (K.USING_DIRECTIVE, K.USING_DECLARATION) and not ns:
                 # `using namespace outils;` / `using outils::carre;` du code soumis au niveau du
                 # fichier : le harnais du programme direct en profite, le noteur aussi.
