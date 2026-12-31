@@ -779,7 +779,7 @@ def box_exhausted():
     compté dans la mémoire du conteneur). Testée (statvfs simulé)."""
     try:
         st = os.statvfs(BOX)
-    except OSError:
+    except (OSError, AttributeError):    # AttributeError : hors Linux (tests sur l'hôte)
         return False
     return (free_bytes_under(st.f_bavail, st.f_frsize, BOX_MIN_FREE_BYTES)
             or st.f_favail < BOX_MIN_FREE_INODES)
@@ -794,6 +794,11 @@ class BoxExhausted(Exception):
 BOX_FILLED_BY_COMPILE = ("Espace de travail saturé : la compilation du code soumis a rempli "
                          "l'espace de travail (fichiers produits trop gros) — le cas ne peut "
                          "plus être exécuté.")
+
+
+# Détail du cas dont l'EXÉCUTION soumise a rempli /box avant la contre-vérification directe.
+BOX_FILLED_BY_RUN = ("Espace de travail saturé : le code écrit trop de fichiers (ou des fichiers "
+                     "trop gros) dans l'espace de travail (cache de compilation compris).")
 
 
 def require_box_room():
@@ -3153,26 +3158,30 @@ def java_api_model(javap, klass, harness):
             general |= {java_erasure(n, tvars) for n in tvars}
     apis, own_statics, privates, headers, defaults_of = {}, {}, {}, {}, {}
     bridge_memo = {"own": {}, "all": {}}
-    hidden_generic = {}
+    erased_keys = {}
     for src, (header, block) in entries.items():
         headers[src] = header
         tvars = java_type_vars(header["tparams"])
         simple = header["binary"].split("$")[-1]
         enum = (header["extends"] or "").startswith("java.lang.Enum")
         ctors, instance, statics, hidden = [], [], [], set()
-        hidden_generic[src] = set()
+        erased_keys[src] = {}
         defaults_of[src] = set()
         for line in block.splitlines()[1:]:
             member = java_member(line)
             if member is None:
                 continue
             key = (member["name"], tuple(member["params"]))
+            # Signature EFFACÉE (critère de javac pour « name clash » / « cannot override ») :
+            # variables de la classe (pas pour un statique) et du membre.
+            scope = {} if "static" in member["mods"] else dict(tvars)
+            scope.update(java_type_vars(member["tparams"]))
+            erased_keys[src][key] = (member["name"], tuple(
+                java_erasure(p.replace("...", "").replace("[]", ""), scope)
+                + "[]" * (p.count("[]") + p.count("..."))
+                for p in member["params"]))
             if "private" in member["mods"]:
                 hidden.add(key)
-                own_vars = dict(tvars)
-                own_vars.update(java_type_vars(member["tparams"]))
-                if any(p.rstrip("[]. ") in own_vars for p in member["params"]):
-                    hidden_generic[src].add(key)
             if member["ret"] is None:
                 if (member["name"].split("$")[-1] != simple and member["name"] != header["binary"]) \
                         or header["kind"] == "interface" or header["abstract"] or enum:
@@ -3263,11 +3272,12 @@ def java_api_model(javap, klass, harness):
     # Membres PRIVÉS d'une mère qu'une fille bouchonnée redéclare (sous une autre forme ou un
     # autre retour) : non hérités en Java, mais un bouchon public serait hérité par celui de la
     # fille — « cannot override », « static method cannot hide ». Retirés du bouchon de la mère.
-    # Même CLÉ (nom et types) ; pour un membre privé à paramètre VARIABLE DE TYPE, même NOM et
-    # même ARITÉ : `private g(T)` de `Base<T>` contre `g(Integer)` et `g(Object)` de
-    # `E extends Base<Integer>` — relayé public, il avait le même effacement que `g(Object)`
-    # (« name clash »), et le noteur ne compilait plus. Un `private g(int)` contre `g(String)`
-    # reste : rien ne le heurte, et le harnais peut l'appeler (le serveur passe par réflexion).
+    # Comparés par SIGNATURE EFFACÉE, le critère de javac : `private g(T)` de `Base<T>` contre
+    # `g(Object)` de `E extends Base<Integer>`, `g(Boite<T>)` contre `g(Boite<String>)`,
+    # `g(Object)` contre `g(T)` d'une fille générique — relayés publics, ils heurtaient la
+    # fille (« name clash », « cannot override »), et le noteur ne compilait plus. Un
+    # `private g(int)` contre `g(String)`, ou `g(T)` contre `g(String)`, reste : rien ne le
+    # heurte, et le harnais peut l'appeler (le serveur passe par réflexion).
     descendants = collections.defaultdict(set)
     for src in entries:
         stack, seen_up = [p for p, _ in parent_links(src)], set()
@@ -3278,13 +3288,9 @@ def java_api_model(javap, klass, harness):
             seen_up.add(up)
             descendants[up].add(src)
             stack.extend(p for p, _ in parent_links(up))
-    declared_keys = {src: {(m[1], tuple(m[2])) for m in apis[src][1] + own_statics[src]}
-                     | privates[src] for src in entries}
-    declared_slots = {src: {(k[0], len(k[1])) for k in declared_keys[src]} for src in entries}
+    declared_erased = {src: set(erased_keys[src].values()) for src in entries}
     blocked = {src: {k for k in privates[src]
-                     if any(k in declared_keys[d] or (k in hidden_generic[src] and
-                                                      (k[0], len(k[1])) in declared_slots[d])
-                            for d in descendants[src])}
+                     if any(erased_keys[src][k] in declared_erased[d] for d in descendants[src])}
                for src in entries}
 
     shapes = []
@@ -4953,7 +4959,12 @@ def go_instantiations(model, found):
     return types[:GO_MAX_ENTRIES], funcs[:GO_MAX_ENTRIES]
 
 
-GO_MAIN_DECL = re.compile(r"^func\s+main\s*\(\s*\)\s*\{", re.M)
+# Déclaration du `main` de premier niveau, repérée sur le texte BLANCHI (blank_code : mêmes
+# positions, commentaires et littéraux effacés) : indentée (`  func main() {`) ou commentée
+# (`func main() /* entrée */ {`), elle échappait au motif ancré, le `main` restait à côté de
+# celui du code généré (« main redeclared ») et une réponse qui compile seule valait 0 ; une
+# ligne `func main() {` dans une chaîne brute, elle, n'est plus réécrite.
+GO_MAIN_DECL = re.compile(r"^[ \t]*func[ \t]+(main)[ \t]*\(\s*\)", re.M)
 
 
 def go_student_without_main(source):
@@ -4961,7 +4972,13 @@ def go_student_without_main(source):
 
     FONCTION PURE (testée). Même parade que le `#define main` du chemin C : on ne retire rien du
     code de l'étudiant, on le déplace."""
-    return GO_MAIN_DECL.sub("func __moodit_student_main() {", source or "")
+    source = source or ""
+    blanked = blank_code(source, backticks=True)
+    out, last = [], 0
+    for m in GO_MAIN_DECL.finditer(blanked):
+        out.append(source[last:m.start(1)] + "__moodit_student_main")
+        last = m.end(1)
+    return "".join(out) + source[last:]
 
 
 # ───────────────────── C / C++ : bouchon et aiguillage TYPÉS, protocole texte ─────────────────────
@@ -10326,10 +10343,12 @@ static std::string code(const char *v) { return Code<const char *>::de(v); }
 // nouvelle valeur revient (ligne wb) et est réécrite dans la variable du harnais.
 template <class T> struct Ref { T *p; };
 template <class T> std::string code(const Ref<T> &r) { return code(*r.p); }
-// Référence vers un PARAMÈTRE DE TEMPLATE (`T &x`) : un scalaire ou une chaîne part en Ref (le
-// serveur, qui substitue `T`, renvoie sa nouvelle valeur), un objet passe tel quel (poignée).
+// Référence vers un PARAMÈTRE DE TEMPLATE (`T &x`) : un scalaire, un énuméré ou une chaîne part
+// en Ref (le serveur, qui substitue `T`, renvoie sa nouvelle valeur), un objet passe tel quel
+// (poignée). Un champ de bouchon n'arrive pas ici : moodit::deballe l'a lié à sa copie.
 template <class T> decltype(auto) par_ref(T &a) {
-    if constexpr (!std::is_const_v<T> && (std::is_arithmetic_v<T> || std::is_same_v<T, std::string>)) {
+    if constexpr (!std::is_const_v<T> && (std::is_arithmetic_v<T> || std::is_enum_v<T>
+                                          || std::is_same_v<T, std::string>)) {
         return Ref<T>{&a};
     }
     else { return (a); }
@@ -10445,7 +10464,7 @@ MOODIT_NOM(double, "double") MOODIT_NOM(float, "float") MOODIT_NOM(long double, 
 MOODIT_NOM(bool, "bool") MOODIT_NOM(char, "char") MOODIT_NOM(signed char, "signed char")
 MOODIT_NOM(unsigned char, "unsigned char") MOODIT_NOM(std::string, "string")
 template <class T> struct Nom<T *> { static std::string de() { return "ptr(" + Nom<T>::de() + ")"; } };
-// Chaîne C : nom propre (le serveur n'en sert pas d'instanciation : appel refusé, contre-vérifié)
+// Chaîne C : nom propre (le serveur n'en sert pas d'instanciation : sans aiguillage, contre-vérifié)
 // — sinon `Nom<const char>` cherchait un moodit_nom et le noteur ne compilait pas.
 MOODIT_NOM(const char *, "cstr")
 // Tableau (`const T &` lié à un littéral : T = char[2]) : idem, nommé sans aiguillage.
@@ -10559,6 +10578,24 @@ template <> struct Champ<std::string> {
     template <class O> friend O &operator<<(O &o, const Champ &c) { return o << c.v(); }
 };
 template <class T> std::string code(const Champ<T> &c) { return code((T) c); }
+// Champ de bouchon passé à un relais TEMPLATE (`plus_grand(p.x, p.y)`, `c.g(p.v)`, `inc(p.v)`) :
+// `T` déduit à Champ<int> ne compilait pas (copie supprimée pour `T x`, Lit<Champ> pour un
+// retour `T`), et l'écriture d'un `T &` se perdait. Les relais templates excluent Champ de leur
+// déduction (cpp_relay_requires) ; un relais de transfert (cpp_champ_forwarders) déballe chaque
+// champ — sa copie liée (operator T &, réécrite au serveur avant la requête suivante) s'il est
+// modifiable, sa valeur sinon — et rappelle le relais, qui voit `int` comme avec une variable.
+template <class T> struct est_champ : std::false_type {};
+template <class U> struct est_champ<Champ<U>> : std::true_type { using type = U; };
+template <class T> inline constexpr bool est_champ_v = est_champ<std::remove_cvref_t<T>>::value;
+template <class... A> inline constexpr bool champ_parmi = (est_champ_v<A> || ...);
+template <class T> decltype(auto) deballe(T &&a) {
+    if constexpr (!est_champ_v<T>) { return static_cast<T &&>(a); }
+    else {
+        using U = typename est_champ<std::remove_cvref_t<T>>::type;
+        if constexpr (std::is_const_v<std::remove_reference_t<T>>) { return static_cast<U>(a); }
+        else { return static_cast<U &>(a); }
+    }
+}
 template <class T> struct ChampStatique {
     std::string (*classe)(); int membre;
     operator T() const { return appel<T>("sget", classe(), membre, 0, 0); }
@@ -10688,6 +10725,10 @@ def cpp_args_list(model, params, n, tnames):
         if target and target[0] == "ref":
             out.append(", ::moodit::Ref<%s>{&a%d}" % (cpp_spell(model, target[1], tnames), i))
         elif (not isinstance(p, str) and p[0] == "ref" and not isinstance(p[1], str)
+              and p[1][0] == "t" and model.types.get(p[1][1], {}).get("kind") == "enum"):
+            # `E &` : la nouvelle valeur revient (ligne wb du serveur), comme un scalaire.
+            out.append(", ::moodit::Ref<%s>{&a%d}" % (cpp_spell(model, p[1], tnames), i))
+        elif (not isinstance(p, str) and p[0] == "ref" and not isinstance(p[1], str)
               and p[1][0] == "tp"):
             # `T &` : sa nouvelle valeur revient si `T` est un scalaire (moodit::par_ref).
             out.append(", ::moodit::par_ref(a%d)" % i)
@@ -10735,6 +10776,12 @@ def cpp_grader_stubs(model):
             d, b = cpp_free_function(model, f, n)
             fdecls.append(cpp_ns_wrap(f["ns"], d))
             fdefs.append(cpp_ns_wrap(f["ns"], b))
+    # Relais de transfert des champs de bouchon, après toutes les déclarations d'un même nom.
+    by_ns = {}
+    for f in model.functions:
+        by_ns.setdefault(tuple(f["ns"]), []).append(f)
+    for ns, fs in by_ns.items():
+        fdecls.extend(cpp_ns_wrap(list(ns), fw) for fw in cpp_champ_forwarders(fs, False))
     return "\n".join(out + fdecls + defs + fdefs) + "\n"
 
 
@@ -10905,7 +10952,8 @@ def cpp_class_body(model, t):
             for n in m["ar"]:
                 ret = cpp_spell(model, m["ret"], mt)
                 const = " const" if m["const"] and not m["static"] else ""
-                lines.append("    %s%s%s %s(%s)%s;" % (cpp_relay_template_head(m["tparams"], model),
+                lines.append("    %s%s%s%s %s(%s)%s;" % (cpp_relay_template_head(m["tparams"], model),
+                                                       cpp_relay_requires(m["tparams"]),
                                                        "static " if m["static"] else "", ret,
                                                        m["name"],
                                                        cpp_params_decl(model, m["params"], n, mt), const))
@@ -10933,6 +10981,9 @@ def cpp_class_body(model, t):
                          % (ft, f["name"], ft, me, k))
         else:
             lines.append("    ::moodit::Champ<%s> %s{this, &%s::moodit_nom, %d};" % (ft, f["name"], me, k))
+    # Relais de transfert des champs de bouchon vers les méthodes templates (cf. deballe).
+    lines.extend("    " + fw for fw in cpp_champ_forwarders(
+        [m for m in t["methods"] if m["tparams"]], True))
     lines.append("};")
     return "\n".join(lines)
 
@@ -10963,9 +11014,9 @@ def cpp_class_member_defs(model, t):
         if m["tparams"]:
             # Méthode template : définition GÉNÉRALE, le nom au fil de ses arguments calculé à
             # l'instanciation (`call<int>`, moodit::nom / nom_v). Le serveur ne sert que les
-            # instanciations découvertes (cpp_instantiations) ; une autre est refusée (« appel
-            # refusé ») : échec du noteur, que le chemin direct contre-vérifie — une réponse juste
-            # part en relecture, jamais à 0, et le noteur compile toujours (pas de spécialisation
+            # instanciations découvertes (cpp_instantiations) ; une autre n'a pas d'aiguillage
+            # (« appel sans aiguillage au serveur », hors STUDENT_ENDED_MARKS) : échec du noteur,
+            # que le chemin direct contre-vérifie — une réponse juste part en relecture, jamais à 0, et le noteur compile toujours (pas de spécialisation
             # explicite à faire correspondre à une surcharge).
             mt = [p[1] for p in m["tparams"]]
             for n in m["ar"]:
@@ -10973,7 +11024,8 @@ def cpp_class_member_defs(model, t):
                 const = " const" if m["const"] and not m["static"] else ""
                 op = 'std::string("%s") + %s' % ("scall" if m["static"] else "call",
                                                   cpp_targs_wire(m["tparams"]))
-                out.append(cpp_relay_template_head(m["tparams"]) + '%s %s::%s(%s)%s { return ::moodit::appel<%s>(%s, moodit_nom(), %d, %d, %s%s); }'
+                out.append(cpp_relay_template_head(m["tparams"]) + cpp_relay_requires(m["tparams"])
+                           + '%s %s::%s(%s)%s { return ::moodit::appel<%s>(%s, moodit_nom(), %d, %d, %s%s); }'
                            % (ret, me, m["name"], cpp_params_decl(model, m["params"], n, mt), const, ret, op,
                               m["id"], n, "0" if m["static"] else "moodit_h",
                               cpp_args_list(model, m["params"], n, mt)))
@@ -11008,6 +11060,39 @@ def cpp_relay_template_head(tparams, model=None):
     return "template <" + ", ".join(parts) + "> "
 
 
+def cpp_relay_requires(tparams):
+    """` requires (...) ` d'un relais template : aucun paramètre de TYPE déduit à un champ de
+    bouchon (moodit::Champ) — le relais de transfert le déballe (cpp_champ_forwarders). Mêmes
+    jetons à la déclaration et à la définition. PURE."""
+    names = [p[1] for p in tparams if p[0] == "type"]
+    if not names:
+        return ""
+    return "requires (%s) " % " && ".join("!::moodit::est_champ_v<%s>" % n for n in names)
+
+
+def cpp_champ_forwarders(entries, member):
+    """Relais de TRANSFERT, un par nom (et par staticité/constance pour une méthode), des relais
+    templates à paramètre de type : choisis seulement si un argument est un champ de bouchon,
+    ils le déballent (moodit::deballe) et rappellent le relais. Un opérateur n'en a pas (un
+    `operator+` variadique est mal formé). PURE."""
+    out, seen = [], set()
+    for e in entries:
+        if not any(p[0] == "type" for p in e["tparams"]) or e["name"].startswith("operator"):
+            continue
+        static = member and e.get("static")
+        const = member and e.get("const") and not static
+        key = (e["name"], bool(static), bool(const))
+        if key in seen:
+            continue
+        seen.add(key)
+        callee = ("this->" if member and not static else "") + e["name"]
+        out.append("template <class... MooditA> requires (::moodit::champ_parmi<MooditA...>) "
+                   "%sdecltype(auto) %s(MooditA &&... a)%s { return %s(::moodit::deballe("
+                   "static_cast<MooditA &&>(a))...); }"
+                   % ("static " if static else "", e["name"], " const" if const else "", callee))
+    return out
+
+
 def cpp_targs_wire(tparams):
     """Expression C++ du nom au fil des arguments d'un relais template : `<int,4>`, calculée
     à l'instanciation (moodit::nom / nom_v), comme cpp_wire_name côté serveur. PURE."""
@@ -11021,7 +11106,7 @@ def cpp_free_function(model, f, n):
     head = ""
     ty = '""'
     if f["tparams"]:
-        head = cpp_relay_template_head(f["tparams"])
+        head = cpp_relay_template_head(f["tparams"]) + cpp_relay_requires(f["tparams"])
         ty = cpp_targs_wire(f["tparams"])
     ret = cpp_spell(model, f["ret"], tn)
     sig = "%s%s %s(%s)" % (head, ret, f["name"], cpp_params_decl(model, f["params"], n, tn))
@@ -11074,7 +11159,7 @@ def cpp_args_fit(m, args):
     (valeur pour `int N`, type pour `class T` — sinon le serveur écrivait `f<5>(5 a0)` et ne
     compilait plus), et aucun paramètre ne doit devenir un pointeur vers un scalaire par
     substitution (`T *` avec `T = int`). Refusée, l'instanciation n'a pas d'entrée au serveur : un
-    appel la vise quand même → refusé → échec contre-vérifié par le chemin direct. PURE."""
+    appel la vise quand même → sans aiguillage → échec contre-vérifié par le chemin direct. PURE."""
     for p, a in zip(m["tparams"], args):
         is_value = isinstance(a, list) and len(a) == 2 and a[0] == "v"
         if (p[0] == "value") != is_value:
@@ -11400,6 +11485,9 @@ class CppServer:
             if tag == "rref":
                 # `Couleur &&` : la valeur lue est une lvalue, une prvalue seule s'y lie.
                 return lines, "static_cast<%s>(%s)" % (self.cpp(r[1]), ex)
+            if tag == "ref":
+                # `Couleur &` : réécrit au noteur après l'appel (moodit::Ref), comme un scalaire.
+                self.writebacks.append(("long long", var, None))
             return lines, ex
         if tag == "t" or (tag in ("cref", "ref", "rref", "ptr") and r[1][0] == "t"):
             obj = r if tag == "t" else r[1]
@@ -13232,6 +13320,11 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if state.expired or state.killed_by_signal or state.lost or state.grader_lost:
         return outcome, compile_error
     verify_pass = EXIT_STATE.verify_pass
+    # /box saturé par le code soumis PENDANT l'appel RPC (fichiers, cache Go) : le chemin direct
+    # ne peut plus rien écrire. Cause « espace », imputable, comme la garde d'avant-cas — et non
+    # une relecture, que le code soumis obtiendrait à volonté en remplissant /box (toute réussite
+    # Go est contre-vérifiée).
+    space = CaseOutcome(False, BOX_FILLED_BY_RUN, ran=False, skipped=True, cause="espace")
 
     def direct(**kw):
         # Écriture IMPOSSIBLE des sources directes (/box rempli par le code soumis pendant le
@@ -13258,6 +13351,9 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         return outcome, compile_error
     if (outcome is not None and outcome.passed and verify_pass and outcome.ran
             and not (outcome.skipped or outcome.timed_out or outcome.killed or outcome.cause)):
+        if box_exhausted():
+            event("espace_sature", case=case_index)
+            return space, None
         # Pont inexact (ExitState.verify_pass : relais inexact C++, harnais qui attrape une
         # erreur) : la réussite du noteur ne vaut que si le chemin direct, sémantique réelle,
         # l'accorde. Son jeton n'est pas secret : un faussaire qui l'imite garde la réussite,
@@ -13274,6 +13370,9 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
     if (outcome is None or outcome.passed or not outcome.ran or outcome.skipped
             or outcome.timed_out or outcome.killed or outcome.cause):
         return outcome, compile_error
+    if box_exhausted():
+        event("espace_sature", case=case_index)
+        return space, None
     verdict, diag = direct()
     if verdict == DIRECT_PASS:
         return None, DIRECT_DISAGREES

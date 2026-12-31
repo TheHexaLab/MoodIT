@@ -6615,6 +6615,37 @@ class DirectCrossCheckTest(unittest.TestCase):
             supervisor.EXIT_STATE = saved
         return result, calls
 
+    def test_go_main_is_renamed_indented_or_commented_but_not_in_strings(self):
+        """`main` indenté ou suivi d'un commentaire : renommé (avant : « main redeclared », une
+        réponse qui compile seule valait 0) ; une ligne `func main() {` dans une chaîne brute
+        reste intacte ; une méthode `main` ou une fonction `mainX` aussi."""
+        src = ("package main\nvar doc = `\nfunc main() {\n`\n  func main() /* entrée */ {\n}\n"
+               "func mainX() {}\ntype T struct{}\nfunc (T) main() {}\n")
+        out = supervisor.go_student_without_main(src)
+        self.assertIn("var doc = `\nfunc main() {\n`", out)
+        self.assertIn("  func __moodit_student_main() /* entrée */ {", out)
+        self.assertIn("func mainX() {}", out)
+        self.assertIn("func (T) main() {}", out)
+        self.assertEqual("func __moodit_student_main() {\n}\n",
+                         supervisor.go_student_without_main("func main() {\n}\n"))
+
+    def test_box_filled_during_the_run_is_space_not_review(self):
+        """/box saturé par le code soumis pendant l'appel RPC : le chemin direct ne peut plus
+        rien écrire — cause « espace », imputable (comme la garde d'avant-cas), et non une
+        relecture que le code obtiendrait à volonté (toute réussite Go est contre-vérifiée)."""
+        state = supervisor.ExitState(0)
+        state.verify_pass = True
+        with unittest.mock.patch.object(supervisor, "box_exhausted", return_value=True):
+            for outcome in (self.outcome(passed=True, detail=""), self.outcome()):
+                with self.subTest(passed=outcome.passed):
+                    (out, err), calls = self.run_cross(outcome, None, (supervisor.DIRECT_PASS, None),
+                                                       language="go", state=state)
+                    self.assertIsNone(err)
+                    self.assertEqual("espace", out.cause)
+                    self.assertFalse(out.passed)
+                    self.assertTrue(out.skipped)
+                    self.assertEqual([], calls)
+
     def test_a_cross_checked_success_needs_the_direct_path(self):
         # verify_pass posé (harnais C# qui attrape une erreur, harness_catches) : la réussite du
         # noteur n'est gardée que si le chemin direct l'accorde.
@@ -7402,6 +7433,37 @@ class JavaOopProxyTest(unittest.TestCase):
         self.assertEqual("PASS", verdict, err)
         verdict, _ = self._pair(student, "return new E().g(\"x\") == 1;")
         self.assertEqual("FAIL", verdict)
+
+    def test_private_parent_members_are_blocked_by_erased_signature(self):
+        """Critère de javac, la signature EFFACÉE : variable de type dans un type générique
+        (`g(Boite<T>)` contre `g(Boite<String>)`), du côté de la fille (classe `E<T>` ou méthode
+        `<U> g(U)` contre `private g(Object)`), même clé après substitution avec un autre retour
+        — le membre privé de la mère est retiré, le noteur compile ; `private g(T)` contre
+        `g(String)` ne heurte rien et reste appelable."""
+        boite = "class Boite<X> { }\n"
+        cases = [
+            ("class Base<T> { private int g(Boite<T> b) { return 0; } }\n"
+             "class E extends Base<Integer> { public int g(Boite<String> b) { return 1; } }\n",
+             "return new E().g(new Boite<String>()) == 1;"),
+            ("class Base { private int g(Object o) { return 0; } }\n"
+             "class E<T> extends Base { public int g(T t) { return 1; } }\n",
+             "return new E<String>().g(\"x\") == 1;"),
+            ("class Base { private int g(Object o) { return 0; } }\n"
+             "class E extends Base { public <U> int g(U t) { return 1; } }\n",
+             "return new E().g(\"x\") == 1;"),
+            ("class Base<T> { private int g(Boite<T> b) { return 0; } }\n"
+             "class E extends Base<Integer> { public String g(Boite<Integer> b) { return \"a\"; } }\n",
+             "return new E().g(new Boite<Integer>()).equals(\"a\");"),
+            ("class Base<T> { private int g(T t) { return 5; } }\n"
+             "class E extends Base<Integer> { public int g(String s) { return 1; } }\n",
+             "return new Base<Integer>().g(3) == 5 && new E().g(\"s\") == 1;"),
+        ]
+        for body, harness in cases:
+            with self.subTest(body=body[:60]):
+                student = ("public class Solution { public static void main(String[] a) {} }\n"
+                           + boite + body)
+                verdict, err = self._pair(student, harness)
+                self.assertEqual("PASS", verdict, err)
 
     def test_private_parent_member_that_nothing_clashes_with_stays_callable(self):
         """`private int g(int)` de Base contre `g(String)` de la fille (même nom, même arité,
@@ -8731,11 +8793,19 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertNotIn(fois_ptr["id"], [k[1] for k, _a in finsts])
         grader = supervisor.cpp_grader_source(model, "return true;", "N", insts)
         self.assertIn("template <unsigned int N> int fois(int a0) const;", grader)
-        self.assertIn("template <class U = int> static U id(U a0);", grader)
+        # Paramètre de TYPE : jamais déduit à un champ de bouchon (déballé par le relais de
+        # transfert, un par nom, staticité et constance).
+        self.assertIn("template <class U = int> requires (!::moodit::est_champ_v<U>) static U id(U a0);",
+                      grader)
+        self.assertIn("template <class... MooditA> requires (::moodit::champ_parmi<MooditA...>) "
+                      "static decltype(auto) id(MooditA &&... a) { return id(", grader)
+        self.assertEqual(1, grader.count("decltype(auto) id(MooditA"))
+        # `fois` : une seule surcharge à paramètre de type (`T *`), un seul relais de transfert.
+        self.assertEqual(1, grader.count("decltype(auto) fois(MooditA &&... a) const"))
         self.assertIn('template <unsigned int N> int Rect::fois(int a0) const { return '
                       '::moodit::appel<int>(std::string("call") + std::string("<") + '
                       '::moodit::nom_v<N>() + ">"', grader)
-        self.assertIn('template <class U> U Rect::id(U a0) { return ::moodit::appel<U>('
+        self.assertIn('template <class U> requires (!::moodit::est_champ_v<U>) U Rect::id(U a0) { return ::moodit::appel<U>('
                       'std::string("scall") + std::string("<") + ::moodit::nom<U>() + ">"', grader)
         self.assertNotIn("template <> int Rect::", grader)
         self.assertNotIn("template <> double Rect::", grader)
@@ -8793,7 +8863,7 @@ class CppRelayFormsTest(unittest.TestCase):
             ("member_template_wrong", "struct L { template <class T> static int f(T x) { return 0; "
              "} };\n", "return L::f(3) == 1;", 1),
             # Non découvert (adresse de spécialisation, lambda générique) : le noteur compile,
-            # le serveur refuse l'appel (sortie 3, « appel refusé »), échec du couple — que le
+            # le serveur n'a pas d'aiguillage (sortie 3, « appel sans aiguillage »), échec du couple — que le
             # chemin direct contre-vérifie (relecture pour une réponse juste, cross_check).
             ("member_template_undiscovered", "struct L { template <class T> static int f(T x) "
              "{ return 1; } };\n", "auto p = &L::f<int>; return p(3) == 1;", 3),
@@ -8821,6 +8891,24 @@ class CppRelayFormsTest(unittest.TestCase):
             ("member_template_field_and_cstr", "struct P { int v = 4; };\nstruct C { template "
              "<class T> int g(const T &x) const { return 1; } };\n",
              "C c; P p; return c.g(p.v) == 1 && c.g(\"x\") == 1;", 3),
+            # Champ de bouchon passé à un template soumis : déballé par le relais de transfert
+            # (par valeur, `const T &`, retour `T`, statique, mêlé à un littéral) ; un `T &`
+            # rend l'écriture au champ ; une référence vers un énuméré aussi.
+            ("template_field_args", "struct P { int x = 4; int y = 7; int v = 1; };\n"
+             "template <class T> T plus_grand(T a, T b) { return a > b ? a : b; }\n"
+             "template <class T> T maxi(const T &a, const T &b) { return a > b ? a : b; }\n"
+             "template <class T> void inc(T &x) { x += 1; }\n"
+             "struct C { template <class T> int g(T x) const { return x; }\n"
+             "  template <class T> static int s(T x) { return x + 1; }\n"
+             "  template <class T> void dbl(T &x) { x *= 2; } };\n",
+             "P p; C c; inc(p.v); c.dbl(p.y); return plus_grand(p.x, p.v) == 4 && maxi(p.x, 9) == 9"
+             " && c.g(p.x) == 4 && C::s(p.x) == 5 && p.v == 2 && p.y == 14;", 0),
+            ("template_field_ref_wrong", "struct P { int v = 1; };\n"
+             "template <class T> void inc(T &x) { }\n", "P p; inc(p.v); return p.v == 2;", 1),
+            ("enum_refs", "enum E { A, B };\nenum class K { X, Y };\nvoid f(E &x) { x = B; }\n"
+             "struct C { void g(K &x) { x = K::Y; } template <class T> void h(T &x) const { x = B; } };\n",
+             "E e = A; f(e); K k = K::X; C c; c.g(k); E e2 = A; c.h(e2); return e == B && k == K::Y"
+             " && e2 == B;", 0),
         ]
         work = tempfile.mkdtemp()
         try:

@@ -687,6 +687,75 @@ def discover(path, gcc_dir=None):
         parts.append(cur.strip())
         return parts
 
+    def forwarded_args(call, f):
+        """Appel d'un relais de TRANSFERT (cpp_champ_forwarders, paramètre `MooditA...`) : un
+        argument au moins est un champ de bouchon, que le relais déballe avant de rappeler le
+        relais template — appel que libclang ne montre pas (corps instancié). Les arguments de
+        type de chaque relais template de même nom et de même arité sont déduits des types
+        des arguments, `Champ<U>` lu `U` : [(nom, args)], vide si rien ne se déduit (l'appel
+        part alors sans aiguillage, contre-vérifié). Une déduction de trop est sans danger : le
+        serveur ne sert que ce qui convient (cpp_args_fit, requires)."""
+        tmpl = ci.conf.lib.clang_getSpecializedCursorTemplate(f)
+        if tmpl is None or tmpl.kind != K.FUNCTION_TEMPLATE:
+            return None
+        first = next((ch for ch in tmpl.get_children() if ch.kind == K.TEMPLATE_TYPE_PARAMETER), None)
+        if first is None or first.spelling != "MooditA":
+            return None
+
+        def bare(t):
+            t = t.get_canonical()
+            while t.kind in (T.LVALUEREFERENCE, T.RVALUEREFERENCE):
+                t = t.get_pointee().get_canonical()
+            sp = t.spelling
+            if re.fullmatch(r"(const )?moodit::Champ<.*>", sp) and t.get_num_template_arguments() == 1:
+                t = t.get_template_argument_type(0).get_canonical()
+            return t
+
+        actual = [bare(a.type) for a in call.get_arguments()]
+        parent = tmpl.semantic_parent
+        out = []
+        for cand in (parent.get_children() if parent is not None else ()):
+            if cand.kind != K.FUNCTION_TEMPLATE or cand.spelling != f.spelling or cand == tmpl:
+                continue
+            kinds = [ch.kind for ch in cand.get_children()
+                     if ch.kind in (K.TEMPLATE_TYPE_PARAMETER, K.TEMPLATE_NON_TYPE_PARAMETER,
+                                    K.TEMPLATE_TEMPLATE_PARAMETER)]
+            if not kinds or any(k != K.TEMPLATE_TYPE_PARAMETER for k in kinds):
+                continue
+            tps = [ch.type for ch in cand.get_children() if ch.kind == K.PARM_DECL]
+            if len(tps) != len(actual):
+                continue
+            bound, ok = {}, [True]
+
+            def unify(tt, st, depth=0):
+                if depth > MAX_DEPTH:
+                    return
+                tt = tt.get_canonical()
+                m = re.fullmatch(r"(?:const )?type-parameter-0-(\d+)", tt.spelling)
+                if m:
+                    sp = re.sub(r"^const ", "", st.get_canonical().spelling)
+                    if bound.setdefault(int(m.group(1)), sp) != sp:
+                        ok[0] = False
+                    return
+                st = st.get_canonical()
+                if tt.kind == st.kind == T.POINTER:
+                    unify(tt.get_pointee(), st.get_pointee(), depth + 1)
+                    return
+                nt = tt.get_num_template_arguments()
+                if nt > 0 and nt == st.get_num_template_arguments():
+                    for i in range(nt):
+                        a, b = tt.get_template_argument_type(i), st.get_template_argument_type(i)
+                        if a.kind != T.INVALID and b.kind != T.INVALID:
+                            unify(a, b, depth + 1)
+            for a, b in zip(tps, actual):
+                a = a.get_canonical()
+                while a.kind in (T.LVALUEREFERENCE, T.RVALUEREFERENCE):
+                    a = a.get_pointee().get_canonical()
+                unify(a, b)
+            if ok[0] and len(bound) == len(kinds):
+                out.append([bound[i] for i in range(len(kinds))])
+        return out
+
     def walk(c, depth=0):
         if depth > MAX_WALK_DEPTH:
             return
@@ -702,6 +771,16 @@ def discover(path, gcc_dir=None):
                 note_type(ref.semantic_parent.type)
             if ch.kind == K.CALL_EXPR and ch.referenced is not None:
                 f = ch.referenced
+                relayed = forwarded_args(ch, f)
+                if relayed is not None:
+                    q, cur = [f.spelling], f.semantic_parent
+                    while cur is not None and cur.kind in (K.NAMESPACE,) + RECORDS:
+                        q.insert(0, cur.spelling)
+                        cur = cur.semantic_parent
+                    for a in relayed:
+                        funcs.append(["::".join(q), len(a), a])
+                    walk(ch, depth + 1)
+                    continue
                 n = f.get_num_template_arguments()
                 a = method_template_args(f) if f.kind == K.CXX_METHOD else None
                 if a is not None:
