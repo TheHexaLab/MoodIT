@@ -3153,12 +3153,14 @@ def java_api_model(javap, klass, harness):
             general |= {java_erasure(n, tvars) for n in tvars}
     apis, own_statics, privates, headers, defaults_of = {}, {}, {}, {}, {}
     bridge_memo = {"own": {}, "all": {}}
+    hidden_generic = {}
     for src, (header, block) in entries.items():
         headers[src] = header
         tvars = java_type_vars(header["tparams"])
         simple = header["binary"].split("$")[-1]
         enum = (header["extends"] or "").startswith("java.lang.Enum")
         ctors, instance, statics, hidden = [], [], [], set()
+        hidden_generic[src] = set()
         defaults_of[src] = set()
         for line in block.splitlines()[1:]:
             member = java_member(line)
@@ -3167,6 +3169,10 @@ def java_api_model(javap, klass, harness):
             key = (member["name"], tuple(member["params"]))
             if "private" in member["mods"]:
                 hidden.add(key)
+                own_vars = dict(tvars)
+                own_vars.update(java_type_vars(member["tparams"]))
+                if any(p.rstrip("[]. ") in own_vars for p in member["params"]):
+                    hidden_generic[src].add(key)
             if member["ret"] is None:
                 if (member["name"].split("$")[-1] != simple and member["name"] != header["binary"]) \
                         or header["kind"] == "interface" or header["abstract"] or enum:
@@ -3257,9 +3263,11 @@ def java_api_model(javap, klass, harness):
     # Membres PRIVÉS d'une mère qu'une fille bouchonnée redéclare (sous une autre forme ou un
     # autre retour) : non hérités en Java, mais un bouchon public serait hérité par celui de la
     # fille — « cannot override », « static method cannot hide ». Retirés du bouchon de la mère.
-    # Comparés par NOM et ARITÉ, pas par types : `private g(T)` de `Base<T>` contre `g(Integer)`
-    # et `g(Object)` de `E extends Base<Integer>` — relayé public, il avait le même effacement
-    # que `g(Object)` (« name clash »), et le noteur ne compilait plus.
+    # Même CLÉ (nom et types) ; pour un membre privé à paramètre VARIABLE DE TYPE, même NOM et
+    # même ARITÉ : `private g(T)` de `Base<T>` contre `g(Integer)` et `g(Object)` de
+    # `E extends Base<Integer>` — relayé public, il avait le même effacement que `g(Object)`
+    # (« name clash »), et le noteur ne compilait plus. Un `private g(int)` contre `g(String)`
+    # reste : rien ne le heurte, et le harnais peut l'appeler (le serveur passe par réflexion).
     descendants = collections.defaultdict(set)
     for src in entries:
         stack, seen_up = [p for p, _ in parent_links(src)], set()
@@ -3270,10 +3278,13 @@ def java_api_model(javap, klass, harness):
             seen_up.add(up)
             descendants[up].add(src)
             stack.extend(p for p, _ in parent_links(up))
-    declared_slots = {src: {(m[1], len(m[2])) for m in apis[src][1] + own_statics[src]}
-                      | {(k[0], len(k[1])) for k in privates[src]} for src in entries}
+    declared_keys = {src: {(m[1], tuple(m[2])) for m in apis[src][1] + own_statics[src]}
+                     | privates[src] for src in entries}
+    declared_slots = {src: {(k[0], len(k[1])) for k in declared_keys[src]} for src in entries}
     blocked = {src: {k for k in privates[src]
-                     if any((k[0], len(k[1])) in declared_slots[d] for d in descendants[src])}
+                     if any(k in declared_keys[d] or (k in hidden_generic[src] and
+                                                      (k[0], len(k[1])) in declared_slots[d])
+                            for d in descendants[src])}
                for src in entries}
 
     shapes = []
@@ -10268,6 +10279,10 @@ static std::string requete(const std::string &corps) {
         }
         throw Inconnue{};
     }
+    // Aucun aiguillage au serveur (instanciation de template que la découverte n'a pas vue) :
+    // la plateforme, pas le code soumis — texte hors STUDENT_ENDED_MARKS, un chemin direct
+    // sans verdict donne alors une relecture, pas le 0 d'un code soumis mort.
+    if (r2 == "err|inconnu") { fprintf(stderr, "[MOODIT] appel sans aiguillage au serveur\n"); exit(3); }
     fprintf(stderr, "[MOODIT] appel refuse par le code soumis\n");
     exit(3);
 }
@@ -10311,6 +10326,14 @@ static std::string code(const char *v) { return Code<const char *>::de(v); }
 // nouvelle valeur revient (ligne wb) et est réécrite dans la variable du harnais.
 template <class T> struct Ref { T *p; };
 template <class T> std::string code(const Ref<T> &r) { return code(*r.p); }
+// Référence vers un PARAMÈTRE DE TEMPLATE (`T &x`) : un scalaire ou une chaîne part en Ref (le
+// serveur, qui substitue `T`, renvoie sa nouvelle valeur), un objet passe tel quel (poignée).
+template <class T> decltype(auto) par_ref(T &a) {
+    if constexpr (!std::is_const_v<T> && (std::is_arithmetic_v<T> || std::is_same_v<T, std::string>)) {
+        return Ref<T>{&a};
+    }
+    else { return (a); }
+}
 // Argument POINTEUR vers un scalaire (`int *t`, `const int *t`, `int t[]`) : le tableau du
 // harnais part ENTIER quand sa taille est connue (`int t[4]` passé tel quel), un seul élément
 // sinon (pointeur : `&q`, `v.data()`). Les éléments non const reviennent réécrits. Un seul
@@ -10422,7 +10445,16 @@ MOODIT_NOM(double, "double") MOODIT_NOM(float, "float") MOODIT_NOM(long double, 
 MOODIT_NOM(bool, "bool") MOODIT_NOM(char, "char") MOODIT_NOM(signed char, "signed char")
 MOODIT_NOM(unsigned char, "unsigned char") MOODIT_NOM(std::string, "string")
 template <class T> struct Nom<T *> { static std::string de() { return "ptr(" + Nom<T>::de() + ")"; } };
-template <class T> std::string nom() { return Nom<T>::de(); }
+// Chaîne C : nom propre (le serveur n'en sert pas d'instanciation : appel refusé, contre-vérifié)
+// — sinon `Nom<const char>` cherchait un moodit_nom et le noteur ne compilait pas.
+MOODIT_NOM(const char *, "cstr")
+// Tableau (`const T &` lié à un littéral : T = char[2]) : idem, nommé sans aiguillage.
+template <class U, unsigned long N> struct Nom<U[N]> { static std::string de() { return "tab(" + Nom<std::remove_cv_t<U>>::de() + ")"; } };
+template <class U> struct Champ;
+// Champ d'un bouchon passé à une méthode template (`c.g(p.v)`, T = Champ<int>) : nommé par sa valeur.
+template <class U> struct Nom<Champ<U>> { static std::string de() { return Nom<U>::de(); } };
+// Les énumérations du code soumis ont leur spécialisation (cpp_enum_names), après les bouchons.
+template <class T> std::string nom() { return Nom<std::remove_cvref_t<T>>::de(); }
 template <auto V> std::string nom_v() {
     // Non signé (`unsigned long long N = 0xFFFFFFFFFFFFFFFF`) : sa valeur, pas -1 — le serveur
     // la nomme comme Python (cpp_wire_name).
@@ -10652,8 +10684,13 @@ def cpp_args_list(model, params, n, tnames):
     out = []
     for i in range(n):
         target = cpp_scalar_target(params[i][0])
+        p = params[i][0]
         if target and target[0] == "ref":
             out.append(", ::moodit::Ref<%s>{&a%d}" % (cpp_spell(model, target[1], tnames), i))
+        elif (not isinstance(p, str) and p[0] == "ref" and not isinstance(p[1], str)
+              and p[1][0] == "tp"):
+            # `T &` : sa nouvelle valeur revient si `T` est un scalaire (moodit::par_ref).
+            out.append(", ::moodit::par_ref(a%d)" % i)
         else:
             out.append(", a%d" % i)
     return "".join(out)
@@ -10689,6 +10726,8 @@ def cpp_grader_stubs(model):
         body = cpp_class_body(model, t)
         out.append(cpp_ns_wrap(t["ns"], body))
         defs.extend(cpp_class_member_defs(model, t))
+    # 3 bis. Noms au fil des énumérations (moodit::nom<E>(), méthodes et fonctions templates).
+    out.extend(cpp_enum_names(model))
     # 4. Fonctions libres.
     fdecls, fdefs = [], []
     for f in model.functions:
@@ -10717,6 +10756,28 @@ def cpp_ns_wrap(ns, text):
     if not ns:
         return text
     return "".join("namespace %s { " % n for n in ns) + "\n" + text + "\n" + "}" * len(ns)
+
+
+def cpp_enum_names(model):
+    """`Nom<::a::E>` de chaque énumération du code soumis, au nom du fil que le serveur emploie
+    (cpp_wire_name : model.plain). Sans elles, une méthode template appelée avec un énuméré
+    (`c.g(B)`) ne compilait pas au noteur (`moodit_nom` absent). Une énumération imbriquée dans
+    un template de classe n'a pas de nom hors instanciation : écartée. PURE."""
+    out = []
+    for usr, t in model.types.items():
+        if t["kind"] != "enum":
+            continue
+        cur, templated = t, False
+        while cur.get("outer"):
+            cur = model.types.get(cur["outer"])
+            if cur is None or cur["tparams"]:
+                templated = True
+                break
+        if templated:
+            continue
+        out.append('namespace moodit { template <> struct Nom<%s> { static std::string de() { return "%s"; } }; }'
+                   % (model.qual(usr), model.plain(usr)))
+    return out
 
 
 def cpp_enum_def(t):
@@ -12842,27 +12903,42 @@ def direct_nested_source(language, student_source, harness):
     return src_text[:end] + "\n" + body + src_text[end:], entry
 
 
+# Enveloppe du programme DIRECT Go, dans un paquet À PART du module direct : le fichier du
+# harnais partage le paquet du code soumis, qui peut redéclarer au premier niveau les noms
+# prédéclarés que le harnais n'emploie pas (`func len`, `func recover`, `var nil`) — l'enveloppe
+# (rattrapage de la panique, jeton, marqueur) écrite dans ce paquet ne compilait plus, et toute
+# réussite, contre-vérifiée en Go, partait en relecture. Ici, l'univers est le vrai.
+GO_DIRECT_HELPER = (
+    "package moodit_aide\n\nimport (\n    \"fmt\"\n    \"os\"\n)\n\n"
+    "func essai(h func() bool) (r bool) {\n"
+    "    defer func() {\n        if recover() != nil {\n            r = false\n        }\n    }()\n"
+    "    return h()\n}\n\n"
+    "func Lance(h func() bool) {\n    tok := \"\"\n"
+    "    if len(os.Args) > 1 {\n        tok = os.Args[1]\n    }\n"
+    "    v := 0\n    if essai(h) {\n        v = 1\n    }\n"
+    '    fmt.Fprintf(os.Stdout, "\\n%s%s:%d\\n", "MOODIT_MARK_PLACEHOLDER", tok, v)\n}\n')
+
+
+def direct_go_helper():
+    """Paquet `moodit_aide` du module direct (GO_DIRECT_HELPER). PURE (testée)."""
+    return GO_DIRECT_HELPER.replace('"MOODIT_MARK_PLACEHOLDER"', '"' + DIRECT_MARK + '"')
+
+
 def direct_go_source(harness):
     """Fichier DIRECT Go, à côté du code soumis au `main` renommé (go_student_without_main).
     Paquets du harnais importés sous leur nom (GO_HARNESS_PACKAGES) SEULEMENT s'il les emploie :
     le fichier partage le paquet du code soumis, et une `var strings` ou une `func math` de
     premier niveau y entrait en conflit avec l'import (programme direct qui ne compile pas, et
-    une réussite contre-vérifiée d'une réponse juste partait en relecture). La sortie passe
-    sous alias. PURE (testée)."""
+    une réussite contre-vérifiée d'une réponse juste partait en relecture). Le harnais est une
+    fermeture passée à l'enveloppe (direct_go_helper), qui n'emploie aucun nom du paquet soumis.
+    PURE (testée)."""
     used = [p for p in ("fmt", "math", "strings") if harness_mentions(harness, p)]
     keep = {"fmt": "var _ = fmt.Sprint\n", "math": "var _ = math.Abs\n",
             "strings": "var _ = strings.Contains\n"}
     return ('package main\n\nimport (\n' + "".join('    "%s"\n' % p for p in used)
-            + '    moodit_fmt "fmt"\n    moodit_os "os"\n)\n\n' + "".join(keep[p] for p in used) + '\n'
-            # Résultat nommé PRÉFIXÉ : il vit dans le bloc du harnais, et `r := …` (démo, question
-            # 15) y était une redéclaration — programme direct qui ne compile pas, jamais conclu.
-            "func mooditHarnaisDirect() (moodit_r bool) {\n"
-            "    defer func() {\n        if recover() != nil {\n            moodit_r = false\n        }\n    }()\n"
-            + indent_body(harness) + "\n}\n\n"
-            "func main() {\n    r := mooditHarnaisDirect()\n    tok := \"\"\n"
-            "    if len(moodit_os.Args) > 1 {\n        tok = moodit_os.Args[1]\n    }\n"
-            "    v := 0\n    if r {\n        v = 1\n    }\n"
-            '    moodit_fmt.Fprintf(moodit_os.Stdout, "\\n' + DIRECT_MARK + '%s:%d\\n", tok, v)\n}\n')
+            + '    moodit_aide "moodit_direct/moodit_aide"\n)\n\n' + "".join(keep[p] for p in used)
+            + "\nfunc main() {\n    moodit_aide.Lance(func() bool {\n" + indent_body(harness)
+            + "\n    })\n}\n")
 
 
 def direct_rust_source(student_source, harness):
@@ -12949,7 +13025,8 @@ def direct_plan(language, area, student_name, student_source, harness, renames=(
     if language == "go":
         return ({os.path.join(area, "go.mod"): "module moodit_direct\n\ngo 1.23\n",
                  os.path.join(area, "solution.go"): go_student_without_main(student_source),
-                 os.path.join(area, "zz_moodit_direct.go"): direct_go_source(harness)},
+                 os.path.join(area, "zz_moodit_direct.go"): direct_go_source(harness),
+                 os.path.join(area, "moodit_aide", "aide.go"): direct_go_helper()},
                 ["go", "build", "-o", os.path.join(area, "direct_bin"), "."], area,
                 os.path.join(area, "direct_bin"), [os.path.join(area, "direct_bin")])
     if language == "java":
@@ -13057,7 +13134,8 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             # compilation directe d'un code qui ne compile pas seul se rejoue aux cas suivants.
             area = os.path.join(case_dir, dirname)
             os.mkdir(area, 0o700)
-            subdirs = ("home", "tmp", "classes") if language == "java" else ("home", "tmp")
+            subdirs = {"java": ("home", "tmp", "classes"),
+                       "go": ("home", "tmp", "moodit_aide")}.get(language, ("home", "tmp"))
             for sub in subdirs:
                 os.mkdir(os.path.join(area, sub), 0o700)
             files, cmd, cwd, artifact, run_cmd = direct_plan(language, area, name, student_source,

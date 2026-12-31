@@ -6803,20 +6803,50 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIn("catch (...)", cpp)
         self.assertIn("#include <exception>", cpp)
         go = supervisor.direct_go_source("return true")
-        self.assertIn('moodit_os "os"', go)
-        self.assertIn("recover()", go)
-        # Le harnais peut déclarer `r` : le résultat nommé de la fonction directe est préfixé.
-        self.assertIn("(moodit_r bool)", go)
-        self.assertNotIn("(r bool)", go)
+        # Enveloppe (panique rattrapée, jeton, marqueur) dans un paquet à part : le harnais est
+        # une fermeture, le fichier du paquet soumis n'emploie aucun nom prédéclaré.
+        self.assertIn('moodit_aide "moodit_direct/moodit_aide"', go)
+        self.assertIn("moodit_aide.Lance(func() bool {", go)
+        self.assertIn("recover()", supervisor.direct_go_helper())
+        self.assertIn('"' + supervisor.DIRECT_MARK + '"', supervisor.direct_go_helper())
         # Paquets du harnais importés SEULEMENT s'il les emploie : une `var strings` soumise ne
         # doit pas entrer en conflit avec un import inutile ; la sortie passe sous alias.
         self.assertNotIn('"strings"', go)
         self.assertNotIn('\n    "fmt"', go)
-        self.assertIn('moodit_fmt "fmt"', go)
         go = supervisor.direct_go_source('return strings.Contains("ab", "a") && math.Abs(-1) == 1')
         self.assertIn('\n    "strings"\n', go)
         self.assertIn('\n    "math"\n', go)
         self.assertNotIn('\n    "fmt"\n', go)
+        for word in ("len(", "false", "recover", "nil"):
+            self.assertNotIn(word, go)
+        if shutil.which("go"):
+            # Réel : `func len`, `func recover`, `var nil` soumises que le harnais ne nomme pas —
+            # le programme direct compile et rend vrai (avant : « cannot use moodit_os.Args … as
+            # string value in len », `recover() != nil` invalide), et une panique du harnais
+            # donne faux.
+            work = tempfile.mkdtemp()
+            try:
+                student = ("package main\n\nfunc len(s string) int { n := 0; for range s { n++ }; return n }\n"
+                           "func recover() int { return 7 }\nvar nil = 3\n"
+                           "func Longueur(s string) int { return len(s) }\nfunc main() {}\n")
+                for harness, expected in (('return Longueur("ete") == 3', ":1"),
+                                          ('var t []int\nreturn t[Longueur("ete")] == 0', ":0")):
+                    area = os.path.join(work, str(len(expected) + len(harness)))
+                    files, cmd, cwd, artifact, run_cmd = supervisor.direct_plan(
+                        "go", area, "Solution", student, harness, (), False)
+                    os.makedirs(os.path.join(area, "moodit_aide"))
+                    for fpath, text in files.items():
+                        with open(fpath, "w", encoding="utf-8") as f:
+                            f.write(text)
+                    env = dict(os.environ, GOCACHE=os.path.join(work, "cache"))
+                    build = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
+                                           timeout=300)
+                    self.assertEqual(0, build.returncode, build.stderr[-1500:])
+                    run = subprocess.run(run_cmd + ["JETON"], capture_output=True, text=True,
+                                         timeout=60)
+                    self.assertIn(supervisor.DIRECT_MARK + "JETON" + expected, run.stdout)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
         rs = supervisor.direct_rust_source("fn main() {}\nfn f() -> i32 { 1 }", "f() == 1")
         self.assertIn("fn __moodit_student_main()", rs)
         self.assertIn("catch_unwind(moodit_harnais_direct)", rs)
@@ -7372,6 +7402,19 @@ class JavaOopProxyTest(unittest.TestCase):
         self.assertEqual("PASS", verdict, err)
         verdict, _ = self._pair(student, "return new E().g(\"x\") == 1;")
         self.assertEqual("FAIL", verdict)
+
+    def test_private_parent_member_that_nothing_clashes_with_stays_callable(self):
+        """`private int g(int)` de Base contre `g(String)` de la fille (même nom, même arité,
+        sans variable de type) : rien ne le heurte, il reste au bouchon de Base et le harnais
+        l'appelle (le serveur passe par réflexion) ; idem en statique."""
+        student = ("public class Solution { public static void main(String[] a) {}\n"
+                   "  static class Base { private int g(int x) { return x + 1; }"
+                   " private static int k(int x) { return x * 2; } }\n"
+                   "  static class E extends Base { int g(String s) { return s.length(); }"
+                   " static int k(String s) { return 0; } } }\n")
+        verdict, err = self._pair(student, "return new Solution.Base().g(1) == 2"
+                                           " && Solution.Base.k(3) == 6 && new Solution.E().g(\"ab\") == 2;")
+        self.assertEqual("PASS", verdict, err)
 
 
 class CsharpReflectionStubTest(unittest.TestCase):
@@ -8767,6 +8810,17 @@ class CppRelayFormsTest(unittest.TestCase):
              "{ return T(4); } };\n", "C c; return c.zero() == 4 && c.zero<double>() == 4.0;", 0),
             ("member_template_forward", "struct C { template <class T> int add(T &&x) const "
              "{ return 1; } };\n", "C c; return c.add(3) == 1;", 0),
+            # Énuméré, `enum class`, `T &` sur un scalaire (écriture rendue), champ de bouchon,
+            # chaîne C (non servie : refusée, le noteur compile).
+            ("member_template_enum", "enum E { A, B }; enum class F { X, Y };\nstruct C { template "
+             "<class T> int g(T x) const { return (int) x; } };\n",
+             "C c; return c.g(B) == 1 && c.g(F::Y) == 1;", 0),
+            ("member_template_ref_scalar", "struct C { template <class T> void inc(T &x) const "
+             "{ x += 1; } };\n", "C c; int a = 1; double d = 2; c.inc(a); c.inc(d); "
+             "return a == 2 && d == 3;", 0),
+            ("member_template_field_and_cstr", "struct P { int v = 4; };\nstruct C { template "
+             "<class T> int g(const T &x) const { return 1; } };\n",
+             "C c; P p; return c.g(p.v) == 1 && c.g(\"x\") == 1;", 3),
         ]
         work = tempfile.mkdtemp()
         try:
@@ -8803,6 +8857,10 @@ class CppRelayFormsTest(unittest.TestCase):
                     self.assertEqual(0, built[0].returncode, built[0].stderr[-1500:])
                     code, err = go_pump(grader[:-4], server[:-4])
                     self.assertEqual(expected, code, err[-1500:])
+                    if expected == 3:
+                        # Non servi : la plateforme, pas le code soumis (hors STUDENT_ENDED_MARKS).
+                        self.assertIn("[MOODIT] appel sans aiguillage au serveur", err)
+                        self.assertFalse(any(m in err for m in supervisor.STUDENT_ENDED_MARKS))
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
