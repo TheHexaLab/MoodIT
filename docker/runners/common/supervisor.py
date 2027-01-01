@@ -5849,6 +5849,12 @@ def c_reserved_names(names, compiler, std, case_dir, env, classes=(), deadline=N
         # et la signature n'y est pas forgeable : la sonde ne porte que des en-têtes et les
         # identifiants (\w+) que le HARNAIS emploie (0,2 s et 50 Mo mesurés, 1 CPU, 1 Go).
         if expired or tool_killed(code, read_capped(probe_err)):
+            # Sonde AVEC les en-têtes soumis (student=True : noms que le harnais n'emploie pas,
+            # classes homonymes) : le code soumis choisit ces en-têtes et ces noms, et peut la
+            # faire durer (64 en-têtes, aides en conflit : 22 s mesurées). Pas une panne : les
+            # noms non tranchés comptent comme occupés — écartés du modèle, ou relecture.
+            if student:
+                return False
             raise ToolAborted(
                 TOOL_ABORTED + " : la vérification des noms réservés (compilateur) a dépassé "
                 "%d s ou a été arrêtée (machine de correction chargée). Le code soumis n'est pas "
@@ -10435,8 +10441,11 @@ class CppModel:
                                   and (u.get("ctor") is True or (u.get("ctor") is False
                                        and cpp_member_name_ok(u.get("name"))))]
             t["deleted"] = [d for d in t["deleted"] if isinstance(d, str)]
-            for flag in ("abstract", "polymorphic", "final", "has_user_ctor"):
+            for flag in ("abstract", "polymorphic", "final", "has_user_ctor", "move_user",
+                         "copy_user"):
                 t[flag] = bool(t.get(flag))
+            if t.get("move_nothrow") not in (True, False):
+                t["move_nothrow"] = None
 
             # Affectation de copie ou de déplacement soumise : le bouchon a la sienne (relayée).
             def own_assign(m, usr=t["usr"]):
@@ -11658,9 +11667,16 @@ def cpp_class_body(model, t):
             else:
                 lines.append(('    %s(const %s &o) : ::moodit::Objet(::moodit::nouveau("copy|" + moodit_nom() + '
                               '"|0|1|0|" + std::to_string(o.moodit_h)))%s {}') % (t["name"], me, base_inits_new))
-            if not move_deleted and not copy_deleted:
-                lines.append(('    %s(%s &&o) : ::moodit::Objet(::moodit::nouveau("move|" + moodit_nom() + '
-                              '"|0|1|0|" + std::to_string(o.moodit_h)))%s {}') % (t["name"], me, base_inits_new))
+            # Déplacement : déclaré par le code soumis (même `noexcept` : std::vector déplace à la
+            # réallocation seulement s'il l'est, sinon il copie — un déplacement faux `noexcept`
+            # RÉUSSISSAIT au noteur, qui copiait), ou implicite (ni copie supprimée ni
+            # déplacement supprimé ; cpp_stub_move_nothrow). Copie supprimée + déplacement déclaré : type seulement
+            # déplaçable, le bouchon le déplace aussi.
+            if not move_deleted and (t.get("move_user") or not copy_deleted):
+                lines.append(('    %s(%s &&o)%s : ::moodit::Objet(::moodit::nouveau("move|" + moodit_nom() + '
+                              '"|0|1|0|" + std::to_string(o.moodit_h)))%s {}')
+                             % (t["name"], me, " noexcept" if cpp_stub_move_nothrow(t) else "",
+                                base_inits_new))
         lines.append(('    %s &operator=(const %s &o) { ::moodit::appel<void>("assign", moodit_nom(), 0, 1, '
                       'moodit_h, o); return *this; }') % (me, me))
         lines.append(('    %s &operator=(%s &&o) { ::moodit::appel<void>("massign", moodit_nom(), 0, 1, '
@@ -12234,7 +12250,8 @@ class CppServer:
         m = self.model
         if isinstance(r, str):
             if r == "string":
-                return (["typename moodit_d<moodit_Z, std::string>::moodit_t %s; { char *moodit_c = moodit_lit_cstr(moodit_jeton()); if (moodit_c) { %s = moodit_c; } }" % (var, var)], var)
+                # Longueur tirée de l'hexadécimal : `std::string("a\0b", 3)` gardait « a » seul.
+                return (["typename moodit_d<moodit_Z, std::string>::moodit_t %s; { const char *moodit_j = moodit_jeton(); char *moodit_c = moodit_lit_cstr(moodit_j); if (moodit_c) { long moodit_n = 0; while (moodit_j[1 + moodit_n]) { moodit_n++; } %s = std::string(moodit_c, (size_t) (moodit_n / 2)); } }" % (var, var)], var)
             if r in CPP_SCALAR_READ:
                 return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = %s;" % (r, var, CPP_SCALAR_READ[r])], var)
             return (["typename moodit_d<moodit_Z, %s>::moodit_t %s = (%s) moodit_lit_ll(moodit_jeton());" % (r, var, r)], var)
@@ -13171,6 +13188,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
                        for n in sorted(model.qual_pairs))
                 or cpp_plain_hierarchy(model)
                 or any(t.get("odd_special") for t in model.types.values())
+                or cpp_move_inexact(model)
                 or cpp_qualified_calls(model, harness)
                 or any(harness_mentions(harness, n) for n in CPP_SEMANTIC_TRIGGERS)
                 or re.search(r"\bstd\s*::\s*(is|has)_\w+", harness)):
@@ -13242,6 +13260,23 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     insts, finsts = cpp_instantiations(model, found)
     return c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source,
                       harness, None, model=model, insts=insts, finsts=finsts)
+
+
+def cpp_stub_move_nothrow(t):
+    """Le déplacement du bouchon est-il `noexcept` ? PURE (testée). Déclaré par le code soumis :
+    le sien. Sinon noexcept : le serveur déplace le vrai objet par std::move, qui COPIE quand le
+    vrai type n'a pas de déplacement — l'effet de la copie que std::vector aurait faite. Seul
+    écart possible (un membre dont le déplacement n'est pas noexcept : le vrai vector copie, le
+    bouchon déplace) : cpp_move_inexact, réussites contre-vérifiées."""
+    return bool(t.get("move_nothrow")) if t.get("move_user") else True
+
+
+def cpp_move_inexact(model):
+    """Réussite à contre-vérifier : un type dont le `noexcept` du déplacement est inconnu, ou
+    qui déclare un déplacement NON noexcept — membre d'un type au déplacement implicite, il
+    fait copier le vrai std::vector là où le bouchon déplace. PURE (testée)."""
+    return any(t.get("move_user") and t.get("move_nothrow") is not True
+               for t in model.types.values())
 
 
 def cpp_class_clash_message(names):
@@ -14110,7 +14145,8 @@ def direct_renames(language, inventory, harness, case_dir, env):
     return tuple(n for n in found if n in function_names), found
 
 
-def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False):
+def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False,
+                 allow_nested=True):
     """Chemin DIRECT d'un cas → (DIRECT_PASS | DIRECT_FAIL | DIRECT_UNFINISHED | DIRECT_CUT,
     None) ou (DIRECT_NOBUILD, diagnostic). DIRECT_UNFINISHED : aucun verdict lu (plantage, délai,
     lancement impossible) — rien n'accorde le 0. DIRECT_CUT : compilation coupée par l'échéance
@@ -14183,7 +14219,11 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             # Java/C# : même repli, la classe directe imbriquée dans le type que le harnais nomme,
             # qui voit ses membres privés (direct_nested_source).
             if language in ("java", "csharp"):
-                nested = direct_nested_source(language, student_source, harness)
+                # `allow_nested=False` (noteur qui ne compile pas, cross_check) : pas de repli imbriqué
+                # — dans le type hôte, `carre(3)` non qualifié compile, et un harnais vraiment
+                # faux passait pour une limite des bouchons (publication non bloquée).
+                nested = (direct_nested_source(language, student_source, harness)
+                          if allow_nested else None)
                 if nested is None:
                     return nobuild(diag)
                 area, run_cmd, second = build("direct_imbrique", (), nested)
@@ -14275,7 +14315,7 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
         # soumis, sans rien exécuter, tranche : s'il compile, le harnais n'est pas cassé —
         # relecture, jamais « le harnais ne compile pas », que la sonde de publication prend
         # pour une preuve ; sinon le diagnostic reste (publication bloquée sur le code de départ).
-        verdict, _ = direct(build_only=True)
+        verdict, _ = direct(build_only=True, allow_nested=False)
         if verdict == DIRECT_FAIL:
             return None, grader_limit_message(compile_error)
         return outcome, compile_error

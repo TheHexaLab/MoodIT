@@ -448,6 +448,21 @@ class Inv:
                 self.risks["friend"] = True
             elif ch.kind in (K.CONSTRUCTOR,):
                 entry["has_user_ctor"] = True
+                # Déplacement / copie DÉCLARÉS, et `noexcept` du déplacement : std::vector déplace
+                # à la réallocation seulement s'il est noexcept, sinon il copie — le bouchon doit
+                # faire le même choix. True/False connus ; None (`= default`, `noexcept(expr)`) :
+                # inconnu, réussites contre-vérifiées.
+                if ch.is_move_constructor():
+                    entry["move_user"] = True
+                    spec = ch.exception_specification_kind
+                    entry["move_nothrow"] = (
+                        None if ch.is_default_method() else
+                        True if spec in (ci.ExceptionSpecificationKind.BASIC_NOEXCEPT,
+                                         ci.ExceptionSpecificationKind.DYNAMIC_NONE)
+                        else False if spec == ci.ExceptionSpecificationKind.NONE
+                        else None)
+                elif ch.is_copy_constructor():
+                    entry["copy_user"] = True
                 if not pub:
                     self.risks["nonpublic"].append(c.spelling)
                 if pub and not ch.is_deleted_method():

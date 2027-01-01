@@ -3805,6 +3805,25 @@ class GraderFsSaturationTest(unittest.TestCase):
         self.assertTrue(supervisor.EXIT_STATE.grader_lost)
         self.assertEqual("noteur_sature", supervisor.EVENTS[-1]["type"])
 
+    def test_expired_probe_with_submitted_headers_counts_names_as_taken(self):
+        # Sonde AVEC les en-têtes soumis (student=True) : le code soumis la fait durer à volonté
+        # (64 en-têtes, aides en conflit) — ses noms comptent comme occupés, pas une panne.
+        directory = os.path.join(self.fs, "case_0")
+        os.makedirs(directory)
+
+        def slow_probe(cmd, cwd, env, timeout_s, out_path, err_path, *rest, **kwargs):
+            open(err_path, "w").close()
+            return None, True
+
+        with unittest.mock.patch.object(supervisor, "run_proc", slow_probe), \
+                unittest.mock.patch.object(supervisor, "grader_private_dir",
+                                           lambda d: directory), \
+                unittest.mock.patch.object(supervisor, "grader_build_env", lambda d, e: {}):
+            self.assertEqual(["aide", "clock"], sorted(supervisor.c_reserved_names(
+                ["aide", "clock"], "g++", "-std=c++20", directory, {}, student=True)))
+            with self.assertRaises(supervisor.ToolAborted):
+                supervisor.c_reserved_names(["aide"], "g++", "-std=c++20", directory, {})
+
     def test_harness_output_at_cap_says_the_harness_wrote_too_much(self):
         # grader.err au plafond FSIZE_LIMIT : c'est le HARNAIS qui a trop écrit (perte, cause
         # inchangée) ; le détail ne doit pas accuser le code soumis.
@@ -6252,6 +6271,19 @@ class PlatformInterruptionTest(unittest.TestCase):
         saved = supervisor.STUDENT_STD_MACROS
         try:
             self.assertIn("cpp_class_clash_message(clash)", runner_source(supervisor.run_c_rpc))
+            # Déplacement du bouchon : `noexcept` du code soumis s'il le déclare (std::vector
+            # déplace à la réallocation seulement s'il l'est), sinon noexcept ; un déplacement
+            # non noexcept ou inconnu fait contre-vérifier les réussites.
+            self.assertTrue(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": True}))
+            self.assertFalse(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": False}))
+            self.assertFalse(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": None}))
+            self.assertTrue(supervisor.cpp_stub_move_nothrow({"move_user": False}))
+            model = types.SimpleNamespace(types={"a": {"move_user": True, "move_nothrow": True}})
+            self.assertFalse(supervisor.cpp_move_inexact(model))
+            for nothrow in (False, None):
+                model.types["b"] = {"move_user": True, "move_nothrow": nothrow}
+                self.assertTrue(supervisor.cpp_move_inexact(model))
+            self.assertIn("or cpp_move_inexact(model)", runner_source(supervisor.run_c_rpc))
             self.assertIn("clock", supervisor.cpp_class_clash_message({"clock"}))
             self.assertTrue(supervisor.needs_review(supervisor.cpp_class_clash_message({"clock"})))
             # Le programme direct garde _GNU_SOURCE (le noteur la reprend) ; les autres macros
@@ -6669,8 +6701,9 @@ class DirectCrossCheckTest(unittest.TestCase):
     def run_cross(self, outcome, compile_error, verdict, language="go", state=None):
         calls = []
 
-        def fake(language, case_dir, env, timeout_s, case_index, build_only=False):
-            calls.append(build_only)
+        def fake(language, case_dir, env, timeout_s, case_index, build_only=False,
+                 allow_nested=True):
+            calls.append(build_only if allow_nested else "sans_imbrique")
             return verdict
 
         saved = supervisor.EXIT_STATE
@@ -6867,7 +6900,8 @@ class DirectCrossCheckTest(unittest.TestCase):
         self.assertIn("G.java:2: x", err)
         self.assertFalse(supervisor.is_harness_build_failure(err))
         self.assertTrue(supervisor.needs_review(err))
-        self.assertEqual([True], calls)
+        # Sans le repli imbriqué Java/C# : dans le type hôte, `carre(3)` non qualifié compilait.
+        self.assertEqual(["sans_imbrique"], calls)
         for verdict in (supervisor.DIRECT_NOBUILD, supervisor.DIRECT_CUT):
             (out, err), _ = self.run_cross(None, build, (verdict, "diag"))
             self.assertEqual(build, err)
