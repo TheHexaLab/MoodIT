@@ -2144,7 +2144,7 @@ func nouvelId() string {
 func envoie(op, cle, corps string) string {
 	id := nouvelId()
 	// Saut de ligne AVANT : un fmt.Print du harnais sans fin de ligne s'y collait.
-	os.Stdout.WriteString("\n" + id + "|" + op + "|" + hex.EncodeToString([]byte(cle)) + "|" + corps + "\n")
+	canal.WriteString("\n" + id + "|" + op + "|" + hex.EncodeToString([]byte(cle)) + "|" + corps + "\n")
 	for {
 		ligne, err := lecteur.ReadString('\n')
 		if err != nil {
@@ -2235,7 +2235,18 @@ func Appel(cle string, args []any, res []any) {
 
 // Point d'entrée du noteur : ouverture, harnais (panique rattrapée, relayée sans saut de ligne
 // et bornée), puis le nonce sur stderr s'il a rendu vrai.
+// Canal des requêtes du NOTEUR : le vrai stdout, saisi par Note avant le harnais, dont
+// `os.Stdout` pointe ensuite vers os.DevNull — un fmt.Println de débogage du prof (« ATTENDU
+// 42 ») partait sinon dans le tube du processus étudiant, qui pouvait le lire. Stderr (nonce,
+// diagnostic) saisi de même : un `os.Stderr = …` du harnais ne le détourne pas.
+var canal = os.Stdout
+
 func Note(harnais func() bool, nonce string) {
+	canal = os.Stdout
+	erreur := os.Stderr
+	if nul, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
+		os.Stdout = nul
+	}
 	ok := false
 	func() {
 		defer func() {
@@ -2249,7 +2260,7 @@ func Note(harnais func() bool, nonce string) {
 					brut = brut[:fin] + "...(message tronque)"
 				}
 				brut = strings.NewReplacer("\n", " ", "\r", " ").Replace(brut)
-				fmt.Fprintln(os.Stderr, "[MOODIT] harnais:", brut)
+				fmt.Fprintln(erreur, "[MOODIT] harnais:", brut)
 				ok = false
 			}
 		}()
@@ -2257,8 +2268,8 @@ func Note(harnais func() bool, nonce string) {
 		ok = harnais()
 	}()
 	if ok {
-		fmt.Fprintln(os.Stderr)
-		fmt.Fprintln(os.Stderr, nonce)
+		fmt.Fprintln(erreur)
+		fmt.Fprintln(erreur, nonce)
 		os.Exit(0)
 	}
 	os.Exit(1)

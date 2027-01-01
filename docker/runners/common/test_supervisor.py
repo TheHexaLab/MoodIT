@@ -3067,15 +3067,18 @@ class GraderNonceWriteTest(unittest.TestCase):
         source = supervisor.cs_grader_source("return true;", "NONCE42")
         verdict = source[source.index("if (ok) {"):]
         block = verdict[:verdict.index("return 0;") + len("return 0;")]
-        order = [block.index(part) for part in ("try {", "Console.Error.WriteLine(nonce);",
-                                                "Console.Error.Flush();", "catch (Exception)",
+        order = [block.index(part) for part in ("try {", "Erreur().WriteLine(nonce);",
+                                                "Erreur().Flush();", "catch (Exception)",
                                                 "return 0;")]
         self.assertEqual(sorted(order), order)
         # Dans le MÊME bloc : aucune accolade entre `try {` et `} catch` hormis celles du try,
         # l'écriture du nonce et le flush à l'intérieur, `return 0;` juste après le catch.
-        self.assertRegex(block, r"try \{[^{}]*Console\.Error\.WriteLine\(nonce\);[^{}]*"
-                                r"Console\.Error\.Flush\(\);[^{}]*\} catch \(Exception\) \{\s*\}"
+        self.assertRegex(block, r"try \{[^{}]*Erreur\(\)\.WriteLine\(nonce\);[^{}]*"
+                                r"Erreur\(\)\.Flush\(\);[^{}]*\} catch \(Exception\) \{\s*\}"
                                 r"\s*return 0;$")
+        # Flux réels saisis AVANT le harnais ; sa sortie standard ne va plus au code soumis.
+        self.assertIn("CANAL = Console.Out;\n        ERREUR = Console.Error;\n"
+                      "        Console.SetOut(global::System.IO.TextWriter.Null);", source)
 
     def test_graders_exit_zero_when_stderr_is_full(self):
         # /dev/full : toute écriture échoue en ENOSPC, comme un tmpfs plein. Chaque partie ne
@@ -6214,6 +6217,23 @@ class PlatformInterruptionTest(unittest.TestCase):
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def test_student_standard_includes_reach_the_grader(self):
+        """`#include <utility>` du code soumis rendu au harnais dans le noteur ; commentaires,
+        chaînes, chemins relatifs ou absolus ignorés."""
+        src = ('#include <utility>\n#include "moi.h"\n// #include <vector>\n'
+               '#include </etc/passwd>\n#include <../x>\n  #  include <bits/stdc++.h>\n'
+               'const char *s = "#include <map>";\n#include <utility>\n')
+        self.assertEqual("#include <utility>\n#include <bits/stdc++.h>\n",
+                         supervisor.student_std_includes(src))
+        self.assertIn("STUDENT_STD_INCLUDES = student_std_includes(student_source)",
+                      runner_source(supervisor.run_c_rpc))
+        saved = supervisor.STUDENT_STD_INCLUDES
+        try:
+            supervisor.STUDENT_STD_INCLUDES = "#include <utility>\n"
+            self.assertIn("#include <utility>", supervisor.c_grader_header(True))
+        finally:
+            supervisor.STUDENT_STD_INCLUDES = saved
+
     def test_grader_relay_of_submitted_text_is_bounded(self):
         # Le runtime du noteur relaie sur grader.err du texte venu du code soumis (panique Go,
         # exception Java, valeur citée par un assert_eq! Rust ou un Parse C#). Sans borne, 33 Mio
@@ -7543,6 +7563,39 @@ class JavaOopProxyTest(unittest.TestCase):
                     verdict, err = self._pair(template % value, harness)
                     self.assertEqual(expected, verdict, err)
 
+    def test_static_fields_and_enum_constants_are_relayed(self):
+        """Constantes d'énumération et champs `static final` relayés (lus au serveur) ; champ
+        d'instance, statique modifiable, constante en étiquette de `switch` : relecture."""
+        student = ("public class Solution { public static final int MAX = %s;\n"
+                   "    public static final String NOM = \"abc\";\n"
+                   "    static Couleur suivante(Couleur c) { return c == Couleur.ROUGE ? Couleur.VERT : Couleur.ROUGE; }\n"
+                   "    public static void main(String[] a) {} }\n"
+                   "enum Couleur { ROUGE, VERT }\n")
+        harness = ("return Solution.MAX == 10 && Solution.NOM.equals(\"abc\")\n"
+                   "    && Solution.suivante(Couleur.ROUGE) == Couleur.VERT;")
+        for value, expected in (("10", "PASS"), ("11", "FAIL")):
+            with self.subTest(value=value):
+                verdict, err = self._pair(student % value, harness)
+                self.assertEqual(expected, verdict, err)
+        # Interface SPÉCIALISÉE (`IntOp extends Op<Integer>`) rendue par une lambda : le relais
+        # `ap(java.lang.Integer)` trouve `ap(java.lang.Object)`.
+        verdict, err = self._pair(
+            "public class Solution { static IntOp succ() { return x -> x + 1; }\n"
+            "    public static void main(String[] a) {} }\n"
+            "interface Op<T> { T ap(T x); }\ninterface IntOp extends Op<Integer> {}\n",
+            "return Solution.succ().ap(3) == 4;")
+        self.assertEqual("PASS", verdict, err)
+        report = {"fields": ["x", "limite"], "enum_constants": ["ROUGE"]}
+        self.assertEqual(["x"], supervisor.java_harness_fields(report, "P p = new P(); return p.x == 1;"))
+        self.assertEqual(["limite"], supervisor.java_harness_fields(report, "Solution.limite = 3; return true;"))
+        self.assertEqual(["ROUGE"], supervisor.java_harness_fields(
+            report, "switch (c) { case ROUGE: return true; default: return false; }"))
+        self.assertEqual([], supervisor.java_harness_fields(report, "int x = 1; return p.x() == x;"))
+        self.assertEqual({"mods": {"public", "static", "final"}, "type": "Solution$Couleur", "name": "ROUGE"},
+                         supervisor.java_field("  public static final Solution$Couleur ROUGE;"))
+        self.assertIsNone(supervisor.java_field("  public int f(int);"))
+        self.assertIsNone(supervisor.java_field("  private static final Couleur[] $VALUES;"))
+
     def test_sealed_hierarchies_and_redirected_streams(self):
         """`sealed … permits` reproduit (un `switch` exhaustif sans `default` compile au noteur) ;
         `System.setOut` du harnais avant son premier appel ne détourne plus les requêtes."""
@@ -7626,7 +7679,8 @@ class JavaOopProxyTest(unittest.TestCase):
                       '                                    for n in JAVA_SEMANTIC_TRIGGERS) or any(\n'
                       '            harness_mentions(harness, n) or n in raw_words for n in report.get("partial", ())) \\\n'
                       '            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)) \\\n'
-                      '            or JAVA_SEMANTIC_PATTERNS.search(harness):\n'
+                      '            or JAVA_SEMANTIC_PATTERNS.search(harness) \\\n'
+                      '            or any(harness_mentions(harness, n) for n in report.get("sfields", ())):\n'
                       '        EXIT_STATE.verify_pass = True', source)
         # Les harnais qui sondent la classe réelle ou la concurrence déclenchent bien.
         for harness in ("return Point.class.getDeclaredFields().length == 1;",
@@ -9240,6 +9294,25 @@ class CppRelayFormsTest(unittest.TestCase):
                 model, "P a(1, 2); return premier(a) == 1 && lire(a) == 1;"))
             self.assertEqual(["operator=="], supervisor.cpp_inexact_relays(
                 model, "P a(1, 2); return a == a;"))
+            # Paire const / non const à retours différents, méthode ref-qualifiée : rapportées ;
+            # appel qualifié `d.B::f()` et membre statique objet : repérés.
+            path = os.path.join(work, "q.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("struct In { int x = 1; int get() { return x; } long get() const { return x; }\n"
+                        "  int r() & { return 1; } int r() && { return 2; } };\n"
+                        "struct Out { In in; static In shared; };\nIn Out::shared;\n"
+                        "struct B { virtual ~B() {} virtual int f() const { return 7; } };\n"
+                        "int main() { return 0; }\n")
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            model = supervisor.CppModel(json.loads(inv.stdout))
+            self.assertLessEqual({"get", "r"}, model.qual_pairs)
+            self.assertEqual(["B"], supervisor.cpp_qualified_calls(model, "B b; return b.B::f() == 7;"))
+            self.assertEqual([], supervisor.cpp_qualified_calls(model, "B b; return b.f() == 7;"))
+            self.assertEqual(["shared"], supervisor.cpp_harness_static_objects(
+                model, "return Out::shared.get() == 1;"))
+            self.assertEqual([], supervisor.cpp_harness_static_objects(model, "Out o; return o.in.get() == 1;"))
             # Membres spéciaux dont le bouchon n'a pas la forme (affectation par valeur ou
             # `void`, conversion non const, `P(P &)`) : marqués ; paire const / non const à
             # retours différents : deux bouchons, appel const par un pointeur const ; classe

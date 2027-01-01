@@ -2927,6 +2927,24 @@ def java_member(line):
             "params": java_split_top(params)}
 
 
+def java_field(line):
+    """Ligne CHAMP de `javap -p` → dict(mods, type, name), ou None. FONCTION PURE (testée)."""
+    m = re.match(r"^[ \t]+([^(){};=]*?)\s*;\s*$", line or "")
+    if not m:
+        return None
+    text, mods = m.group(1).strip(), []
+    while True:
+        word = re.match(r"([a-z]+)\s+", text)
+        if not word or word.group(1) not in JAVA_MEMBER_MODIFIERS:
+            break
+        mods.append(word.group(1))
+        text = text[word.end():]
+    named = re.match(r"^(.+?)\s+([\w$]+)$", text)
+    if not named or "$" in named.group(2):
+        return None
+    return {"mods": set(mods), "type": named.group(1).strip(), "name": named.group(2)}
+
+
 def java_header(javap_output):
     """En-tête d'un bloc javap → dict(kind, binary, abstract, tparams, extends, implements), ou
     None. `extends` : la classe mère (texte javap, génériques compris) ; `implements` : les
@@ -3151,6 +3169,28 @@ JAVA_SEMANTIC_TRIGGERS = ("getClass", "class", "Class", "forName", "reflect", "M
                           # Flux redirigés par le harnais : l'affichage du code soumis passe
                           # par le serveur, pas par le flux du harnais.
                           "setOut", "setIn", "setErr")
+def java_harness_fields(report, harness):
+    """Champs que le bouchon ne relaie pas et que le harnais emploie : accès `.x` à un champ
+    d'instance ou statique modifiable (`p.x`, `Solution.limite = 10`), ou constante
+    d'énumération en étiquette de `switch` (`case ROUGE:` — le bouchon n'est pas une enum).
+    FONCTION PURE (testée). Sans bouchon, « le harnais ne compile pas », pris à la publication
+    pour un harnais cassé."""
+    code = blank_code(harness)
+    found = {n for n in report.get("fields", ())
+             if re.search(r"\.\s*%s\b(?!\s*\()" % re.escape(n), code)}
+    found |= {n for n in report.get("enum_constants", ())
+              if re.search(r"\bcase\s+(?:[\w.]+\.)?%s\s*(?:->|:|,)" % re.escape(n), code)}
+    return sorted(found)
+
+
+def java_fields_message(names):
+    """Message d'un harnais qui emploie un champ non relayé : à relire. PURE."""
+    return ("Notation isolée impossible : le harnais emploie %s, que la notation isolée ne relaie "
+            "pas (champ d'instance, champ statique modifiable, ou constante d'énumération en "
+            "étiquette de `switch`) ; la réponse est à relire."
+            % ", ".join("`%s`" % n for n in names))
+
+
 JAVA_SEALED_DECL = re.compile(
     r"(?<!-)\bsealed\s+(?:(?:public|protected|private|static|abstract|strictfp)\s+)*(?:class|interface)\s+(\w+)")
 JAVA_PRIVATE_NESTED = re.compile(
@@ -3206,6 +3246,10 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
     partial_names = set()
     foreign_super = set()
     dropped_names = collections.defaultdict(set)
+    # Champs : `static final` transportables relayés (constantes d'énumération comprises, lues
+    # au serveur à l'initialisation du bouchon) ; les autres (d'instance, statiques modifiables,
+    # non transportables) n'ont pas de bouchon — noms rapportés (report["fields"]).
+    sfields, unrelayed_fields, enum_constants = {}, set(), set()
     for src, (header, block) in entries.items():
         headers[src] = header
         tvars = java_type_vars(header["tparams"])
@@ -3225,8 +3269,20 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
             foreign_super.add(src)
             partial_names.add(simple)
         defaults_of[src] = set()
+        sfields[src] = []
         for line in block.splitlines()[1:]:
             member = java_member(line)
+            field = java_field(line) if member is None else None
+            if field is not None and "private" not in field["mods"]:
+                ftype = field["type"]
+                kind = java_transportable(ftype, {}, known, students)
+                if enum and java_type_base(ftype) == header["binary"] \
+                        and {"static", "final"} <= field["mods"]:
+                    enum_constants.add(field["name"])
+                if {"static", "final"} <= field["mods"] and kind in ("prim", "chaine", "objet"):
+                    sfields[src].append((ftype, field["name"]))
+                else:
+                    unrelayed_fields.add(field["name"])
             if member is None:
                 continue
             key = (member["name"], tuple(member["params"]))
@@ -3516,6 +3572,7 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
             "final": not open_stub, "tparams": tparams, "tvars": tvars,
             "extends": extends, "implements": implements, "ctors": apis[src][0],
             "methods": methods, "statics": statics, "defaults": defaults_of[src],
+            "sfields": sfields.get(src, []),
             "impl": (visible + extra) if abstract else None})
     main_statics = []
     for shape in shapes:
@@ -3581,6 +3638,9 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
     if report is not None:
         report["partial"] = sorted(partial_names)
         report["foreign"] = bool(foreign_lineage)
+        report["fields"] = sorted(unrelayed_fields)
+        report["enum_constants"] = sorted(enum_constants)
+        report["sfields"] = sorted({n for fs in sfields.values() for _, n in fs})
     return method_list, shapes, stubbed, main_statics
 
 
@@ -3833,6 +3893,18 @@ def java_relay(ret, ident, types, tvars, handle="__h", target=None, static=False
     return lines + [pad + head + " {", pad + "    " + body, pad + "}"]
 
 
+def java_static_field(ftype, fname, owner, pad="        "):
+    """Ligne d'un champ `static final` relayé d'un bouchon Java. FONCTION PURE (testée). Le nom
+    sur le fil, `Classe#<champ>NOM`, ne peut pas être celui d'une méthode."""
+    wire = "%s#<champ>%s" % (owner, fname)
+    if ftype in JSON_TYPES:
+        call = 'MooditRpc.%s("%s", new java.lang.Object[]{})' % (JAVA_RPC_FN[JSON_TYPES[ftype]], wire)
+        return [pad + "public static final %s %s = %s;" % (java_source_type(ftype), fname, call)]
+    return [pad + '@java.lang.SuppressWarnings("unchecked")',
+            pad + 'public static final %s %s = (%s) MooditRpc.objet_("%s", new java.lang.Object[]{});'
+            % (java_source_type(ftype), fname, java_source_type(ftype), wire)]
+
+
 def java_type_param_names(tvars):
     """`<T, U>` (noms seuls) d'un dict de variables de type, ou "". PURE."""
     return "<%s>" % ", ".join(tvars) if tvars else ""
@@ -3870,6 +3942,10 @@ def java_shape_lines(shape, top=False, main=False, flat=(), self_statics=frozens
     if shape.get("sealed"):
         head += " permits " + ", ".join(shape["permits"])
     lines = [head_pad + head + " {"]
+    # Champs `static final` (constantes d'énumération comprises) : lus au serveur à
+    # l'initialisation du bouchon — `Couleur.ROUGE == Couleur.VERT` compare les poignées.
+    for ftype, fname in shape.get("sfields") or ():
+        lines += java_static_field(ftype, fname, name, pad)
     if kind == "shell":
         lines.append(pad + "private %s() {}" % simple)
     elif kind == "class":
@@ -4075,7 +4151,11 @@ final class MooditRpc {
     // Initialisation FORCÉE au début de main, avant le harnais : un `System.setOut(tampon)` du
     // harnais avant son premier appel faisait partir les requêtes dans son tampon (noteur
     // bloqué jusqu'au temps limite), un `setErr` y envoyait le nonce.
-    static void demarre() {}
+    // Puis `System.out` du HARNAIS vers nulle part : c'était le tube vers le processus étudiant —
+    // une trace du prof (« ATTENDU 42 ») y était lisible par le code noté.
+    static void demarre() {
+        System.setOut(new java.io.PrintStream(java.io.OutputStream.nullOutputStream()));
+    }
 
     private static final java.security.SecureRandom ALEA = new java.security.SecureRandom();
 
@@ -4474,6 +4554,7 @@ public final class MooditServer {
             classes = new String[] {appel.substring(0, diese).replace('.', '$')};
             appel = appel.substring(diese + 1);
         }
+        if (appel.startsWith("<champ>")) { return champ(id, classes[0], appel.substring(7)); }
         String nom = base(appel);
         String brut = entre(ligne, "\\"args\\":[", "]");
         Object[] args = decoupe(brut);
@@ -4512,6 +4593,20 @@ public final class MooditServer {
         Object valeur = cible.invoke(null, convertis);
         return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
                 + encode(valeur, cible.getReturnType()) + "}";
+    }
+
+    /** Champ STATIQUE (`static final`, constante d'énumération) : la classe nommée, puis ses mères. */
+    private static String champ(String id, String classe, String nom) throws Exception {
+        for (Class<?> __k = Class.forName(classe, false, MooditServer.class.getClassLoader());
+                __k != null; __k = __k.getSuperclass()) {
+            java.lang.reflect.Field f;
+            try { f = __k.getDeclaredField(nom); } catch (NoSuchFieldException e) { continue; }
+            if (!java.lang.reflect.Modifier.isStatic(f.getModifiers())) { continue; }
+            f.setAccessible(true);
+            return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
+                    + encode(f.get(null), f.getType()) + "}";
+        }
+        throw new NoSuchFieldException(nom);
     }
 
     private static String construit(String ligne) throws Exception {
@@ -4587,7 +4682,53 @@ public final class MooditServer {
             }
         }
         }
+        // Signature SPÉCIALISÉE par le bouchon (`interface IntOp extends Op<Integer>` : relais
+        // `ap(java.lang.Integer)`) quand la classe réelle — une lambda, une méthode héritée
+        // `ap(T)` — n'a que l'effacement de la déclaration, `ap(java.lang.Object)` : la SEULE
+        // méthode publique de même nom et arité qui accepte ces types, comme javac l'aurait liée.
+        Method seule = null;
+        for (Method m : instance.getClass().getMethods()) {
+            if (!m.getName().equals(nom) || java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                    || !accepte(m.getParameterTypes(), appel, args.length)) {
+                continue;
+            }
+            if (seule != null) { throw new NoSuchMethodException(nom); }
+            seule = m;
+        }
+        if (seule != null) {
+            try { seule.setAccessible(true); } catch (RuntimeException e) { }
+            Class<?>[] types = seule.getParameterTypes();
+            Object[] convertis = new Object[args.length];
+            for (int i = 0; i < args.length; i++) {
+                convertis[i] = convertit(types[i], (String) args[i]);
+            }
+            return "{\\"ok\\":true,\\"id\\":\\"" + id + "\\",\\"value\\":"
+                    + encode(seule.invoke(instance, convertis), seule.getReturnType()) + "}";
+        }
         throw new NoSuchMethodException(nom);
+    }
+
+    /** Chaque type de `appel` (nom binaire effacé) est-il ACCEPTÉ par le paramètre ? */
+    private static boolean accepte(Class<?>[] types, String appel, int arite) {
+        if (types.length != arite) { return false; }
+        int p = appel.indexOf('(');
+        if (p < 0) { return false; }
+        String liste = appel.substring(p + 1, appel.length() - 1);
+        String[] noms = liste.isEmpty() ? new String[0] : liste.split(",");
+        if (noms.length != arite) { return false; }
+        for (int i = 0; i < arite; i++) {
+            if (types[i].isPrimitive()) {
+                if (!types[i].getName().equals(noms[i])) { return false; }
+                continue;
+            }
+            try {
+                Class<?> k = Class.forName(noms[i], false, MooditServer.class.getClassLoader());
+                if (!types[i].isAssignableFrom(k)) { return false; }
+            } catch (ClassNotFoundException e) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Nom sans sa signature : `f(int,double)` donne `f`. */
@@ -5468,11 +5609,36 @@ static char *moodit_lit_ligne(void) {
 /* Saut de ligne AVANT la requete : le stdout du noteur est aussi celui du harnais, et un
    `printf("dbg");` sans fin de ligne se collait a la requete suivante — le serveur ne la
    reconnaissait plus, le cas expirait, 0 sur une reponse juste. Une ligne vide est ignoree. */
+/* Canal des requetes : une COPIE du descripteur 1, prise avant main ; le descripteur 1 du
+   harnais pointe ensuite vers /dev/null. Un `printf("ATTENDU 42")` de debogage du prof partait
+   sinon dans le tube du processus etudiant, qui pouvait le lire. Fonctions liees par leur nom
+   d'assembleur : aucun en-tete POSIX de plus, aucun nom reserve de plus pour le harnais. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int moodit_dup(int) __asm__("dup");
+extern int moodit_dup2(int, int) __asm__("dup2");
+extern int moodit_open(const char *, int, ...) __asm__("open");
+extern int moodit_close(int) __asm__("close");
+extern FILE *moodit_fdopen(int, const char *) __asm__("fdopen");
+#ifdef __cplusplus
+}
+#endif
+static FILE *moodit_canal;
+
+__attribute__((constructor)) static void moodit_prend_canal(void) {
+    int copie = moodit_dup(1);
+    moodit_canal = copie >= 0 ? moodit_fdopen(copie, "w") : NULL;
+    if (!moodit_canal) { moodit_canal = stdout; return; }
+    int nul = moodit_open("/dev/null", 1);
+    if (nul >= 0) { moodit_dup2(nul, 1); moodit_close(nul); }
+}
+
 static void moodit_envoie(const char *requete) {
-    fputc('\n', stdout);
-    fputs(requete, stdout);
-    fputc('\n', stdout);
-    fflush(stdout);
+    fputc('\n', moodit_canal);
+    fputs(requete, moodit_canal);
+    fputc('\n', moodit_canal);
+    fflush(moodit_canal);
 }
 
 /* Lit la reponse PORTANT L'IDENTIFIANT demande ; tout le reste est du bruit (ou une tentative
@@ -5508,6 +5674,24 @@ CPP_GRADER_INCLUDES = ("#include <exception>\n#include <stdexcept>\n#include <st
                        "#include <unordered_map>\n#include <type_traits>\n")
 
 
+# En-têtes STANDARD que le code soumis inclut (`#include <utility>`), rendus au harnais dans le
+# noteur : au vrai programme, le harnais les voit (`std::as_const`, `std::vector`) ; sans eux,
+# « le harnais ne compile pas » — pris à la publication pour un harnais cassé. Fixé par cas
+# (run_c_rpc, student_std_includes) ; vide hors d'un cas.
+STUDENT_STD_INCLUDES = ""
+STUDENT_INCLUDE_LINE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<([A-Za-z0-9_+]+(?:/[A-Za-z0-9_+]+)*"
+                                  r"(?:\.(?:h|hpp|hh))?)>", re.M)
+STUDENT_MAX_INCLUDES = 64
+
+
+def student_std_includes(source):
+    """Lignes `#include <…>` du code soumis, hors commentaires et chaînes (source blanchie), au
+    plus STUDENT_MAX_INCLUDES, sans doublon : noms d'en-têtes sans chemin relatif ni absolu.
+    FONCTION PURE (testée)."""
+    names = list(dict.fromkeys(STUDENT_INCLUDE_LINE.findall(blank_code(source or ""))))
+    return "".join("#include <%s>\n" % n for n in names[:STUDENT_MAX_INCLUDES])
+
+
 def c_grader_header(cpp=False):
     """En-têtes propres au NOTEUR C/C++, avant C_RUNTIME. FONCTION PURE (testée). SEULE source
     des en-têtes du noteur ET de la sonde des noms réservés : en C++, le noteur inclut aussi
@@ -5515,7 +5699,7 @@ def c_grader_header(cpp=False):
     `offsetof`, `ptrdiff_t`, `max_align_t`, `nullptr_t`… — absente de la sonde, une fonction
     soumise de ce nom que le harnais emploie donnait « Le harnais ne compile pas » au lieu du
     refus qui la nomme."""
-    return C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "")
+    return C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "") + STUDENT_STD_INCLUDES
 
 
 def c_harness_headers(cpp=False):
@@ -6844,10 +7028,47 @@ pub fn moodit_id() -> String {
     brut.iter().map(|o| format!("{:02x}", o)).collect()
 }
 
+// Canal des requêtes du NOTEUR : une COPIE du descripteur 1, prise par moodit_demarre avant le
+// harnais, dont le descripteur 1 pointe ensuite vers /dev/null — un println! de débogage du prof
+// (« ATTENDU 42 ») partait sinon dans le tube du processus étudiant, qui pouvait le lire.
+static MOODIT_CANAL: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+extern "C" {
+    fn dup(fd: i32) -> i32;
+    fn dup2(de: i32, vers: i32) -> i32;
+    fn open(chemin: *const u8, drapeaux: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+pub fn moodit_demarre() {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let copie = dup(1);
+        if copie < 0 {
+            return;
+        }
+        let _ = MOODIT_CANAL.set(std::sync::Mutex::new(std::fs::File::from_raw_fd(copie)));
+        let nul = open(b"/dev/null\\0".as_ptr(), 1);
+        if nul >= 0 {
+            dup2(nul, 1);
+            close(nul);
+        }
+    }
+}
+
 pub fn moodit_appel(id: &str, requete: &str) -> String {
     // Saut de ligne AVANT la requête : un print! du harnais sans fin de ligne s'y collait.
-    print!("\\n{}\\n", requete);
-    std::io::stdout().flush().unwrap();
+    match MOODIT_CANAL.get() {
+        Some(canal) => {
+            let mut canal = canal.lock().unwrap();
+            canal.write_all(format!("\\n{}\\n", requete).as_bytes()).unwrap();
+            canal.flush().unwrap();
+        }
+        None => {
+            print!("\\n{}\\n", requete);
+            std::io::stdout().flush().unwrap();
+        }
+    }
     let entree = std::io::stdin();
     for ligne in entree.lock().lines() {
         let ligne = match ligne { Ok(l) => l, Err(_) => break };
@@ -6912,6 +7133,7 @@ fn main() {
         let _ = writeln!(::std::io::stderr(), "[MOODIT] harnais: {}",
                          moodit_msg.replace('\\n', " ").replace('\\r', " "));
     }));
+    moodit_rt::moodit_demarre();
     let ok = ::std::panic::catch_unwind(moodit_harnais).unwrap_or(false);
     if ok {
         // Le nonce est écrit SANS paniquer : son stderr est `grader.err`, un fichier du tmpfs
@@ -8271,14 +8493,15 @@ public static class MooditRpc {
         Vide();
         string id = Id();
         // Saut de ligne AVANT la requête : un Console.Write du harnais sans fin de ligne s'y collait.
-        Console.Out.Write("\n" + id + "|" + corps + "\n");
-        Console.Out.Flush();
+        global::System.IO.TextWriter canal = CANAL ?? Console.Out;
+        canal.Write("\n" + id + "|" + corps + "\n");
+        canal.Flush();
         string ligne;
         while ((ligne = Console.In.ReadLine()) != null) {
             string[] parts = ligne.Split(new char[] { '|' }, 4);
             if (parts.Length < 3 || parts[0] != id) { continue; }   // bruit, ou devancement
             if (parts[1] == "absent") {
-                Console.Error.WriteLine("[MOODIT] api absente : " + parts[2]);
+                Erreur().WriteLine("[MOODIT] api absente : " + parts[2]);
                 Environment.Exit(3);
             }
             if (parts[1] == "err" && parts.Length == 4) {
@@ -8289,12 +8512,12 @@ public static class MooditRpc {
                 throw Leve(parts[2], parts[3]);
             }
             if (parts[1] != "ok" || parts.Length < 4) {
-                Console.Error.WriteLine("[MOODIT] appel refuse par le code soumis");
+                Erreur().WriteLine("[MOODIT] appel refuse par le code soumis");
                 Environment.Exit(3);
             }
             return parts;
         }
-        Console.Error.WriteLine("[MOODIT] processus etudiant termine");
+        Erreur().WriteLine("[MOODIT] processus etudiant termine");
         Environment.Exit(3);
         return null;
     }
@@ -8360,7 +8583,19 @@ public static class MooditRpc {
         return Fin(Echange(Requete(verbe + "|" + soi, verbe == "eq" ? new object[] { arg } : null)), out etat);
     }
 
+    // Canal des requêtes et flux d'erreur RÉELS du NOTEUR, saisis avant le harnais : son
+    // `Console.Out` pointe ensuite vers TextWriter.Null — un Console.WriteLine de débogage du
+    // prof (« ATTENDU 42 ») partait sinon dans le tube du processus étudiant, qui pouvait le
+    // lire ; un `Console.SetError` du harnais ne détourne plus le nonce.
+    static global::System.IO.TextWriter CANAL;
+    static global::System.IO.TextWriter ERREUR;
+
+    static global::System.IO.TextWriter Erreur() { return ERREUR ?? Console.Error; }
+
     public static int Verdict(Func<bool> harnais, string nonce) {
+        CANAL = Console.Out;
+        ERREUR = Console.Error;
+        Console.SetOut(global::System.IO.TextWriter.Null);
         bool ok;
         try {
             ok = harnais();
@@ -8376,7 +8611,7 @@ public static class MooditRpc {
                 int moodit_fin = char.IsHighSurrogate(moodit_msg[4095]) ? 4095 : 4096;
                 moodit_msg = moodit_msg.Substring(0, moodit_fin) + "...(message tronque)";
             }
-            Console.Error.WriteLine("[MOODIT] harnais: "
+            Erreur().WriteLine("[MOODIT] harnais: "
                 + moodit_msg.Replace((char) 10, ' ').Replace((char) 13, ' '));
             ok = false;
         }
@@ -8385,9 +8620,9 @@ public static class MooditRpc {
             // leve une IOException non attrapee, sortie 1 au lieu de 0, et le cas sortait « Le
             // harnais a renvoye faux » au lieu d un cas interrompu (cf. grader_output_lost).
             try {
-                Console.Error.WriteLine();
-                Console.Error.WriteLine(nonce);
-                Console.Error.Flush();
+                Erreur().WriteLine();
+                Erreur().WriteLine(nonce);
+                Erreur().Flush();
             } catch (Exception) {
             }
             return 0;
@@ -9522,6 +9757,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness, report,
                                                                 sealed_names)
     report["partial"] = sorted(set(report.get("partial", ())) | private_nested)
+    fields = java_harness_fields(report, harness)
+    if fields:
+        return None, java_fields_message(fields)
     # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
     check_relayed_params(method_list, [(s["name"], s.get("ctors") or [], s.get("methods") or [])
                                        for s in shapes],
@@ -9554,7 +9792,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                                     for n in JAVA_SEMANTIC_TRIGGERS) or any(
             harness_mentions(harness, n) or n in raw_words for n in report.get("partial", ())) \
             or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)) \
-            or JAVA_SEMANTIC_PATTERNS.search(harness):
+            or JAVA_SEMANTIC_PATTERNS.search(harness) \
+            or any(harness_mentions(harness, n) for n in report.get("sfields", ())):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -10308,6 +10547,17 @@ class CppModel:
             if t["kind"] == "enum":
                 continue
             kept = {}
+            # Paire const / non const, MÊME à retours différents (deux bouchons) : à travers un
+            # sous-objet (`const Out o; o.in.get()` — le champ du bouchon est une référence non
+            # const), le harnais appelle la non-const, le vrai C++ la const. Méthode qualifiée
+            # `&` / `&&` : le bouchon ne l'est pas. Noms rapportés (réussites contre-vérifiées).
+            quals = collections.defaultdict(set)
+            for m in t["methods"]:
+                quals[(m["name"], m.get("static", False), repr(m["params"]))].add(
+                    bool(m.get("const")))
+                if m.get("refq") is True:
+                    self.qual_pairs.add(m["name"])
+            self.qual_pairs.update(k[0] for k, v in quals.items() if len(v) > 1)
             for m in t["methods"]:
                 key = (m["name"], m.get("static", False), repr(m["params"]), repr(m.get("ret")))
                 if key in kept:
@@ -12806,6 +13056,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         if ident.startswith("solution."):
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
+    global STUDENT_STD_INCLUDES
+    STUDENT_STD_INCLUDES = student_std_includes(student_source)
     # 1. Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est
     #    la seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS —
     #    serveur généré, noteur — va à l'enseignant (needs_review).
@@ -12855,6 +13107,9 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         derived = cpp_harness_derived(model, harness)
         if derived:
             return None, cpp_harness_derived_message(derived)
+        statics = cpp_harness_static_objects(model, harness)
+        if statics:
+            return None, cpp_static_objects_message(statics)
         global_functions = [f["name"] for f in model.functions if not f["ns"]]
         global_classes = [t["name"] for t in model.types.values() if not t["ns"] and not t["outer"]]
         # Relais INEXACT qu'emploie le harnais (pointeur vers un scalaire passé ou rendu,
@@ -12879,6 +13134,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
                        for n in sorted(model.qual_pairs))
                 or cpp_plain_hierarchy(model)
                 or any(t.get("odd_special") for t in model.types.values())
+                or cpp_qualified_calls(model, harness)
                 or any(harness_mentions(harness, n) for n in CPP_SEMANTIC_TRIGGERS)
                 or re.search(r"\bstd\s*::\s*(is|has)_\w+", harness)):
             EXIT_STATE.verify_pass = True
@@ -12952,6 +13208,35 @@ def cpp_harness_derived(model, harness):
     text = blank_code(harness)
     found = set()
     for m in re.finditer(r"\b(?:struct|class)\s+\w+\s*(?:final\s*)?:(?!:)([^{;]*)\{", text):
+        found |= {n for n in re.findall(r"\b\w+\b", m.group(1)) if n in names}
+    return sorted(found)
+
+
+def cpp_harness_static_objects(model, harness):
+    """Membres STATIQUES de type objet que le harnais nomme (`Out::shared.get()`). FONCTION PURE
+    (testée). Le bouchon les relaie en ChampStatique, qui n'expose que la valeur : le harnais ne
+    compilait pas, et la sonde de publication y voyait un harnais cassé."""
+    return sorted({f["name"] for t in model.types.values() if t["kind"] != "enum"
+                   for f in t["fields"] if f.get("static") and cpp_subobject(model, f["type"])
+                   and harness_mentions(harness, f["name"])})
+
+
+def cpp_static_objects_message(names):
+    """Message d'un harnais qui emploie un membre statique objet : à relire. PURE."""
+    return ("Notation isolée impossible : le harnais emploie le ou les membres statiques de type "
+            "objet %s, que la notation isolée ne relaie pas ; la réponse est à relire."
+            % ", ".join("`%s`" % n for n in names))
+
+
+def cpp_qualified_calls(model, harness):
+    """Classes soumises nommées en QUALIFICATION d'un appel de membre (`d.B::f()`,
+    `p->A::g()`). FONCTION PURE (testée). L'appel qualifié n'est pas virtuel en vrai C++ ; le
+    serveur, lui, appelle virtuellement (le fil ne porte que « type, méthode ») — un code faux
+    réussissait. Réussites contre-vérifiées."""
+    names = {t["name"] for t in model.types.values() if t["kind"] != "enum"}
+    found = set()
+    for m in re.finditer(r"(?:\.|->)\s*((?:\w+\s*(?:<[^;{}()]*>)?\s*::\s*)+)~?\w+",
+                         blank_code(harness)):
         found |= {n for n in re.findall(r"\b\w+\b", m.group(1)) if n in names}
     return sorted(found)
 

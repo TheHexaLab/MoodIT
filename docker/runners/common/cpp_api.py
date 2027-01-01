@@ -102,6 +102,15 @@ def explicit(c):
     return False
 
 
+def ref_qualified(c):
+    """Méthode qualifiée `&` ou `&&` (`int get() &&`) ? Le bouchon ne reproduit pas la
+    qualification : le nom est rapporté (qual_pairs, réussites contre-vérifiées)."""
+    try:
+        return c.type.get_ref_qualifier().value != 0
+    except (AttributeError, ValueError):
+        return False
+
+
 class Inv:
     def __init__(self, main):
         self.main = main
@@ -471,7 +480,7 @@ class Inv:
                 f.update({"static": ch.is_static_method(), "const": ch.is_const_method(),
                           "virtual": ch.is_virtual_method(),
                           "conversion": ch.kind == K.CONVERSION_FUNCTION,
-                          "explicit": explicit(ch)})
+                          "explicit": explicit(ch), "refq": ref_qualified(ch)})
                 entry["methods"].append(f)
             elif ch.kind == K.DESTRUCTOR:
                 if ch.is_virtual_method():
