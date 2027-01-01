@@ -3162,7 +3162,7 @@ JAVA_PRIVATE_NESTED = re.compile(
 # contre-vérifiées. Sur le harnais blanchi.
 JAVA_SEMANTIC_PATTERNS = re.compile(
     r"\bnew\s+[\w.]+\s*(?:<[^;{}()]*>)?\s*\([^;{}]*\)\s*\{"
-    r"|\bcase\s+[A-Z][\w.]*\s*(?:<[^;{}()]*>)?\s*(?:[a-z_]\w*\s*)?(?:\(|->|:)")
+    r"|\bcase\s+(?:final\s+)?[A-Z][\w.]*\s*(?:<[^;{}()]*>)?\s*(?:\w+\s*)?(?:\(|->|:|\bwhen\b)")
 
 
 def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
@@ -3496,12 +3496,20 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
         is_sealed = src.split(".")[-1] in sealed
         permits = [c for c in emitted if any(p == src for p, _ in parent_links(c))] if is_sealed else []
         under_sealed = any(p.split(".")[-1] in sealed for p, _ in parent_links(src))
+        # Sous-classe ANONYME du bouchon dans le harnais (`new Source(5) { … }`) : il ne peut
+        # pas être `final` (le harnais compilait en vrai, pas au noteur).
+        open_stub = src in subclassed or re.search(
+            r"\bnew\s+(?:[\w.]+\.)?%s\s*(?:<[^;{}()]*>)?\s*\([^;{}]*\)\s*\{"
+            % re.escape(src.split(".")[-1]), blank_code(harness)) is not None
+        # Sous un parent scellé, tout bouchon ni scellé (avec permis) ni `final` est
+        # `non-sealed` — interface, classe abstraite ou ouverte — comme javac l'exige.
+        shape_sealed = is_sealed and bool(permits)
         shapes.append({
             "name": src, "kind": header["kind"], "abstract": header["abstract"],
-            "sealed": is_sealed and bool(permits), "permits": permits,
-            "non_sealed": under_sealed and not is_sealed and (
-                header["kind"] == "interface" or src in subclassed),
-            "final": src not in subclassed, "tparams": tparams, "tvars": tvars,
+            "sealed": shape_sealed, "permits": permits,
+            "non_sealed": under_sealed and not shape_sealed and (
+                header["kind"] == "interface" or header["abstract"] or open_stub),
+            "final": not open_stub, "tparams": tparams, "tvars": tvars,
             "extends": extends, "implements": implements, "ctors": apis[src][0],
             "methods": methods, "statics": statics, "defaults": defaults_of[src],
             "impl": (visible + extra) if abstract else None})
@@ -4338,7 +4346,7 @@ __CORPS__
             // l etudiant, et une ligne fabriquee est la matiere premiere d une forge.
             // BORNE (MooditRpc.borne) : une NumberFormatException d un bouchon cite la valeur
             // rendue par le code soumis, en entier.
-            System.err.println("[MOODIT] harnais: " + MooditRpc.borne(
+            MooditRpc.ERREUR.println("[MOODIT] harnais: " + MooditRpc.borne(
                     String.valueOf(t).replace((char) 10, ' ').replace((char) 13, ' ')));
         }
         if (ok) {
@@ -11061,11 +11069,20 @@ def cpp_inexact_relays(model, harness):
     Aussi : deux références vers un scalaire ou une chaîne dont une non const (le serveur en fait
     deux variables : `echange(x, x)` n'y est plus un alias), une référence CONST rendue (le
     noteur garde une copie figée), une référence non const en paramètre quand le harnais attrape
-    une exception (l'écriture faite avant le `throw` ne revient pas)."""
+    une exception (l'écriture faite avant le `throw` ne revient pas).
+
+    Aussi : un OBJET passé par valeur (classe soumise ou paramètre de template) : le bouchon le
+    copie (constructeur de copie relayé au serveur), puis le serveur le copie encore vers la vraie
+    fonction — deux copies au lieu d'une (aucune pour un temporaire). Une copie qui croise les
+    champs se compensait : un code faux réussissait."""
     catches = harness_catches(harness, "cpp")
 
     def inexact(entry):
         refs = [p[0] for p in entry.get("params", [])] + [entry.get("ret")]
+        if any(isinstance(r, list) and len(r) >= 2 and (r[0] == "tp" or (
+                r[0] == "t" and model.types.get(r[1], {}).get("kind") != "enum"))
+               for r in refs[:-1]):
+            return True
         scalar_refs = [r[0] for r in refs[:-1] if isinstance(r, list) and len(r) == 2
                        and isinstance(r[1], str) and r[0] in ("ref", "cref")]
         if len(scalar_refs) >= 2 and "ref" in scalar_refs:
@@ -11087,7 +11104,9 @@ def cpp_inexact_relays(model, harness):
     for t in model.types.values():
         if t["kind"] != "enum":
             entries += [(m["name"], m) for m in t["methods"]] + [(t["name"], c) for c in t["ctors"]]
-    return sorted({name for name, e in entries if inexact(e) and harness_mentions(harness, name)})
+    # Opérateur : le harnais ne le NOMME pas (`a == b`) — toujours compté.
+    return sorted({name for name, e in entries if inexact(e) and (
+        name.startswith("operator") or harness_mentions(harness, name))})
 
 
 def cpp_param_spell(model, r, tnames):

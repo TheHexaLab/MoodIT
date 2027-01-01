@@ -6229,7 +6229,7 @@ class PlatformInterruptionTest(unittest.TestCase):
                       % (supervisor.GRADER_RELAY_CAP - 1, supervisor.GRADER_RELAY_CAP - 1, cap), java)
         self.assertIn('return texte.substring(0, fin) + "%s";' % mark, java)
         self.assertIn('"appel refuse par le code soumis : " + borne(reponse)', java)
-        self.assertIn('System.err.println("[MOODIT] harnais: " + MooditRpc.borne(', java)
+        self.assertIn('MooditRpc.ERREUR.println("[MOODIT] harnais: " + MooditRpc.borne(', java)
         with open(supervisor.GO_RT, encoding="utf-8") as f:
             go = f.read()
         self.assertIn("if len(brut) > %s {" % cap, go)
@@ -7553,14 +7553,26 @@ class JavaOopProxyTest(unittest.TestCase):
                    "abstract sealed class Animal permits Chat {}\nfinal class Chat extends Animal {}\n")
         harness = ("Forme f = new Carre();\nint n = switch (f) { case Carre c -> c.cotes(); "
                    "case Rond r -> -1; };\nreturn n == 4;")
-        version = subprocess.run(["javac", "-version"], capture_output=True, text=True)
-        major = re.search(r"javac (\d+)", version.stdout + version.stderr)
+        version = (subprocess.run(["javac", "-version"], capture_output=True, text=True)
+                   if shutil.which("javac") else None)
+        major = version and re.search(r"javac (\d+)", version.stdout + version.stderr)
         # Motifs dans un `switch` : Java 21 (l'image java en a 25).
         cases = (("4", "PASS"), ("3", "FAIL")) if major and int(major.group(1)) >= 21 else ()
         for value, expected in cases:
             with self.subTest(value=value):
                 verdict, err = self._pair(student % value, harness)
                 self.assertEqual(expected, verdict, err)
+        # Classe abstraite permise sans sous-classe (`non-sealed`) ; sous-classe anonyme, dans le
+        # harnais, d'une classe sans sous-classe soumise (bouchon non `final`).
+        verdict, err = self._pair(
+            "public class Solution { public static void main(String[] a) {} }\n"
+            "sealed interface Forme permits Base {}\n"
+            "abstract non-sealed class Base implements Forme { public int k() { return 2; } }\n"
+            "class Source { private final int v; Source(int v) { this.v = v; }\n"
+            "    public int valeur() { return v; } }\n",
+            "Source s = new Source(5) { public int valeur() { return 7; } };\n"
+            "return s.valeur() == 7;")
+        self.assertEqual("PASS", verdict, err)
         verdict, err = self._pair(
             "public class Solution { static int k() { System.out.print(\"x\"); return 3; }\n"
             "    public static void main(String[] a) {} }\n",
@@ -7569,7 +7581,9 @@ class JavaOopProxyTest(unittest.TestCase):
         self.assertEqual("PASS", verdict, err)
         # Sous-classe anonyme d'un bouchon, motif de type : contre-vérifiés ; imbriquée privée lue.
         for harness in ("Source s = new Source(5) { public int valeur() { return 1; } };",
-                        "return switch (f) { case Marque m -> false; default -> true; };"):
+                        "return switch (f) { case Marque m -> false; default -> true; };",
+                        "return switch (o) { case Marque m when o != null -> false; default -> true; };",
+                        "return switch (o) { case final Marque M -> false; default -> true; };"):
             self.assertTrue(supervisor.JAVA_SEMANTIC_PATTERNS.search(supervisor.blank_code(harness)))
         self.assertFalse(supervisor.JAVA_SEMANTIC_PATTERNS.search("return new Carre(2).aire() == 4;"))
         self.assertEqual(["Noeud"], supervisor.JAVA_PRIVATE_NESTED.findall(
@@ -9199,6 +9213,23 @@ class CppRelayFormsTest(unittest.TestCase):
                     self.assertEqual(expected.get("ns_using", False), risks["ns_using"])
                     self.assertEqual(sorted(expected.get("nonpublic", [])), sorted(risks["nonpublic"]))
                     self.assertEqual(sorted(expected.get("dropped", [])), sorted(risks["dropped"]))
+            # Objet passé PAR VALEUR : deux copies au noteur (bouchon puis serveur) — une copie
+            # qui croise les champs se compensait. Relais inexact, réussites contre-vérifiées.
+            path = os.path.join(work, "v.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("struct P { int x, y; P(int a, int b) : x(a), y(b) {}\n"
+                        "  P(const P &o) : x(o.y), y(o.x) {} };\n"
+                        "int premier(P p) { return p.x; }\nint lire(const P &p) { return p.x; }\n"
+                        "bool operator==(P a, P b) { return a.x == b.x; }\n"
+                        "int main() { return 0; }\n")
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+            model = supervisor.CppModel(json.loads(inv.stdout))
+            self.assertEqual(["operator==", "premier"], supervisor.cpp_inexact_relays(
+                model, "P a(1, 2); return premier(a) == 1 && lire(a) == 1;"))
+            self.assertEqual(["operator=="], supervisor.cpp_inexact_relays(
+                model, "P a(1, 2); return a == a;"))
         finally:
             shutil.rmtree(work, ignore_errors=True)
         source = runner_source(supervisor.run_c_rpc)
