@@ -2818,11 +2818,11 @@ class ReservedNamesTest(unittest.TestCase):
 
     def test_c_probe_uses_the_grader_headers_and_catches_macros(self):
         probe = supervisor.c_probe_source(["fabs", "isnan"])
-        self.assertTrue(probe.startswith(supervisor.c_grader_header(False)))
+        self.assertTrue(probe.startswith(supervisor.c_grader_header(False, student=False)))
         self.assertNotIn("<exception>", probe)
         # En C++, l'en-tête que le NOTEUR ajoute (<exception>) est sondé lui aussi.
         cpp_probe = supervisor.c_probe_source(["offsetof"], cpp=True)
-        self.assertTrue(cpp_probe.startswith(supervisor.c_grader_header(True)))
+        self.assertTrue(cpp_probe.startswith(supervisor.c_grader_header(True, student=False)))
         self.assertIn("#include <exception>", cpp_probe)
         for header in ("<stdio.h>", "<stdlib.h>", "<string.h>"):
             self.assertIn("#include " + header, probe)
@@ -6238,6 +6238,22 @@ class PlatformInterruptionTest(unittest.TestCase):
             supervisor.STUDENT_STD_INCLUDES = "#include <ctime>\n"
             self.assertNotIn("<ctime>", supervisor.c_probe_source(["time"], True))
             self.assertNotIn("ctime", supervisor.c_harness_headers(True))
+            # Sonde `hidden` (noms que le harnais n'emploie pas, bouchons aussi au serveur) :
+            # AVEC les en-têtes soumis — `struct clock` contre clock() de <ctime>.
+            self.assertIn("<ctime>", supervisor.c_probe_source(["clock"], True, student=True))
+            self.assertIn("deadline=probe_deadline, student=True)", runner_source(supervisor.run_c_rpc))
+        finally:
+            supervisor.STUDENT_STD_INCLUDES = saved
+        # Macros de sélection de fonctionnalités reprises en tête du noteur (liste fermée).
+        self.assertEqual("#define _GNU_SOURCE\n#define _POSIX_C_SOURCE 200809L\n",
+                         supervisor.student_feature_macros(
+                             "#define _GNU_SOURCE\n# define _POSIX_C_SOURCE 200809L\n"
+                             "#define N 5\n// #define _XOPEN_SOURCE 700\n#define _GNU_SOURCE\n"))
+        saved = supervisor.STUDENT_STD_MACROS
+        try:
+            supervisor.STUDENT_STD_MACROS = "#define _GNU_SOURCE\n"
+            self.assertTrue(supervisor.c_grader_header(False).startswith("#define _GNU_SOURCE\n"))
+            self.assertNotIn("_GNU_SOURCE", supervisor.c_probe_source(["f"], False))
         finally:
             supervisor.STUDENT_STD_INCLUDES = saved
         saved = supervisor.STUDENT_STD_INCLUDES
@@ -6245,7 +6261,7 @@ class PlatformInterruptionTest(unittest.TestCase):
             supervisor.STUDENT_STD_INCLUDES = "#include <utility>\n"
             self.assertIn("#include <utility>", supervisor.c_grader_header(True))
         finally:
-            supervisor.STUDENT_STD_INCLUDES = saved
+            supervisor.STUDENT_STD_MACROS = saved
 
     def test_grader_relay_of_submitted_text_is_bounded(self):
         # Le runtime du noteur relaie sur grader.err du texte venu du code soumis (panique Go,
@@ -6402,7 +6418,8 @@ class PlatformInterruptionTest(unittest.TestCase):
                     supervisor.c_harness_headers(cpp))
         self.assertIn("<exception>", supervisor.c_grader_header(True))
         self.assertNotIn("<exception>", supervisor.c_grader_header(False))
-        self.assertIn('c_probe_source(subset, cpp=compiler != "gcc", classes=classes)',
+        self.assertIn('c_probe_source(subset, cpp=compiler != "gcc", classes=classes,\n'
+                      '                                                student=student)',
                       inspect.getsource(supervisor.c_reserved_names))
         self.assertIn("exception", supervisor.c_harness_headers(True))
         self.assertNotIn("exception", supervisor.c_harness_headers(False))
@@ -7612,6 +7629,24 @@ class JavaOopProxyTest(unittest.TestCase):
             {"sfields": ["N"]}, "switch (k) { case Solution.N: return true; } return false;"))
         self.assertEqual(["Couleur"], supervisor.java_harness_fields(
             {"enums": ["Couleur"]}, "return Couleur.ROUGE.ordinal() == 0;"))
+        # Seulement si le diagnostic de javac ne désigne QUE ce que le bouchon ne reproduit pas :
+        # un harnais vraiment faux qui nomme une énumération reste « ne compile pas ».
+        rep = {"enums": ["Couleur"], "fields": ["x"], "enum_constants": ["ROUGE"]}
+        err = "G.java:2: error: cannot find symbol\n  symbol:   method %s\n  location: %s\n"
+        self.assertTrue(supervisor.java_unrelayed_diagnostic(
+            rep, err % ("ordinal()", "variable ROUGE of type Couleur")))
+        self.assertTrue(supervisor.java_unrelayed_diagnostic(rep, err % ("values()", "class Couleur")))
+        self.assertTrue(supervisor.java_unrelayed_diagnostic(
+            rep, "G.java:2: error: cannot find symbol\n  symbol:   variable x\n  location: class P\n"))
+        self.assertTrue(supervisor.java_unrelayed_diagnostic(rep, "G.java:2: error: constant expression required\n"))
+        self.assertTrue(supervisor.java_unrelayed_diagnostic(
+            rep, "G.java:2: error: no suitable method found for of(Couleur)\n"))
+        self.assertFalse(supervisor.java_unrelayed_diagnostic(
+            rep, err % ("chaudee(Couleur)", "class Solution")))
+        self.assertFalse(supervisor.java_unrelayed_diagnostic(rep, "G.java:2: error: ';' expected\n"))
+        self.assertFalse(supervisor.java_unrelayed_diagnostic(
+            rep, err % ("values()", "class Couleur") + "G.java:3: error: ';' expected\n"))
+        self.assertFalse(supervisor.java_unrelayed_diagnostic(rep, ""))
         # Classé APRÈS l'échec de compilation du noteur seulement (`Math.PI` d'un harnais qui
         # compile n'est pas un champ soumis).
         source = runner_source(supervisor.run_java_rpc)

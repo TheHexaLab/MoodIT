@@ -3188,6 +3188,53 @@ def java_harness_fields(report, harness):
     return sorted(found)
 
 
+# Méthodes qu'une énumération hérite d'Enum (et ses statiques implicites) : sans bouchon.
+JAVA_ENUM_METHODS = frozenset(("ordinal", "name", "compareTo", "getDeclaringClass", "values",
+                               "valueOf", "describeConstable", "hashCode", "equals", "toString"))
+
+
+def java_unrelayed_diagnostic(report, javac_err):
+    """Le diagnostic de javac sur le NOTEUR ne désigne-t-il QUE ce que le bouchon ne reproduit
+    pas ? FONCTION PURE (testée). Chaque erreur doit être : un symbole introuvable qui est une
+    méthode héritée d'Enum sur une énumération soumise, ou une VARIABLE non relayée (champ,
+    constante d'énumération en `case`) ; `constant expression required` ; une fabrique
+    d'EnumSet refusée. Sinon — faute de frappe, type, syntaxe — c'est le harnais qui est faux :
+    « le harnais ne compile pas », que la sonde de publication doit voir."""
+    enums = set(report.get("enums", ()))
+    variables = set(report.get("fields", ())) | set(report.get("enum_constants", ()))
+    blocks, current = [], None
+    for line in (javac_err or "").splitlines():
+        m = re.match(r"^\S.*?:\d+: error: (.*)$", line)
+        if m:
+            current = [m.group(1)]
+            blocks.append(current)
+        elif current is not None:
+            current.append(line.strip())
+    if not blocks:
+        return False
+
+    def explained(block):
+        head, rest = block[0], " ".join(block[1:])
+        if head == "constant expression required":
+            return True
+        if re.match(r"no suitable method found for (?:of|noneOf|allOf|range|copyOf|complementOf)\(",
+                    head):
+            return any(re.search(r"\b%s\b" % re.escape(e), head) for e in enums)
+        if head != "cannot find symbol":
+            return False
+        sym = re.search(r"symbol:\s+(method|variable)\s+([\w$]+)", rest)
+        if not sym:
+            return False
+        if sym.group(1) == "variable":
+            return sym.group(2) in variables
+        where = re.search(r"location:\s+(?:class\s+([\w.$]+)|variable\s+\w+\s+of\s+type\s+([\w.$]+))",
+                          rest)
+        target = where and (where.group(1) or where.group(2))
+        return (sym.group(2) in JAVA_ENUM_METHODS and target is not None
+                and re.split(r"[.$]", target)[-1] in enums)
+    return all(explained(b) for b in blocks)
+
+
 def java_fields_message(names):
     """Message d'un harnais qui emploie un champ non relayé : à relire. PURE."""
     return ("Notation isolée impossible : le harnais emploie %s, que la notation isolée ne relaie "
@@ -5710,6 +5757,23 @@ def student_std_includes(source, lines=()):
     return "".join("#include <%s>\n" % n for n in names[:STUDENT_MAX_INCLUDES])
 
 
+# Macros de SÉLECTION de fonctionnalités que le code soumis définit avant ses en-têtes (`#define
+# _GNU_SOURCE`) : reprises EN TÊTE du noteur avec ses en-têtes — sans elles, `asprintf` ou
+# `strchrnul` du harnais n'étaient pas déclarées (gcc -std=gnu17 ne définit pas _GNU_SOURCE).
+# Liste fermée, valeur vide ou numérique.
+STUDENT_FEATURE_MACRO = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+(_GNU_SOURCE|_POSIX_C_SOURCE|_XOPEN_SOURCE|_DEFAULT_SOURCE"
+    r"|_BSD_SOURCE|_ISOC11_SOURCE|_LARGEFILE64_SOURCE)(?:[ \t]+(\d+L?))?[ \t]*$", re.M)
+STUDENT_STD_MACROS = ""
+
+
+def student_feature_macros(source):
+    """`#define` de sélection de fonctionnalités du code soumis (source blanchie, liste fermée),
+    à reprendre en tête du noteur. FONCTION PURE (testée)."""
+    found = dict.fromkeys(STUDENT_FEATURE_MACRO.findall(blank_code(source or "")))
+    return "".join("#define %s%s\n" % (n, (" " + v) if v else "") for n, v in found)
+
+
 def c_grader_header(cpp=False, student=True):
     """En-têtes propres au NOTEUR C/C++, avant C_RUNTIME. FONCTION PURE (testée). SEULE source
     des en-têtes du noteur ET de la sonde des noms réservés : en C++, le noteur inclut aussi
@@ -5720,8 +5784,8 @@ def c_grader_header(cpp=False, student=True):
     # `student=False` : en-têtes PROPRES au noteur seulement (sonde des noms réservés, message) —
     # un nom qu'un en-tête inclus par le code soumis déclare (`int time(int)` surchargé avec
     # <ctime>) a le même ensemble de surcharges au vrai programme : rien à refuser.
-    return (C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "")
-            + (STUDENT_STD_INCLUDES if student else ""))
+    return ((STUDENT_STD_MACROS if student else "") + C_GRADER_HEADER
+            + (CPP_GRADER_INCLUDES if cpp else "") + (STUDENT_STD_INCLUDES if student else ""))
 
 
 def c_harness_headers(cpp=False):
@@ -5733,7 +5797,7 @@ def c_harness_headers(cpp=False):
                    if l.startswith("#include <")})
 
 
-def c_probe_source(names, cpp=False, classes=()):
+def c_probe_source(names, cpp=False, classes=(), student=False):
     """Sonde des noms RESERVES du noteur C/C++. FONCTION PURE (testée).
 
     Reprend exactement les en-tetes que voit le harnais (c_grader_header, puis ceux de
@@ -5751,7 +5815,10 @@ def c_probe_source(names, cpp=False, classes=()):
     checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n" % (n, n)
                      + ("struct %s { int moodit_x; };\n" % n if n in classes else "")
                      for n in names)
-    return c_grader_header(cpp, student=False) + includes + checks
+    # `student` : avec les en-têtes que le code soumis inclut — pour les noms que le harnais
+    # N'emploie PAS (sonde `hidden` de run_c_rpc) : leurs bouchons vivent aussi dans le SERVEUR,
+    # compilé avec ces en-têtes (`struct clock` contre clock() de <iostream>).
+    return c_grader_header(cpp, student=student) + includes + checks
 
 
 # Identifiants RÉSERVÉS À L'IMPLÉMENTATION, règle de CHAQUE langage : en C (C17 7.1.3), tout
@@ -5806,7 +5873,8 @@ def implementation_reserved_message(names, cpp=False, classes=()):
             % (listed, "C++" if cpp else "C", rule))
 
 
-def c_reserved_names(names, compiler, std, case_dir, env, classes=(), deadline=None):
+def c_reserved_names(names, compiler, std, case_dir, env, classes=(), deadline=None,
+                     student=False):
     """Noms de `names` reserves a l'implementation, ou deja declares par les en-tetes du noteur
     (sonde -fsyntax-only, root). `deadline` : échéance (time.monotonic) PARTAGÉE par les sondes
     d'un même cas (run_c_rpc en fait deux en C++) ; par défaut, C_PROBE_BUDGET_S dès l'appel.
@@ -5840,7 +5908,8 @@ def c_reserved_names(names, compiler, std, case_dir, env, classes=(), deadline=N
         remaining = deadline - time.monotonic()
         code, expired = None, True
         if remaining > 0:
-            write_private(probe, c_probe_source(subset, cpp=compiler != "gcc", classes=classes))
+            write_private(probe, c_probe_source(subset, cpp=compiler != "gcc", classes=classes,
+                                                student=student))
             code, expired = run_proc([compiler, std, "-fno-builtin", "-fsyntax-only", probe],
                                      private, tool_env, remaining, probe_out, probe_err,
                                      preexec_compile)
@@ -9836,11 +9905,12 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         # un message qui le dit — jamais « le harnais ne compile pas », que la sonde de
         # publication prend pour un harnais cassé. Classé APRÈS l'échec seulement : `Math.PI`
         # ou `t.length` d'un harnais qui compile ne sont pas des champs soumis.
+        nc_err = read_capped(os.path.join(private, "nc.err"))
         fields = java_harness_fields(report, harness) if not expired else []
-        if fields:
+        if fields and java_unrelayed_diagnostic(report, nc_err):
             return None, java_fields_message(fields)
         return None, grader_build_failure(expired, code, "contre la signature du code soumis",
-                                          read_capped(os.path.join(private, "nc.err")))
+                                          nc_err)
 
     # 5. Le serveur de l'étudiant, compilé AVEC ses classes.
     with open(os.path.join(student_src, "MooditServer.java"), "w", encoding="utf-8") as f:
@@ -13097,8 +13167,9 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         if ident.startswith("solution."):
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
-    global STUDENT_STD_INCLUDES
+    global STUDENT_STD_INCLUDES, STUDENT_STD_MACROS
     STUDENT_STD_INCLUDES = ""
+    STUDENT_STD_MACROS = ""
     # 1. Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est
     #    la seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS —
     #    serveur généré, noteur — va à l'enseignant (needs_review).
@@ -13138,6 +13209,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     C_INVENTORIES[case_index] = inv
     STUDENT_STD_INCLUDES = student_std_includes(
         student_source, [n for n in (inv.get("include_lines") or ()) if isinstance(n, int)])
+    STUDENT_STD_MACROS = student_feature_macros(student_source)
     harness = harness_rpc_body(case_dir) or ""
     if cpp:
         model = CppModel(json.loads(json.dumps(inv)))
@@ -13218,7 +13290,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
                   if n not in harness_names and cpp_name_ok(n)]
         hidden = set(c_reserved_names(others, compiler, std, case_dir, env,
                                       {n for n in global_classes if n in others},
-                                      deadline=probe_deadline)) if others else set()
+                                      deadline=probe_deadline, student=True)) if others else set()
         if hidden:
             model = CppModel(cpp_without_top_level(inv, hidden))
     else:
