@@ -736,7 +736,7 @@ def discover(path, gcc_dir=None):
             while t.kind in (T.LVALUEREFERENCE, T.RVALUEREFERENCE):
                 t = t.get_pointee().get_canonical()
             sp = t.spelling
-            if re.fullmatch(r"(const )?moodit::Champ<.*>", sp) and t.get_num_template_arguments() == 1:
+            if re.fullmatch(r"(const )?moodit::(base::)?Champ<.*>", sp) and t.get_num_template_arguments() == 1:
                 t = t.get_template_argument_type(0).get_canonical()
             return t
 

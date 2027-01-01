@@ -7564,8 +7564,19 @@ class JavaOopProxyTest(unittest.TestCase):
         # chemin direct tranche) et jamais vers A.
         # run_java_rpc contre-vérifie la réussite quand le harnais nomme un nom rapporté.
         source = runner_source(supervisor.run_java_rpc)
-        self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) for n in '
-                      'report.get("partial", ())):\n        EXIT_STATE.verify_pass = True', source)
+        self.assertIn('if report.get("foreign") or harness_mentions(harness, "getClass") or any(\n'
+                      '            harness_mentions(harness, n) for n in report.get("partial", ())):\n'
+                      '        EXIT_STATE.verify_pass = True', source)
+        # Vraie surcharge plus précise écartée comme pont (`Forme` borne un `<T extends Forme>`
+        # ailleurs) : nom rapporté.
+        self._pair("public class Solution { static <T extends Forme> T g(T a) { return a; }\n"
+                   "    public static void main(String[] a) {} }\n"
+                   "class Figure {} class Forme extends Figure {} class Carre extends Forme {}\n"
+                   "class Boite<T> { public int poids(T t) { return 0; } }\n"
+                   "class Pesee extends Boite<Integer> { public int poids(Integer i) { return 0; }\n"
+                   "    public int poids(Figure f) { return 1; }\n    public int poids(Forme f) { return 99; } }\n",
+                   "return true;")
+        self.assertIn("poids", JAVA_PAIR_REPORT.get("partial", []))
         # Lignée étrangère TRANSITIVE (descendante, fabrique, interface, enum) : rapportée.
         for student in (
                 "public class Solution { static Compteur make() { return new Compteur(); }\n"
@@ -8454,6 +8465,20 @@ class GoTypesModelTest(unittest.TestCase):
         code, err, _ = self.pair_from_source(src, harness)
         self.assertEqual(0, code, err[-1500:])
         self.assertLess(time.monotonic() - start, 6.0)
+        # Avec un état GARDÉ (registre non vide) et la structure passée en argument à chaque
+        # appel : les arêtes sont relevées, sans table par appel (12 s avant, temps limite).
+        src = src.replace("func Rien() int { return 0 }",
+                          "type C struct{ S int }\nvar reg []*C\n"
+                          "func Nouveau() *C { c := &C{}; reg = append(reg, c); return c }\n"
+                          "func Tete(l *L) int { return l.V }")
+        harness = "\n".join([
+            "Nouveau()", "l := Construit(20000)",
+            "for i := 0; i < 2000; i++ { l.V = i; if Tete(l) != i { return false } }",
+            "return true"])
+        start = time.monotonic()
+        code, err, _ = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        self.assertLess(time.monotonic() - start, 8.0)
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
@@ -8633,7 +8658,7 @@ class CppFirstCleanReviewTest(unittest.TestCase):
 
     def test_string_fields_get_the_string_operations(self):
         runtime = supervisor.CPP_GRADER_RUNTIME
-        self.assertIn("template <> struct Champ<std::string> {", runtime)
+        self.assertIn("template <> struct base::Champ<std::string> {", runtime)
         for op in ("MOODIT_CMP(==)", "std::size_t size() const", "const char *c_str() const",
                    "friend std::string operator+(const Champ &a, const char *b)"):
             with self.subTest(op=op):
@@ -8992,6 +9017,25 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertEqual(["v", 8], parse(Bare, "'\\010'"))
         self.assertIsNone(parse(Bare, "'ab'"))
 
+    def test_plain_hierarchy_is_detected_through_ancestors(self):
+        """Dérivée sans virtuel dans sa lignée : contre-vérifiée (bouchons toujours polymorphes).
+        Une base polymorphe, même lointaine, ou une exception standard suffit."""
+        def ty(usr, bases, poly=False, std=None):
+            return {"usr": usr, "polymorphic": poly, "stdbase": std,
+                    "bases_all": [[["t", b], "public", False] for b in bases]}
+        class M:
+            pass
+        cases = (({"B": ty("B", []), "D": ty("D", ["B"])}, True),
+                 ({"B": ty("B", [], True), "D": ty("D", ["B"])}, False),
+                 ({"A": ty("A", [], True), "B": ty("B", ["A"]), "D": ty("D", ["B"])}, False),
+                 ({"E": ty("E", [], std="runtime_error"), "D": ty("D", ["E"])}, False),
+                 ({"P": ty("P", [])}, False))
+        for types, expected in cases:
+            m = M()
+            m.types = types
+            with self.subTest(types=sorted(types)):
+                self.assertEqual(expected, supervisor.cpp_plain_hierarchy(m))
+
     def test_name_both_in_and_out_of_an_anonymous_namespace_is_dropped(self):
         """`int f(int)` et `namespace { int f(double); }` : le serveur appelle `::f(…)` qualifié,
         qui n'entre pas dans l'anonyme quand `::f` existe — `f(3.0)` partait vers `f(int)` et un
@@ -9260,6 +9304,12 @@ class CppRelayFormsTest(unittest.TestCase):
              "int appel(const B &b) { return b.v; } struct H { int v = 7; int k(const B &b) const { return b.v; } };\n",
              "D d; B b; H h; return code(d) == 3 && deballe(d) == 4 && code(b) == 3 && appel(b) == 2"
              " && h.k(b) == 2;", 0),
+            # `reecrit(const B &, int)` soumis (récursion du noteur) ; `deballe(int)` appelé sur
+            # un champ : l'aide du runtime (ADL par Champ) ne bat plus le bouchon soumis.
+            ("adl_runtime_fields", "struct B { int v = 1; }; int lit(const B &b) { return b.v; }\n"
+             "void reecrit(const B &, int) {} int deballe(int x) { return x + 1; }\n"
+             "int par_ref(int x) { return x * 2; } struct P { int v = 3; };\n",
+             "B b; P p; return lit(b) == 1 && deballe(p.v) == 4 && par_ref(p.v) == 6;", 0),
         ]
         work = tempfile.mkdtemp()
         try:

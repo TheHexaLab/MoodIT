@@ -3261,6 +3261,13 @@ def java_api_model(javap, klass, harness, report=None):
         slots = java_bridge_slots(src, entries, by_binary, bridge_memo)
         apis[src] = (ctors, java_drop_bridges(instance, general,
                                               erased=True if slots is None else slots))
+        # Écartée comme pont à PARAMÈTRES différents : peut-être une vraie surcharge plus précise
+        # (`poids(Forme)` après `poids(Figure)`, Forme bornant un `<T extends Forme>` ailleurs) —
+        # javac liait alors le harnais à la surcharge gardée. Nom rapporté (contre-vérifié).
+        kept_sigs = {(m[1], tuple(m[2])) for m in apis[src][1]}
+        for m in instance:
+            if (m[1], tuple(m[2])) not in kept_sigs:
+                partial_names.add(m[1])
         own_statics[src] = dedupe_signatures(statics)
         privates[src] = hidden
 
@@ -9462,7 +9469,10 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # pu lier son appel à une autre surcharge du bouchon — réussite contre-vérifiée.
     # Une classe de l'API a un supertype hors code soumis (enum compris) : ses méthodes
     # manquent au bouchon, l'objet peut venir d'une fabrique — toute réussite contre-vérifiée.
-    if report.get("foreign") or any(harness_mentions(harness, n) for n in report.get("partial", ())):
+    # `getClass()` (final, non relayé) : la classe du BOUCHON, pas celle du code soumis (classe
+    # anonyme rendue sous le bouchon de son interface ou de sa mère).
+    if report.get("foreign") or harness_mentions(harness, "getClass") or any(
+            harness_mentions(harness, n) for n in report.get("partial", ())):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -9863,6 +9873,26 @@ CPP_OPERATORS = frozenset("""
 CPP_STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domain_error",
                       "range_error", "overflow_error", "underflow_error", "logic_error",
                       "runtime_error", "exception")
+
+
+def cpp_plain_hierarchy(model):
+    """Un type soumis dérive d'un autre sans qu'aucun de sa lignée soit polymorphe : le bouchon,
+    lui, l'est (cpp_stub_class). FONCTION PURE (testée)."""
+    for t in model.types.values():
+        if not t.get("bases_all"):
+            continue
+        seen, stack, poly = set(), [t], False
+        while stack and not poly and len(seen) <= MAX_ANCESTORS:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            poly = bool(cur.get("polymorphic") or cur.get("stdbase"))
+            stack.extend(model.types[b[0][1]] for b in cur.get("bases_all") or ()
+                         if b[0][1] in model.types)
+        if not poly:
+            return True
+    return False
 
 
 # Noms de surcharges non publiques lus dans l'inventaire (borne, cpp_api en rend autant).
@@ -10424,8 +10454,20 @@ struct Rien {};
 // types soumis) est associé aux appels internes : l'encodeur s'appelle `moodit_code` (aucun nom
 // soumis ne commence par `moodit`, cpp_name_ok) et `appel` est qualifié — un `code(const B &)`
 // soumis était choisi par le runtime pour encoder un B (récursion, plantage).
-namespace base { struct Objet; }
+namespace base {
+// Aussi les enveloppes d'argument et de champ : un appel du harnais `deballe(p.v)` n'associe
+// plus `moodit` par ADL (l'aide du runtime, exacte, battait le bouchon soumis).
+struct Objet;
+template <class T> struct Ref;
+template <class T> struct Tab;
+template <class U> struct Champ;
+template <class T> struct ChampStatique;
+}
 using base::Objet;
+using base::Ref;
+using base::Tab;
+using base::Champ;
+using base::ChampStatique;
 // Exception du code soumis d'un type que le noteur ne connaît pas (`throw 4.5;`, type local) :
 // attrapée par `catch (...)` seulement, comme dans le programme direct.
 struct Inconnue {};
@@ -10562,7 +10604,7 @@ template <class T> std::string moodit_code(const T &v) { return Code<std::decay_
 static std::string moodit_code(const char *v) { return Code<const char *>::de(v); }
 // Argument par RÉFÉRENCE vers un scalaire ou une chaîne (`int &a`) : la valeur part, la
 // nouvelle valeur revient (ligne wb) et est réécrite dans la variable du harnais.
-template <class T> struct Ref { T *p; };
+template <class T> struct base::Ref { T *p; };
 template <class T> std::string moodit_code(const Ref<T> &r) { return moodit_code(*r.p); }
 // Référence vers un PARAMÈTRE DE TEMPLATE (`T &x`) : un scalaire, un énuméré ou une chaîne part
 // en Ref (le serveur, qui substitue `T`, renvoie sa nouvelle valeur), un objet passe tel quel
@@ -10579,7 +10621,7 @@ template <class T> decltype(auto) par_ref(T &a) {
 // sinon (pointeur : `&q`, `v.data()`). Les éléments non const reviennent réécrits. Un seul
 // élément pour un tableau plus grand est inexact : les réussites sont contre-vérifiées
 // (run_c_rpc, ExitState.verify_pass), et un échec l'est toujours.
-template <class T> struct Tab {
+template <class T> struct base::Tab {
     T *p = nullptr; long n = 0;
     Tab(std::nullptr_t) {}
     template <class U, std::size_t N> requires std::is_convertible_v<U *, T *>
@@ -10648,6 +10690,9 @@ template <class T> void reecrit(const Tab<T> &t, int k) {
         }
     }
 }
+// Encodeur d'un champ, défini plus bas : déclaré ici, l'ADL ne le trouve plus (Champ est dans
+// `moodit::base`).
+template <class T> std::string moodit_code(const Champ<T> &c);
 template <class R, class... A>
 R appel(const std::string &op, const std::string &ty, int membre, int arite, long soi, const A &...a) {
     std::string corps = op + "|" + ty + "|" + std::to_string(membre) + "|" + std::to_string(arite)
@@ -10655,7 +10700,7 @@ R appel(const std::string &op, const std::string &ty, int membre, int arite, lon
     ((corps += "|" + moodit_code(a)), ...);
     const std::string rep = requete(corps);
     int k = 0;
-    (reecrit(a, k++), ...);
+    (::moodit::reecrit(a, k++), ...);
     (void) k;
     return Lit<R>::de(rep);
 }
@@ -10700,7 +10745,6 @@ struct DefautOpaque {};
 MOODIT_NOM(DefautOpaque, "?opaque")
 // Tableau (`const T &` lié à un littéral : T = char[2]) : idem, nommé sans aiguillage.
 template <class U, unsigned long N> struct Nom<U[N]> { static std::string de() { return "tab(" + Nom<std::remove_cv_t<U>>::de() + ")"; } };
-template <class U> struct Champ;
 // Champ d'un bouchon passé à une méthode template (`c.g(p.v)`, T = Champ<int>) : nommé par sa valeur.
 template <class U> struct Nom<Champ<U>> { static std::string de() { return Nom<U>::de(); } };
 // Les énumérations du code soumis ont leur spécialisation (cpp_enum_names), après les bouchons.
@@ -10713,7 +10757,7 @@ template <auto V> std::string nom_v() {
     else return std::to_string((long long) V);
 }
 // Champ public : lu et écrit sur le serveur à chaque accès.
-template <class T> struct Champ {
+template <class T> struct base::Champ {
     const Objet *proprio; std::string (*classe)(); int membre;
     T copie{}, vu{};  // operator T & : copie liée par le harnais, et sa dernière valeur connue
     Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
@@ -10753,7 +10797,7 @@ template <class T> struct Champ {
 // Champ CHAÎNE : les opérateurs de std::string sont des templates, que la conversion de Champ ne
 // déclenche pas (`o.nom == "Ada"`, `o.nom + "!"`, `o.nom.size()` ne compilaient pas). Mêmes
 // opérations, non templates, sur la valeur lue au serveur.
-template <> struct Champ<std::string> {
+template <> struct base::Champ<std::string> {
     const Objet *proprio; std::string (*classe)(); int membre;
     mutable std::string tampon;  // c_str() / data() : pointeur valide jusqu'à la lecture suivante
     std::string copie, vu;       // operator std::string & (cf. Champ<T>)
@@ -10832,7 +10876,7 @@ template <class T> decltype(auto) deballe(T &&a) {
         else { return static_cast<U &>(a); }
     }
 }
-template <class T> struct ChampStatique {
+template <class T> struct base::ChampStatique {
     std::string (*classe)(); int membre;
     operator T() const { return ::moodit::appel<T>("sget", classe(), membre, 0, 0); }
     ChampStatique &operator=(const T &v) { ::moodit::appel<void>("sset", classe(), membre, 1, 0, v); return *this; }
@@ -12636,10 +12680,15 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         # espace soumis (le `using ::f;` de bloc du noteur masque la directive), surcharge NON
         # publique (le vrai C++ la choisit puis refuse l'accès) — `f(p, 1)` liait une autre
         # surcharge et un code faux réussissait : réussites contre-vérifiées.
+        # Opérateur ou conversion non publics : le harnais ne les NOMME pas (`m == 3`). Hiérarchie
+        # NON polymorphe : les bouchons, eux, le sont toujours (base virtuelle ::moodit::Objet) —
+        # `delete` par la base, `typeid`, `dynamic_cast` passaient sans destructeur virtuel.
         risks = inv.get("lookup_risks") if isinstance(inv.get("lookup_risks"), dict) else {}
+        nonpublic = [n for n in itertools.islice(risks.get("nonpublic") or (), CPP_MAX_RISK_NAMES)
+                     if isinstance(n, str)]
         if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings
-                or any(isinstance(n, str) and harness_mentions(harness, n)
-                       for n in itertools.islice(risks.get("nonpublic") or (), CPP_MAX_RISK_NAMES))):
+                or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)
+                or cpp_plain_hierarchy(model)):
             EXIT_STATE.verify_pass = True
     else:
         model, methods = None, c_api_functions(inv)

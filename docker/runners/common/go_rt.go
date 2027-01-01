@@ -140,6 +140,10 @@ type info struct {
 	copieT any
 	feuille bool   // la région n'atteint aucun autre nœud
 	brut    bool   // la région est sans pointeur (plage d'octets)
+	// Enfants relevés par le parcours `aGen` de la réponse (enc.aretes[aDeb:aFin]) : un nœud
+	// n'est traité qu'une fois par vide, ses arêtes sont contiguës (sinon, la plage ne fait
+	// qu'en englober d'autres : des nœuds gardés en trop, jamais en moins).
+	aGen, aDeb, aFin int
 }
 
 var (
@@ -509,8 +513,8 @@ type enc struct {
 	// Nœuds GARDÉS par le code soumis (réponse du serveur) : arêtes parent → enfant relevées
 	// pendant vide (`pere` : nœud en cours), racines visitées par lesAutres. Leur fermeture est
 	// la liste renvoyée au noteur — sans troisième parcours, et sans l'état du harnais.
-	// Arêtes en paires à plat (parent, enfant), relevées seulement s'il y a des racines : sans
-	// état gardé, rien n'est relevé (une grande structure en argument ne coûte rien de plus).
+	// Enfants à plat (plage par parent, info.aDeb/aFin), relevés seulement s'il y a des
+	// racines : sans état gardé, rien n'est relevé ; avec, aucune table par appel.
 	aretes    []int
 	suivi     bool
 	pere      int
@@ -555,7 +559,13 @@ func (e *enc) visite(id int) {
 		if e.enRacines {
 			e.racines = append(e.racines, id)
 		} else if e.pere > 0 && len(e.racines) > 0 {
-			e.aretes = append(e.aretes, e.pere, id)
+			if p := noeud(e.pere); p != nil {
+				if p.aGen != e.gen {
+					p.aGen, p.aDeb = e.gen, len(e.aretes)
+				}
+				e.aretes = append(e.aretes, id)
+				p.aFin = len(e.aretes)
+			}
 		}
 	}
 	if n := noeud(id); n != nil && n.vu != e.gen {
@@ -2086,10 +2096,6 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	// arguments (`c.Solde = 50; Total()`). Ni tout l'historique des nœuds (quadratique), ni
 	// tout ce que la réponse a parcouru (une grande structure tenue et modifiée par le harnais
 	// repartait à chaque appel) : le coût d'un appel reste celui de l'état gardé.
-	enfants := map[int][]int{}
-	for i := 0; i+1 < len(e.aretes); i += 2 {
-		enfants[e.aretes[i]] = append(enfants[e.aretes[i]], e.aretes[i+1])
-	}
 	garde, dans := []int{}, map[int]bool{}
 	for _, id := range e.racines {
 		if !dans[id] {
@@ -2098,7 +2104,11 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 		}
 	}
 	for i := 0; i < len(garde); i++ {
-		for _, k := range enfants[garde[i]] {
+		n := noeud(garde[i])
+		if n == nil || n.aGen != e.gen {
+			continue
+		}
+		for _, k := range e.aretes[n.aDeb:n.aFin] {
 			if !dans[k] {
 				dans[k] = true
 				garde = append(garde, k)
