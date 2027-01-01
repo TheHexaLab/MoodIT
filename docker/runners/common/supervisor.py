@@ -3274,7 +3274,11 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
                 continue
             ret = (member["tparams"] + " " + member["ret"]) if member["tparams"] else member["ret"]
             (statics if static else instance).append((ret, member["name"], list(member["params"])))
-            if "default" in member["mods"]:
+            # Méthode PRIVÉE d'instance d'une interface : elle a un corps, comme une méthode par
+            # défaut — déclarée abstraite, les classes qui implémentent l'interface ne
+            # compilaient plus au noteur (« does not override abstract method »).
+            if "default" in member["mods"] or (header["kind"] == "interface" and not static
+                                               and "private" in member["mods"]):
                 defaults_of[src].add(key)
         # Pont à paramètres EFFACÉS : seulement pour redéfinir une méthode d'un ANCÊTRE dont un
         # paramètre est une variable de type (java_bridge_slots, par nom et arité). Sinon
@@ -9542,9 +9546,15 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # manquent au bouchon, l'objet peut venir d'une fabrique — toute réussite contre-vérifiée.
     # Sémantique que le bouchon ne reproduit pas (JAVA_SEMANTIC_TRIGGERS) : réflexion, fils,
     # `instanceof`.
-    if report.get("foreign") or any(harness_mentions(harness, n) for n in JAVA_SEMANTIC_TRIGGERS) or any(
-            harness_mentions(harness, n) for n in report.get("partial", ())) \
-            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)):
+    # Sur le harnais blanchi ET sur le texte brut : blank_code ne connaît pas les blocs de texte
+    # `"""` — un nombre impair de `"` dedans blanchissait tout ce qui suit et masquait tous les
+    # déclencheurs. Un mot trouvé dans une chaîne ne fait qu'ajouter une contre-vérification.
+    raw_words = set(re.findall(r"\w+", harness))
+    if report.get("foreign") or any(harness_mentions(harness, n) or n in raw_words
+                                    for n in JAVA_SEMANTIC_TRIGGERS) or any(
+            harness_mentions(harness, n) or n in raw_words for n in report.get("partial", ())) \
+            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)) \
+            or JAVA_SEMANTIC_PATTERNS.search(harness):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -10177,6 +10187,30 @@ class CppModel:
                 p = m["params"][0][0]
                 inner = p[1] if not isinstance(p, str) and p[0] in ("cref", "ref", "rref") else p
                 return not isinstance(inner, str) and inner[0] == "t" and inner[1] == usr
+
+            # Affectation soumise qui n'a PAS la forme du bouchon (`P &operator=(const P &)` /
+            # `(P &&)`, rend `*this`) : paramètre par valeur (copie-échange), retour par valeur
+            # ou `void` — `(a = b) = c` ou `a = b = c` se comportaient autrement au noteur.
+            # Marquée : réussites contre-vérifiées (cpp_odd_special_members).
+            def odd_assign(m, usr=t["usr"]):
+                p, r = m["params"][0][0], m.get("ret")
+                by_ref = not isinstance(p, str) and p[0] in ("cref", "rref")
+                returns_self = (not isinstance(r, str) and isinstance(r, list) and len(r) == 2
+                                and r[0] == "ref" and not isinstance(r[1], str)
+                                and r[1][0] == "t" and r[1][1] == usr)
+                return not (by_ref and returns_self)
+            # Idem : conversion NON const (le bouchon la déclare const — `operator int()` appelé
+            # sur un `const P` compilait au noteur) ; constructeur de copie `P(P &)` (le bouchon
+            # a `P(const P &)`).
+            t["odd_special"] = (any(own_assign(m) and odd_assign(m) for m in t["methods"])
+                                or any(m.get("conversion") and not m.get("const")
+                                       for m in t["methods"])
+                                or any(len(c["params"]) == 1 and not isinstance(
+                                    c["params"][0][0], str) and c["params"][0][0][0] == "ref"
+                                    and not isinstance(c["params"][0][0][1], str)
+                                    and c["params"][0][0][1][0] == "t"
+                                    and c["params"][0][0][1][1] == t["usr"]
+                                    for c in t["ctors"]))
             t["methods"] = [m for m in t["methods"] if not own_assign(m)]
             for k, m in enumerate(t["methods"]):
                 m["id"] = k
@@ -10290,9 +10324,7 @@ class CppModel:
         def settle(entries):
             dup = cpp_ambiguities(entries)
             for e in entries:
-                e["ar"] = [a for a in cpp_arities(e["params"])
-                           if (e["name"], tuple(e.get("ns", ())), e.get("static", False), a,
-                               repr([p[0] for p in e["params"][:a]])) not in dup]
+                e["ar"] = [a for a in cpp_arities(e["params"]) if cpp_overload_key(e, a) not in dup]
         settle(self.functions)
         for t in self.types.values():
             if t["kind"] != "enum":
@@ -10495,6 +10527,16 @@ def cpp_arities(params, ambiguous=()):
     return [a for a in out if (a, repr([p[0] for p in params[:a]])) not in ambiguous]
 
 
+def cpp_overload_key(e, a):
+    """Clé d'une surcharge appelable à l'arité `a`. La qualification `const` d'une méthode non
+    statique en fait partie : `int &operator[](int)` et `int operator[](int) const` (ou
+    `P &get()` / `const P &get() const`) ne sont PAS ambiguës — le vrai C++ choisit selon l'objet.
+    Fusionnées, la paire n'avait plus de bouchon du tout (« le harnais ne compile pas »)."""
+    return (e["name"], tuple(e.get("ns", ())), e.get("static", False),
+            bool(e.get("const")) and not e.get("static", False), a,
+            repr([p[0] for p in e["params"][:a]]))
+
+
 def cpp_ambiguities(entries):
     """(arité, préfixe des types) appelables par DEUX surcharges d'un même nom : l'appel serait
     ambigu (erreur de compilation du programme direct comme du serveur)."""
@@ -10506,8 +10548,7 @@ def cpp_ambiguities(entries):
             n -= 1
             cands.append(n)
         for a in cands:
-            key = (e["name"], tuple(e.get("ns", ())), e.get("static", False), a,
-                   repr([p[0] for p in e["params"][:a]]))
+            key = cpp_overload_key(e, a)
             if key in seen and seen[key] is not e:
                 dup.add(key)
             seen[key] = e
@@ -11083,6 +11124,12 @@ def cpp_inexact_relays(model, harness):
                 r[0] == "t" and model.types.get(r[1], {}).get("kind") != "enum"))
                for r in refs[:-1]):
             return True
+        # Pointeur vers un OBJET en paramètre : le serveur ne reçoit qu'un objet (`total(t, 3)`
+        # sur un tableau `P t[3]` lisait au-delà).
+        if any(isinstance(r, list) and len(r) == 2 and r[0] in ("ptr", "cptr")
+               and isinstance(r[1], list) and len(r[1]) >= 2 and r[1][0] == "t"
+               and model.types.get(r[1][1], {}).get("kind") != "enum" for r in refs[:-1]):
+            return True
         scalar_refs = [r[0] for r in refs[:-1] if isinstance(r, list) and len(r) == 2
                        and isinstance(r[1], str) and r[0] in ("ref", "cref")]
         if len(scalar_refs) >= 2 and "ref" in scalar_refs:
@@ -11373,7 +11420,7 @@ def cpp_class_body(model, t):
             ret = cpp_spell(model, m["ret"], tn)
             const = " const" if m["const"] else ""
             if m.get("conversion"):
-                lines.append("    %soperator %s() const;" % ("explicit " if m.get("explicit") else "", ret))
+                lines.append("    %soperator %s()%s;" % ("explicit " if m.get("explicit") else "", ret, const))
             elif m["static"]:
                 lines.append("    static %s %s(%s);" % (ret, m["name"], cpp_params_decl(model, m["params"], n, tn)))
             else:
@@ -11447,13 +11494,20 @@ def cpp_class_member_defs(model, t):
             soi = "0" if m["static"] else "moodit_h"
             op = "scall" if m["static"] else "call"
             if m.get("conversion"):
-                out.append(head + '%s::operator %s() const { return ::moodit::appel<%s>("call", moodit_nom(), %d, 0, moodit_h); }'
-                           % (me, ret, ret, m["id"]))
+                out.append(head + '%s::operator %s()%s { return ::moodit::appel<%s>("call", moodit_nom(), %d, 0, moodit_h); }'
+                           % (me, ret, const, ret, m["id"]))
                 continue
             out.append(head + '%s %s::%s(%s)%s { return ::moodit::appel<%s>("%s", moodit_nom(), %d, %d, %s%s); }'
                        % (ret, me, m["name"], cpp_params_decl(model, m["params"], n, tn), const, ret, op, m["id"],
                           n, soi, cpp_args_list(model, m["params"], n, tn)))
     return out
+
+
+def cpp_server_self(m):
+    """Objet par lequel le serveur appelle une méthode : un pointeur CONST pour une méthode const
+    — d'une paire const / non const, le vrai C++ prend la const sur un objet const ; sans ce
+    pointeur, le serveur appelait la non-const et une version const fausse réussissait. PURE."""
+    return "static_cast<const moodit_K *>(moodit_s)" if m.get("const") else "moodit_s"
 
 
 def cpp_relay_template_head(tparams, model=None):
@@ -12180,8 +12234,9 @@ class CppServer:
                             else:
                                 self_lines = ["moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k,
                                               'if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }']
-                                blk = self.call_block(ps, n, "moodit_s->template " + mm["name"]
-                                                      + spelled + "(%s)", ret, self_lines)
+                                blk = self.call_block(ps, n, cpp_server_self(mm) + "->template "
+                                                      + mm["name"] + spelled + "(%s)", ret,
+                                                      self_lines)
                                 op = "call"
                         except ValueError:
                             continue
@@ -12201,7 +12256,7 @@ class CppServer:
                         self_lines = ["moodit_K *moodit_s = moodit_vers_%s(moodit_soi);" % k,
                                       'if (!moodit_s) { moodit_err(moodit_id, "poignee"); return 1; }']
                         name = ("operator " + self.cpp(ret)) if mm.get("conversion") else mm["name"]
-                        fmt = ("moodit_s->" + name + "(%s)")
+                        fmt = (cpp_server_self(mm) + "->" + name + "(%s)")
                         blk = self.call_block(ps, n, fmt, ret, self_lines)
                         op = "call"
                 except ValueError:
@@ -12797,6 +12852,9 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
             return None, ("Aucune fonction ni classe exploitable dans le code soumis (types "
                           "acceptés : scalaires, std::string, const char *, classes, templates "
                           "et enums du code soumis).")
+        derived = cpp_harness_derived(model, harness)
+        if derived:
+            return None, cpp_harness_derived_message(derived)
         global_functions = [f["name"] for f in model.functions if not f["ns"]]
         global_classes = [t["name"] for t in model.types.values() if not t["ns"] and not t["outer"]]
         # Relais INEXACT qu'emploie le harnais (pointeur vers un scalaire passé ou rendu,
@@ -12820,6 +12878,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
                 or any(n.startswith("operator") or harness_mentions(harness, n)
                        for n in sorted(model.qual_pairs))
                 or cpp_plain_hierarchy(model)
+                or any(t.get("odd_special") for t in model.types.values())
                 or any(harness_mentions(harness, n) for n in CPP_SEMANTIC_TRIGGERS)
                 or re.search(r"\bstd\s*::\s*(is|has)_\w+", harness)):
             EXIT_STATE.verify_pass = True
@@ -12881,6 +12940,29 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     insts, finsts = cpp_instantiations(model, found)
     return c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source,
                       harness, None, model=model, insts=insts, finsts=finsts)
+
+
+def cpp_harness_derived(model, harness):
+    """Classes soumises que le HARNAIS dérive (`struct D : B { int f() const override … }`).
+    FONCTION PURE (testée). Les redéfinitions de `D` vivent dans le noteur : le code soumis, dans
+    l'autre processus, ne peut pas les appeler — et les relais du bouchon ne sont pas virtuels
+    (`override` ne compilait pas : « le harnais ne compile pas », pris à la publication pour un
+    harnais cassé)."""
+    names = {t["name"] for t in model.types.values() if t["kind"] != "enum"}
+    text = blank_code(harness)
+    found = set()
+    for m in re.finditer(r"\b(?:struct|class)\s+\w+\s*(?:final\s*)?:(?!:)([^{;]*)\{", text):
+        found |= {n for n in re.findall(r"\b\w+\b", m.group(1)) if n in names}
+    return sorted(found)
+
+
+def cpp_harness_derived_message(names):
+    """Message d'un harnais qui dérive une classe soumise : à relire (jamais « harnais cassé »,
+    jamais un 0). PURE."""
+    return ("Notation isolée impossible : le harnais dérive la ou les classes soumises %s. Les "
+            "redéfinitions d'une classe du harnais ne peuvent pas être appelées par le code "
+            "soumis, qui s'exécute dans un autre processus ; la réponse est à relire."
+            % ", ".join("`%s`" % n for n in names))
 
 
 def c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source, harness,

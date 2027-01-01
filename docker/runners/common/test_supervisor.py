@@ -7579,6 +7579,15 @@ class JavaOopProxyTest(unittest.TestCase):
             "java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();\n"
             "System.setOut(new java.io.PrintStream(b));\nreturn Solution.k() == 3;")
         self.assertEqual("PASS", verdict, err)
+        # Méthode privée d'instance d'une interface : les classes et records qui l'implémentent
+        # compilent au noteur.
+        verdict, err = self._pair(
+            "public class Solution { public static void main(String[] a) {} }\n"
+            "interface Salut { default String salue(String n) { return deco(n); }\n"
+            "    private String deco(String n) { return \"<\" + n + \">\"; } }\n"
+            "class S implements Salut {}\nrecord R(int v) implements Salut {}\n",
+            "return new S().salue(\"x\").equals(\"<x>\") && new R(1).salue(\"y\").equals(\"<y>\");")
+        self.assertEqual("PASS", verdict, err)
         # Sous-classe anonyme d'un bouchon, motif de type : contre-vérifiés ; imbriquée privée lue.
         for harness in ("Source s = new Source(5) { public int valeur() { return 1; } };",
                         "return switch (f) { case Marque m -> false; default -> true; };",
@@ -7613,10 +7622,11 @@ class JavaOopProxyTest(unittest.TestCase):
         # chemin direct tranche) et jamais vers A.
         # run_java_rpc contre-vérifie la réussite quand le harnais nomme un nom rapporté.
         source = runner_source(supervisor.run_java_rpc)
-        self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) for n in '
-                      'JAVA_SEMANTIC_TRIGGERS) or any(\n'
-                      '            harness_mentions(harness, n) for n in report.get("partial", ())) \\\n'
-                      '            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)):\n'
+        self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) or n in raw_words\n'
+                      '                                    for n in JAVA_SEMANTIC_TRIGGERS) or any(\n'
+                      '            harness_mentions(harness, n) or n in raw_words for n in report.get("partial", ())) \\\n'
+                      '            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)) \\\n'
+                      '            or JAVA_SEMANTIC_PATTERNS.search(harness):\n'
                       '        EXIT_STATE.verify_pass = True', source)
         # Les harnais qui sondent la classe réelle ou la concurrence déclenchent bien.
         for harness in ("return Point.class.getDeclaredFields().length == 1;",
@@ -9177,7 +9187,7 @@ class CppRelayFormsTest(unittest.TestCase):
         self.assertNotIn("template <> double Rect::", grader)
         server = supervisor.cpp_server_source(model, "", insts, finsts)
         self.assertIn('moodit_egal(moodit_op, "call<4294967295>")', server)
-        self.assertIn("moodit_s->template fois<4294967295>(", server)
+        self.assertIn("static_cast<const moodit_K *>(moodit_s)->template fois<4294967295>(", server)
         self.assertIn("moodit_K::template id<double>(", server)
 
     @unittest.skipUnless(shutil.which("g++") and subprocess.run(
@@ -9230,6 +9240,43 @@ class CppRelayFormsTest(unittest.TestCase):
                 model, "P a(1, 2); return premier(a) == 1 && lire(a) == 1;"))
             self.assertEqual(["operator=="], supervisor.cpp_inexact_relays(
                 model, "P a(1, 2); return a == a;"))
+            # Membres spéciaux dont le bouchon n'a pas la forme (affectation par valeur ou
+            # `void`, conversion non const, `P(P &)`) : marqués ; paire const / non const à
+            # retours différents : deux bouchons, appel const par un pointeur const ; classe
+            # soumise dérivée par le harnais : rapportée.
+            specials = (("struct P { int x; P &operator=(P o) { x = o.x; return *this; } };", True),
+                        ("struct P { int x; void operator=(const P &o) { x = o.x; } };", True),
+                        ("struct P { int x; operator int() { return x; } };", True),
+                        ("struct P { int x; P() : x(0) {} P(P &o) : x(o.x) {} };", True),
+                        ("struct P { int x; P &operator=(const P &o) { x = o.x; return *this; }\n"
+                         "  operator int() const { return x; } };", False))
+            for k, (src, odd) in enumerate(specials):
+                with self.subTest(special=src[:50]):
+                    path = os.path.join(work, "s%d.cpp" % k)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(src + "\nint main() { return 0; }\n")
+                    inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path,
+                                          "cpp"], capture_output=True, text=True, timeout=120)
+                    self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+                    model = supervisor.CppModel(json.loads(inv.stdout))
+                    self.assertEqual(odd, any(t.get("odd_special") for t in model.types.values()))
+            path = os.path.join(work, "c.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("struct V { int t[2] = {0, 0}; int &operator[](int i) { return t[i]; }\n"
+                        "  int operator[](int i) const { return t[i]; } };\n"
+                        "struct B { virtual ~B() {} virtual int f() const { return 1; } };\n"
+                        "int main() { return 0; }\n")
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            model = supervisor.CppModel(json.loads(inv.stdout))
+            pair = [m for t in model.types.values() for m in t["methods"] if m["name"] == "operator[]"]
+            self.assertEqual([[1], [1]], [m["ar"] for m in pair])
+            server = supervisor.cpp_server_source(model, "", (), ())
+            self.assertIn("static_cast<const moodit_K *>(moodit_s)->operator[](", server)
+            self.assertEqual(["B"], supervisor.cpp_harness_derived(
+                model, "struct D : public B { int f() const override { return 2; } }; return true;"))
+            self.assertEqual([], supervisor.cpp_harness_derived(
+                model, "struct W { int k; }; B b; return b.f() == 1; // struct X : B {"))
         finally:
             shutil.rmtree(work, ignore_errors=True)
         source = runner_source(supervisor.run_c_rpc)
