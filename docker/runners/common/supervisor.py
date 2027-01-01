@@ -54,6 +54,7 @@ Le protocole côté Java vit dans execution-service/…/sandbox/ ; garder les de
 
 import bisect
 import collections
+import itertools
 import errno
 import functools
 import hashlib
@@ -3189,10 +3190,11 @@ def java_api_model(javap, klass, harness, report=None):
         ctors, instance, statics, hidden = [], [], [], set()
         erased_keys[src] = {}
         generic_keys[src] = set()
-        # Supertype hors code soumis (`extends ArrayList<Integer>`) : ses méthodes manquent au
-        # bouchon, javac liait l'appel à une surcharge soumise moins précise ou à une statique
-        # aplatie — classe rapportée partielle, lignée de la principale sans aplatissement.
-        if any(java_type_base(c) not in ("java.lang.Object", "java.lang.Enum", "java.lang.Record")
+        # Supertype hors code soumis (`extends ArrayList<Integer>`, enum : `Enum.compareTo`) :
+        # ses méthodes manquent au bouchon, javac liait l'appel à une surcharge soumise moins
+        # précise ou à une statique aplatie. Lignée rendue TRANSITIVE plus bas (descendantes,
+        # interfaces) : réussites contre-vérifiées (report["foreign"]), pas d'aplatissement.
+        if any(java_type_base(c) not in ("java.lang.Object", "java.lang.Record")
                and java_type_base(c) not in JAVA_KEPT_INTERFACES
                and java_type_base(c) not in by_binary
                for c in ([header["extends"]] if header["extends"] else []) + list(header["implements"])):
@@ -3488,6 +3490,16 @@ def java_api_model(javap, klass, harness, report=None):
     # reste appelable par le bouchon de sa classe (`A.k`).
     # Noms NON relayés compris (`Solution.k(CharSequence)` écartée : `A.k(String)` aplatie
     # était choisie par javac), de la principale et de ses ancêtres.
+    # Lignée étrangère TRANSITIVE : toute classe dont un ancêtre soumis (classe ou interface)
+    # sort du code soumis — `Pile extends Compteur extends ArrayList`, objet d'une fabrique.
+    foreign_lineage = set(foreign_super)
+    grew = True
+    while grew:
+        grew = False
+        for src in entries:
+            if src not in foreign_lineage and any(p in foreign_lineage for p, _ in parent_links(src)):
+                foreign_lineage.add(src)
+                grew = True
     lineage = set()
     if klass in entries:
         stack = [klass]
@@ -3504,7 +3516,7 @@ def java_api_model(javap, klass, harness, report=None):
             list(main_statics) + [m for src in emitted for m in own_statics[src]])):
         e = java_erased_signature(m)
         if e in seen_erased or (m not in main_statics and (
-                m[1] in main_names or lineage & foreign_super)):
+                m[1] in main_names or lineage & foreign_lineage)):
             continue
         seen_erased.add(e)
         flat.append(m)
@@ -3516,6 +3528,7 @@ def java_api_model(javap, klass, harness, report=None):
     stubbed = [headers[src]["binary"] for src in emitted]
     if report is not None:
         report["partial"] = sorted(partial_names)
+        report["foreign"] = bool(foreign_lineage)
     return method_list, shapes, stubbed, main_statics
 
 
@@ -9447,7 +9460,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
         EXIT_STATE.verify_pass = True
     # Le harnais nomme une méthode ou une classe dont une surcharge n'est PAS relayée : javac a
     # pu lier son appel à une autre surcharge du bouchon — réussite contre-vérifiée.
-    if any(harness_mentions(harness, n) for n in report.get("partial", ())):
+    # Une classe de l'API a un supertype hors code soumis (enum compris) : ses méthodes
+    # manquent au bouchon, l'objet peut venir d'une fabrique — toute réussite contre-vérifiée.
+    if report.get("foreign") or any(harness_mentions(harness, n) for n in report.get("partial", ())):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -9848,6 +9863,10 @@ CPP_OPERATORS = frozenset("""
 CPP_STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domain_error",
                       "range_error", "overflow_error", "underflow_error", "logic_error",
                       "runtime_error", "exception")
+
+
+# Noms de surcharges non publiques lus dans l'inventaire (borne, cpp_api en rend autant).
+CPP_MAX_RISK_NAMES = 256
 
 
 def cpp_name_ok(name):
@@ -10399,7 +10418,14 @@ def cpp_object_ref(r):
 CPP_GRADER_RUNTIME = r'''
 namespace moodit {
 struct Rien {};
-struct Objet;
+// Base des bouchons dans un espace SANS fonction : `moodit` n'est pas associé par ADL aux types
+// soumis — `code(d)` (D dérivé de B, `int code(const B &)`) trouvait l'encodeur du runtime, exact,
+// et le noteur ne compilait pas pour une réponse juste. À l'inverse, l'espace GLOBAL (celui des
+// types soumis) est associé aux appels internes : l'encodeur s'appelle `moodit_code` (aucun nom
+// soumis ne commence par `moodit`, cpp_name_ok) et `appel` est qualifié — un `code(const B &)`
+// soumis était choisi par le runtime pour encoder un B (récursion, plantage).
+namespace base { struct Objet; }
+using base::Objet;
 // Exception du code soumis d'un type que le noteur ne connaît pas (`throw 4.5;`, type local) :
 // attrapée par `catch (...)` seulement, comme dans le programme direct.
 struct Inconnue {};
@@ -10498,7 +10524,7 @@ static std::string requete(const std::string &corps) {
     fprintf(stderr, "[MOODIT] appel refuse par le code soumis\n");
     exit(3);
 }
-struct Objet {
+struct base::Objet {
     long moodit_h = 0;
     bool moodit_proprio = true;
     Objet() {}
@@ -10532,12 +10558,12 @@ template <class T> struct Code {
         else { return std::to_string(static_cast<const Objet &>(v).moodit_h); }
     }
 };
-template <class T> std::string code(const T &v) { return Code<std::decay_t<T>>::de(v); }
-static std::string code(const char *v) { return Code<const char *>::de(v); }
+template <class T> std::string moodit_code(const T &v) { return Code<std::decay_t<T>>::de(v); }
+static std::string moodit_code(const char *v) { return Code<const char *>::de(v); }
 // Argument par RÉFÉRENCE vers un scalaire ou une chaîne (`int &a`) : la valeur part, la
 // nouvelle valeur revient (ligne wb) et est réécrite dans la variable du harnais.
 template <class T> struct Ref { T *p; };
-template <class T> std::string code(const Ref<T> &r) { return code(*r.p); }
+template <class T> std::string moodit_code(const Ref<T> &r) { return moodit_code(*r.p); }
 // Référence vers un PARAMÈTRE DE TEMPLATE (`T &x`) : un scalaire, un énuméré ou une chaîne part
 // en Ref (le serveur, qui substitue `T`, renvoie sa nouvelle valeur), un objet passe tel quel
 // (poignée). Un champ de bouchon n'arrive pas ici : moodit::deballe l'a lié à sa copie.
@@ -10562,10 +10588,10 @@ template <class T> struct Tab {
     Tab(P q) : p(q), n(q ? 1 : 0) {}
     operator T *() const { return p; }
 };
-template <class T> std::string code(const Tab<T> &t) {
+template <class T> std::string moodit_code(const Tab<T> &t) {
     if (!t.p) { return "N"; }
     std::string s = "V" + std::to_string(t.n);
-    for (long i = 0; i < t.n; i++) { s += "," + code(t.p[i]); }
+    for (long i = 0; i < t.n; i++) { s += "," + moodit_code(t.p[i]); }
     return s;
 }
 template <class T> T *pour(long h, const std::string &dyn);
@@ -10626,7 +10652,7 @@ template <class R, class... A>
 R appel(const std::string &op, const std::string &ty, int membre, int arite, long soi, const A &...a) {
     std::string corps = op + "|" + ty + "|" + std::to_string(membre) + "|" + std::to_string(arite)
         + "|" + std::to_string(soi);
-    ((corps += "|" + code(a)), ...);
+    ((corps += "|" + moodit_code(a)), ...);
     const std::string rep = requete(corps);
     int k = 0;
     (reecrit(a, k++), ...);
@@ -10693,7 +10719,7 @@ template <class T> struct Champ {
     Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
     Champ(const Champ &) = delete;
     ~Champ() { attente().erase(this); }
-    T lire() const { return appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
+    T lire() const { return ::moodit::appel<T>("get", classe(), membre, 0, proprio->moodit_h); }
     operator T() const { return lire(); }
     // Champ d'un objet CONST passé à un `T &` (T = const int) : une lvalue const, lue au serveur.
     mutable T lu{};
@@ -10709,10 +10735,10 @@ template <class T> struct Champ {
         Champ *c = (Champ *) p;
         if (memcmp(&c->copie, &c->vu, sizeof(T)) != 0) {
             c->vu = c->copie;
-            appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
+            ::moodit::appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
         }
     }
-    Champ &operator=(const T &v) { appel<void>("set", classe(), membre, 1, proprio->moodit_h, v); return *this; }
+    Champ &operator=(const T &v) { ::moodit::appel<void>("set", classe(), membre, 1, proprio->moodit_h, v); return *this; }
     Champ &operator=(const Champ &o) { return *this = o.lire(); }
     template <class U> Champ &operator+=(const U &v) { return *this = lire() + v; }
     template <class U> Champ &operator-=(const U &v) { return *this = lire() - v; }
@@ -10734,7 +10760,7 @@ template <> struct Champ<std::string> {
     Champ(const Objet *o, std::string (*c)(), int m) : proprio(o), classe(c), membre(m) {}
     Champ(const Champ &) = delete;
     ~Champ() { attente().erase(this); }
-    std::string v() const { return appel<std::string>("get", classe(), membre, 0, proprio->moodit_h); }
+    std::string v() const { return ::moodit::appel<std::string>("get", classe(), membre, 0, proprio->moodit_h); }
     operator std::string() const { return v(); }
     mutable std::string lu;
     const std::string &lie() const { lu = v(); return lu; }
@@ -10747,10 +10773,10 @@ template <> struct Champ<std::string> {
         Champ *c = (Champ *) p;
         if (c->copie != c->vu) {
             c->vu = c->copie;
-            appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
+            ::moodit::appel<void>("set", c->classe(), c->membre, 1, c->proprio->moodit_h, c->copie);
         }
     }
-    Champ &operator=(const std::string &x) { appel<void>("set", classe(), membre, 1, proprio->moodit_h, x); return *this; }
+    Champ &operator=(const std::string &x) { ::moodit::appel<void>("set", classe(), membre, 1, proprio->moodit_h, x); return *this; }
     Champ &operator=(const char *x) { return *this = std::string(x); }
     Champ &operator=(char c) { return *this = std::string(1, c); }
     Champ &operator=(const Champ &o) { return *this = o.v(); }
@@ -10787,7 +10813,7 @@ template <> struct Champ<std::string> {
     friend std::string operator+(char a, const Champ &b) { return a + b.v(); }
     template <class O> friend O &operator<<(O &o, const Champ &c) { return o << c.v(); }
 };
-template <class T> std::string code(const Champ<T> &c) { return code((T) c); }
+template <class T> std::string moodit_code(const Champ<T> &c) { return moodit_code((T) c); }
 // Champ de bouchon passé à un relais TEMPLATE (`plus_grand(p.x, p.y)`, `c.g(p.v)`, `inc(p.v)`) :
 // `T` déduit à Champ<int> ne compilait pas (copie supprimée pour `T x`, Lit<Champ> pour un
 // retour `T`), et l'écriture d'un `T &` se perdait. Les relais templates excluent Champ de leur
@@ -10808,11 +10834,11 @@ template <class T> decltype(auto) deballe(T &&a) {
 }
 template <class T> struct ChampStatique {
     std::string (*classe)(); int membre;
-    operator T() const { return appel<T>("sget", classe(), membre, 0, 0); }
-    ChampStatique &operator=(const T &v) { appel<void>("sset", classe(), membre, 1, 0, v); return *this; }
+    operator T() const { return ::moodit::appel<T>("sget", classe(), membre, 0, 0); }
+    ChampStatique &operator=(const T &v) { ::moodit::appel<void>("sset", classe(), membre, 1, 0, v); return *this; }
 };
 template <class T> T &sous_objet(const Objet *o, std::string (*c)(), int m) {
-    T *t = appel<T *>("sub", c(), m, 0, o->moodit_h);
+    T *t = ::moodit::appel<T *>("sub", c(), m, 0, o->moodit_h);
     t->moodit_proprio = false;  // sous-objet : détruit avec son englobant, jamais seul
     return *t;
 }
@@ -11156,7 +11182,7 @@ def cpp_class_body(model, t):
                 lines.append(('    %s%s(%s) : ::moodit::Objet(::moodit::nouveau("%s|" + moodit_nom() + "|%d|%d|0"%s))%s {}')
                              % ("explicit " if c.get("explicit") and n == 1 else "", t["name"], cpp_params_decl(model, c["params"], n, tn),
                                 "agg" if c.get("aggregate") else "new", k, n,
-                                "".join(' + "|" + ::moodit::code(a%d)' % i for i in range(n)), base_inits_new))
+                                "".join(' + "|" + ::moodit::moodit_code(a%d)' % i for i in range(n)), base_inits_new))
     # Méthodes : relais non virtuels ; le serveur appelle virtuellement. Une méthode TEMPLATE
     # (classe non template seulement, cf. entry_ok) est un relais template : ses arguments de
     # type partent avec l'opération (`call<int>`), le serveur l'instancie pour ceux que le
@@ -12604,6 +12630,16 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         # Relais INEXACT qu'emploie le harnais (pointeur vers un scalaire passé ou rendu,
         # référence vers un scalaire rendue) : ses réussites sont contre-vérifiées.
         if cpp_inexact_relays(model, harness):
+            EXIT_STATE.verify_pass = True
+        # Recherche de nom que les bouchons ne reproduisent pas : fonction AMIE (trouvée par ADL
+        # au vrai C++, absente du noteur), `using` dans un espace nommé, `using namespace` d'un
+        # espace soumis (le `using ::f;` de bloc du noteur masque la directive), surcharge NON
+        # publique (le vrai C++ la choisit puis refuse l'accès) — `f(p, 1)` liait une autre
+        # surcharge et un code faux réussissait : réussites contre-vérifiées.
+        risks = inv.get("lookup_risks") if isinstance(inv.get("lookup_risks"), dict) else {}
+        if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings
+                or any(isinstance(n, str) and harness_mentions(harness, n)
+                       for n in itertools.islice(risks.get("nonpublic") or (), CPP_MAX_RISK_NAMES))):
             EXIT_STATE.verify_pass = True
     else:
         model, methods = None, c_api_functions(inv)

@@ -112,6 +112,10 @@ class Inv:
         self.top_names = []
         self.top_types = []
         self.inline_ns = []
+        # Formes de recherche de nom que les bouchons ne reproduisent pas (run_c_rpc
+        # contre-vérifie alors les réussites) : amie, `using` dans un espace, surcharge non
+        # publique (noms).
+        self.risks = {"friend": False, "ns_using": False, "nonpublic": []}
         # Portée LEXICALE de la déclaration en cours (espaces de noms, puis classes englobantes) :
         # clang écrit un type dépendant sans qualificatif (`Boite<T>` dans `namespace a`), relu
         # de la portée la plus proche à la plus lointaine (ref_dependent), comme en C++.
@@ -431,8 +435,12 @@ class Inv:
                             "ctor": ch.spelling == c.spelling})
             elif ch.kind == K.CXX_FINAL_ATTR:
                 entry["final"] = True
+            elif ch.kind == K.FRIEND_DECL:
+                self.risks["friend"] = True
             elif ch.kind in (K.CONSTRUCTOR,):
                 entry["has_user_ctor"] = True
+                if not pub:
+                    self.risks["nonpublic"].append(c.spelling)
                 if pub and not ch.is_deleted_method():
                     ps = self.params(ch, tps)
                     if ps is not None:
@@ -448,6 +456,7 @@ class Inv:
                 if ch.is_pure_virtual_method():
                     entry["abstract"] = True
                 if not pub:
+                    self.risks["nonpublic"].append(ch.spelling)
                     continue
                 if ch.kind == K.CXX_METHOD and ch.is_deleted_method():
                     entry["deleted"].append(ch.spelling)
@@ -523,6 +532,8 @@ class Inv:
                     self.functions.append(f)
             elif ch.kind == K.LINKAGE_SPEC:
                 self.scope(ch, ns, depth + 1, anon)
+            elif ch.kind in (K.USING_DIRECTIVE, K.USING_DECLARATION) and ns:
+                self.risks["ns_using"] = True
             elif ch.kind in (K.USING_DIRECTIVE, K.USING_DECLARATION) and not ns:
                 # `using namespace outils;` / `using outils::carre;` du code soumis au niveau du
                 # fichier : le harnais du programme direct en profite, le noteur aussi.
@@ -588,7 +599,9 @@ def inventory(path, cpp=True, gcc_dir=None):
     return {"errors": errors[:20], "types": inv.types, "functions": inv.functions,
             "usings": inv.usings, "std_exceptions": std_exceptions(tu) if cpp else [],
             "top_names": list(dict.fromkeys(inv.top_names)),
-            "top_types": list(dict.fromkeys(inv.top_types)), "inline_ns": inv.inline_ns[:64]}
+            "top_types": list(dict.fromkeys(inv.top_types)), "inline_ns": inv.inline_ns[:64],
+            "lookup_risks": {"friend": inv.risks["friend"], "ns_using": inv.risks["ns_using"],
+                             "nonpublic": list(dict.fromkeys(inv.risks["nonpublic"]))[:256]}}
 
 
 def discover(path, gcc_dir=None):

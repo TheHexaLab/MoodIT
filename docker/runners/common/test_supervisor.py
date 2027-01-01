@@ -7564,8 +7564,25 @@ class JavaOopProxyTest(unittest.TestCase):
         # chemin direct tranche) et jamais vers A.
         # run_java_rpc contre-vérifie la réussite quand le harnais nomme un nom rapporté.
         source = runner_source(supervisor.run_java_rpc)
-        self.assertIn('if any(harness_mentions(harness, n) for n in report.get("partial", ())):\n'
-                      '        EXIT_STATE.verify_pass = True', source)
+        self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) for n in '
+                      'report.get("partial", ())):\n        EXIT_STATE.verify_pass = True', source)
+        # Lignée étrangère TRANSITIVE (descendante, fabrique, interface, enum) : rapportée.
+        for student in (
+                "public class Solution { static Compteur make() { return new Compteur(); }\n"
+                "    public static void main(String[] a) {} }\n"
+                "class Compteur extends java.util.ArrayList<Integer> { public int get(long i) { return 5; } }\n"
+                "class Pile extends Compteur { }\n",
+                "public class Solution { public static void main(String[] a) {} }\n"
+                "interface Src extends java.util.function.IntUnaryOperator {}\n"
+                "class Impl implements Src { public int applyAsInt(int x) { return x + 1; } }\n",
+                "public class Solution { static Couleur r() { return Couleur.R; }\n"
+                "    public static void main(String[] a) {} }\nenum Couleur { R, B }\n"):
+            with self.subTest(student=student[:70]):
+                self._pair(student, "return true;")
+                self.assertTrue(JAVA_PAIR_REPORT.get("foreign"))
+        self._pair("public class Solution { static int k() { return 3; }\n"
+                   "    public static void main(String[] a) {} }\n", "return Solution.k() == 3;")
+        self.assertFalse(JAVA_PAIR_REPORT.get("foreign"))
         # Membre PRIVÉ (relayé public par le bouchon, invisible au vrai Java) et supertype du JDK
         # (ses méthodes manquent au bouchon) : rapportés ; pas d'aplatissement d'une statique
         # étrangère dans une lignée à supertype du JDK.
@@ -8421,6 +8438,22 @@ class GoTypesModelTest(unittest.TestCase):
         code, err, _ = self.pair_from_source(src, harness)
         self.assertEqual(0, code, err[-1500:])
         self.assertLess(time.monotonic() - start, 8.0)
+        # Grande structure TENUE par le harnais, modifiée entre des appels sans argument : le
+        # code soumis n'en garde rien, elle ne repart pas à chaque appel (9,9 s avant, 0,5 s).
+        src = "\n".join([
+            "package main", "",
+            "type L struct{ V int; S *L }",
+            "func Construit(n int) *L { var t *L; for i := 0; i < n; i++ { t = &L{V: i, S: t} }; return t }",
+            "func Rien() int { return 0 }",
+            "func main() {}", ""])
+        harness = "\n".join([
+            "l := Construit(20000)",
+            "for i := 0; i < 3000; i++ { l.V = i; if Rien() != 0 { return false } }",
+            "return true"])
+        start = time.monotonic()
+        code, err, _ = self.pair_from_source(src, harness)
+        self.assertEqual(0, code, err[-1500:])
+        self.assertLess(time.monotonic() - start, 6.0)
 
     @unittest.skipUnless(shutil.which("go") and os.path.exists(supervisor.GO_API),
                          "chaîne Go de l'image go absente : couple Go non exécuté")
@@ -9044,6 +9077,41 @@ class CppRelayFormsTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("g++") and subprocess.run(
         [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
         "g++ ou libclang absent (image C seulement) : couple C++ non exécuté")
+    def test_lookup_forms_the_stubs_do_not_reproduce_are_reported(self):
+        """Amie (ADL), `using` dans un espace nommé, surcharge non publique : l'inventaire les
+        rapporte (lookup_risks) et run_c_rpc contre-vérifie alors les réussites — `f(p, 1)` liait
+        une autre surcharge au noteur et un code faux réussissait."""
+        work = tempfile.mkdtemp()
+        try:
+            cases = (
+                ("struct P { int v = 1; friend int f(const P &p, int k) { return 0; } };\n"
+                 "int f(const P &p, double k) { return p.v + 1; }\n", {"friend": True}),
+                ("namespace b { int g(int) { return 0; } }\n"
+                 "namespace a { int g(double) { return 2; } using b::g; }\n", {"ns_using": True}),
+                ("struct C { int k(double) { return 1; } C(double) {} private: int k(int) { return 0; }"
+                 " C(int) {} };\n", {"nonpublic": ["k", "C"]}),
+                ("int f(int x) { return x; }\n", {}))
+            for k, (src, expected) in enumerate(cases):
+                with self.subTest(src=src[:40]):
+                    path = os.path.join(work, "r%d.cpp" % k)
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(src + "int main() { return 0; }\n")
+                    inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path,
+                                          "cpp"], capture_output=True, text=True, timeout=120)
+                    self.assertEqual(0, inv.returncode, inv.stderr[-800:])
+                    risks = json.loads(inv.stdout)["lookup_risks"]
+                    self.assertEqual(expected.get("friend", False), risks["friend"])
+                    self.assertEqual(expected.get("ns_using", False), risks["ns_using"])
+                    self.assertEqual(sorted(expected.get("nonpublic", [])), sorted(risks["nonpublic"]))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        source = runner_source(supervisor.run_c_rpc)
+        self.assertIn('if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings',
+                      source)
+
+    @unittest.skipUnless(shutil.which("g++") and subprocess.run(
+        [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
+        "g++ ou libclang absent (image C seulement) : couple C++ non exécuté")
     def test_real_pairs_scopes_values_and_member_templates(self):
         """Bout en bout (inventaire, découverte, noteur, serveur) : `::N` et `::Boite` masqués
         par un homonyme d'espace de noms (argument, tête, défaut), classe imbriquée contre
@@ -9183,6 +9251,15 @@ class CppRelayFormsTest(unittest.TestCase):
              " T v{}; T get() const { return v + 1; } }; struct P { int k = 4; }; } }\n"
              "template <class T> int get(const T &p) { return p.k; }\n",
              "a::B<int> b; a::P p; return b.get() == 1 && get(p) == 4;", 0),
+            # Conversion vers la base : `moodit` n'est plus associé par ADL (base des bouchons
+            # dans `moodit::base`), `moodit::code<D>` ne bat plus `code(const B &)`.
+            # Et l'inverse : `code(const B &)` / `appel(const B &)` soumis ne sont plus choisis
+            # par le runtime pour encoder un B (récursion, plantage).
+            ("adl_runtime_names", "struct B { int v = 2; virtual ~B() {} }; struct D : B {};\n"
+             "int code(const B &b) { return 3; } int deballe(const B &) { return 4; }\n"
+             "int appel(const B &b) { return b.v; } struct H { int v = 7; int k(const B &b) const { return b.v; } };\n",
+             "D d; B b; H h; return code(d) == 3 && deballe(d) == 4 && code(b) == 3 && appel(b) == 2"
+             " && h.k(b) == 2;", 0),
         ]
         work = tempfile.mkdtemp()
         try:

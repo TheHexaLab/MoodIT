@@ -506,6 +506,16 @@ type enc struct {
 	// Relevé seulement (serveur, avant l'appel) : tous les nœuds parcourus, aucun écrit, aucun
 	// instantané touché.
 	releve bool
+	// Nœuds GARDÉS par le code soumis (réponse du serveur) : arêtes parent → enfant relevées
+	// pendant vide (`pere` : nœud en cours), racines visitées par lesAutres. Leur fermeture est
+	// la liste renvoyée au noteur — sans troisième parcours, et sans l'état du harnais.
+	// Arêtes en paires à plat (parent, enfant), relevées seulement s'il y a des racines : sans
+	// état gardé, rien n'est relevé (une grande structure en argument ne coûte rien de plus).
+	aretes    []int
+	suivi     bool
+	pere      int
+	racines   []int
+	enRacines bool
 }
 
 func nouvelEnc() *enc {
@@ -541,6 +551,13 @@ func (e *enc) nouveau(v reflect.Value) int {
 }
 
 func (e *enc) visite(id int) {
+	if e.suivi {
+		if e.enRacines {
+			e.racines = append(e.racines, id)
+		} else if e.pere > 0 && len(e.racines) > 0 {
+			e.aretes = append(e.aretes, e.pere, id)
+		}
+	}
 	if n := noeud(id); n != nil && n.vu != e.gen {
 		n.vu = e.gen
 		e.file = append(e.file, id)
@@ -1093,8 +1110,10 @@ func (e *enc) plage(cur, avant []byte) {
 // nœud nouveau pour l'autre côté y est toujours nommé avant son contenu, et une région avant
 // tout pointeur intérieur qui la vise.
 func (e *enc) vide() {
+	defer func() { e.pere = 0 }()
 	for i := 0; i < len(e.file) && e.err == ""; i++ {
 		id := e.file[i]
+		e.pere = id
 		n := noeuds[id]
 		if n.carte {
 			e.carte(id, n)
@@ -2040,6 +2059,7 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 		res = ent.f.Call(args)
 	}
 	e := nouvelEnc()
+	e.suivi = true
 	e.lesVars()
 	for _, a := range args {
 		e.valeur(a)
@@ -2047,7 +2067,9 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	for _, r := range res {
 		e.valeur(r)
 	}
+	e.enRacines = true
 	e.lesAutres()
+	e.enRacines = false
 	// Nœuds de la requête que les racines n'atteignent plus : leurs changements reviennent aussi.
 	for _, id := range d.touches {
 		e.visite(id)
@@ -2059,13 +2081,32 @@ func traite(op, cleHex, corps string) (etat, rep string) {
 	if e.err != "" {
 		return refus(e.err)
 	}
-	// Nœuds que cette réponse a PARCOURUS — l'état que le code soumis garde (variables non
-	// synchronisées, `autres`, lesAutres) plus ceux de l'appel : le noteur les renvoie à l'appel
-	// suivant s'il les a changés, même hors des arguments (`c.Solde = 50; Total()`). Une liste
-	// déjà calculée (pas un troisième parcours) et non tout l'historique des nœuds : le coût
-	// d'un appel reste celui de l'état gardé et de l'appel précédent.
+	// Nœuds que le code soumis GARDE (fermeture des racines de lesAutres par les arêtes de ce
+	// parcours) : le noteur les renvoie à l'appel suivant s'il les a changés, même hors des
+	// arguments (`c.Solde = 50; Total()`). Ni tout l'historique des nœuds (quadratique), ni
+	// tout ce que la réponse a parcouru (une grande structure tenue et modifiée par le harnais
+	// repartait à chaque appel) : le coût d'un appel reste celui de l'état gardé.
+	enfants := map[int][]int{}
+	for i := 0; i+1 < len(e.aretes); i += 2 {
+		enfants[e.aretes[i]] = append(enfants[e.aretes[i]], e.aretes[i+1])
+	}
+	garde, dans := []int{}, map[int]bool{}
+	for _, id := range e.racines {
+		if !dans[id] {
+			dans[id] = true
+			garde = append(garde, id)
+		}
+	}
+	for i := 0; i < len(garde); i++ {
+		for _, k := range enfants[garde[i]] {
+			if !dans[k] {
+				dans[k] = true
+				garde = append(garde, k)
+			}
+		}
+	}
 	var ids strings.Builder
-	for i, id := range e.file {
+	for i, id := range garde {
 		if i > 0 {
 			ids.WriteByte(',')
 		}
