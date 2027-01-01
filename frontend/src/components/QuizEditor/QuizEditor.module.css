@@ -345,6 +345,13 @@
 }
 .addLinkButton:hover { background: var(--brand-teal-surface); }
 .addLinkButton:active { transform: scale(0.96); }
+/* Inactif mais focalisable (aria-disabled, cf. ReviewAttemptsBody) : il doit en avoir l'air. */
+.addLinkButton[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+.addLinkButton[aria-disabled="true"]:hover { background: none; }
+.addLinkButton[aria-disabled="true"]:active { transform: none; }
 
 /* ── Listes (quiz / questions / réponses / items / harnais) ── */
 .panelBody .list {
@@ -452,6 +459,9 @@
 @media (hover: hover) and (pointer: fine) {
     .listRow { cursor: grab; }
     .listRow:active { cursor: grabbing; }
+    /* Rangée FIXE (tentatives à revoir) : rien à saisir. */
+    .listRowStatic,
+    .listRowStatic:active { cursor: default; }
 }
 
 /* Poignée de réordonnancement (souris + tactile) : `touch-action: none` empêche le
@@ -482,6 +492,36 @@
     white-space: nowrap;
 }
 .rowActions { display: flex; align-items: center; gap: 0.25rem; flex: 0 0 auto; }
+
+/* Tentatives à revoir (#116) : diagnostic repliable et notation manuelle sous la ligne. */
+.reviewItem { display: flex; flex-direction: column; gap: 0.5rem; }
+.reviewReason { font-size: 0.75rem; color: var(--text-muted); }
+.reviewReason summary { cursor: pointer; }
+.reviewReason pre,
+.manualCode {
+    margin: 0.375rem 0 0;
+    padding: 0.5rem 0.625rem;
+    border-radius: 0.5rem;
+    background: var(--bg-vote-pill);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.75rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 16rem;
+    overflow: auto;
+}
+.manualGrade {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    border: 1.5px dashed var(--border);
+    border-radius: 0.625rem;
+    padding: 0.75rem;
+}
+.manualQuestion { display: flex; flex-direction: column; gap: 0.375rem; border: none; margin: 0; padding: 0; min-width: 0; }
+.manualCase { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; color: var(--text); }
+.manualActions { display: flex; justify-content: flex-end; gap: 0.5rem; }
 
 /* Mobile : actions masquées par défaut, révélées au tap sur la ligne ; et la
    méta de la section Questions (points) passe sous le label. */
@@ -622,6 +662,16 @@
 .badgePoints { background: var(--bg-vote-pill); color: var(--text-muted); }
 .badgePublished { background: var(--brand-teal-surface); color: var(--brand-teal); }
 .badgeDraft { background: var(--bg-vote-pill); color: var(--text-muted); }
+/* Tentatives « à revoir » (#116) : pastille CLIQUABLE, ton d'alerte. Jetons de pastille
+   « danger » (contraste AA dans les deux thèmes), pas ceux d'ombre ou de texte d'erreur. */
+.badgeReview {
+    background: var(--badge-danger-bg);
+    color: var(--badge-danger-fg);
+    border: none;
+    cursor: pointer;
+    font-family: inherit;
+}
+.badgeReview:hover { text-decoration: underline; }
 
 /* Bouton « + Ajouter … » en pointillé. */
 .addButton {
@@ -823,12 +873,28 @@
 }
 
 /* ── Barre d'actions (dans le pied fixe `.panelFooter`) ── */
+/* Empile un éventuel bouton d'ajout (harnais) AU-DESSUS de la barre d'actions, le tout
+   dans le pied fixe → le bouton reste visible hors du corps défilant. */
+.footerStack {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
 .footer {
     display: flex;
     align-items: center;
     gap: 0.625rem;
 }
 .footerSpacer { flex: 1 1 auto; }
+/* Corps du formulaire de quiz : enveloppe sans boîte (la mise en page reste celle des enfants),
+   qui porte `inert` pendant l'enregistrement. */
+.formBody { display: contents; }
+.footerStatus {
+    font-size: 0.8125rem;
+    color: var(--text-muted);
+}
+.footerStatus:not(:empty) { margin-bottom: 0.625rem; }
+/* Pas de `display: none` à vide : une région masquée n'est pas annoncée à son remplissage. */
 .ghostButton, .primaryButton {
     display: inline-flex;
     align-items: center;

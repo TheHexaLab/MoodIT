@@ -34,6 +34,14 @@ public class Quiz {
     @Column(name = "allow_retry", nullable = false)
     private Boolean allowRetry;
 
+    /**
+     * Relecture par l'enseignant d'une question Code qui n'a pas pu être corrigée (#116) : vrai,
+     * la tentative est gardée « à revoir » ; faux (quiz formatif), la question vaut 0.
+     */
+    @Builder.Default
+    @Column(name = "manual_review", nullable = false)
+    private Boolean manualReview = Boolean.TRUE;
+
     /** Ordre d'affichage dans la section Quiz du cours (cf. db/migration, Quiz.position). */
     @Column(nullable = false)
     private Integer position;

@@ -15,6 +15,10 @@ export interface QuizFormLabels {
   daily: string;
   /** Interrupteur « autoriser les nouvelles tentatives ». */
   allowRetry: string;
+  /** Interrupteur « relecture manuelle » (décoché : quiz formatif). */
+  manualReview: string;
+  /** Explication de l'interrupteur « relecture manuelle ». */
+  manualReviewHint: string;
   /** Titre de la section des questions. */
   questionsSection: string;
   /** Formatte un total de points (badge + méta de section). */
@@ -33,6 +37,8 @@ export interface QuizFormLabels {
   create: string;
   /** Bouton enregistrer en édition. */
   save: string;
+  /** État pendant l'enregistrement d'un quiz publié (vérification des harnais, #116). */
+  checkingHarnesses: string;
 }
 
 /** Textes par défaut (FR) du formulaire de quiz. */
@@ -42,6 +48,9 @@ export const defaultQuizFormLabels: QuizFormLabels = {
   published: 'Publié',
   daily: 'Quiz du jour',
   allowRetry: 'Autoriser les reprises',
+  manualReview: 'Relecture manuelle',
+  manualReviewHint:
+    "Si le code d'un étudiant ne peut pas être corrigé automatiquement, la tentative vous est envoyée pour relecture. Désactivé (quiz formatif) : la question vaut 0. Un harnais qui ne compile pas contre le code de départ empêche la publication ; vérifiez aussi qu'il teste juste avec « Tester ».",
   questionsSection: 'Questions',
   points: (value) => `${formatScore(value)} pts`,
   addQuestion: 'Ajouter',
@@ -51,4 +60,6 @@ export const defaultQuizFormLabels: QuizFormLabels = {
   cancel: 'Annuler',
   create: 'Créer',
   save: 'Enregistrer',
+  checkingHarnesses:
+    'Vérification des harnais contre le code de départ… Cela peut prendre quelques minutes : ne quittez pas cette page.',
 };

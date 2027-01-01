@@ -3,6 +3,7 @@ import type { QuizFormLabels } from './quizFormLabels';
 import type { QuestionFormLabels } from './questionFormLabels';
 import type { HarnessLabels } from './harnessLabels';
 import type { QuestionTestLabels } from './questionTestLabels';
+import type { ReviewAttemptsLabels } from './reviewAttemptsLabels';
 
 /**
  * Libellés de l'ORCHESTRATEUR de l'éditeur de quiz (coquille `EditorShell` : titres /
@@ -18,14 +19,30 @@ export interface QuizEditorLabels {
   editQuestionTitle: string;
   harnessTitle: string;
   testTitle: string;
+  /** Titre de la vue « Tentatives à revoir » d'un quiz (#116). */
+  reviewTitle: string;
   /** Sous-titre « Question N » d'une vue question/harnais/tester. */
   questionSubtitle: (index: number) => string;
 
   // ── Messages d'erreur (toasts dans le formulaire) ──
   loadError: string;
   saveError: string;
+  /** Enregistrement refusé : quiz trop volumineux (413 du gateway). */
+  saveTooLarge: string;
+  /** Publication refusée : les harnais n'ont pas pu être vérifiés (503 de core, #116). */
+  saveCheckUnavailable: string;
+  /** 503 « en cours » : la vérification des harnais continue côté serveur (#116). */
+  saveCheckRunning: string;
+  /** 503 « busy » : un autre enregistrement du même compte attend déjà une vérification. */
+  saveCheckBusy: string;
   deleteError: string;
   reorderError: string;
+  /** Chargement des tentatives à revoir impossible (#116). */
+  reviewLoadError: string;
+  /** Relance d'une correction refusée ou impossible (#116). */
+  regradeError: string;
+  /** Notation manuelle refusée ou impossible (#116). */
+  manualGradeError: string;
 
   // ── Confirmations de suppression ──
   deleteQuizTitle: string;
@@ -52,12 +69,26 @@ export const defaultQuizEditorLabels: QuizEditorLabels = {
   editQuestionTitle: 'Modifier la question',
   harnessTitle: 'Harnais de test',
   testTitle: 'Tester la question',
+  reviewTitle: 'Tentatives à revoir',
   questionSubtitle: (index) => `Question ${index}`.trim(),
 
   loadError: 'Chargement du quiz impossible.',
   saveError: "L'enregistrement a échoué. Réessayez.",
+  saveTooLarge:
+    "Ce quiz est trop volumineux pour être enregistré : réduisez ses harnais ou ses codes de départ.",
+  saveCheckUnavailable:
+    "Les harnais n'ont pas pu être vérifiés pour l'instant : réessayez dans un moment, ou enregistrez le quiz sans le publier.",
+  saveCheckRunning:
+    "La vérification des harnais prend plus de temps que prévu ; elle continue. Réessayez d'enregistrer dans quelques minutes : ce qui est déjà vérifié est conservé.",
+  saveCheckBusy:
+    "Un autre enregistrement de votre compte attend déjà la vérification de ses harnais : réessayez quand il sera terminé.",
   deleteError: 'La suppression a échoué.',
   reorderError: "Le réordonnancement a échoué. Vous n'avez peut-être pas les droits.",
+  reviewLoadError: 'Chargement des tentatives à revoir impossible.',
+  regradeError:
+    "La relance a échoué : la tentative n'est peut-être plus à revoir, ou une correction est déjà en cours.",
+  manualGradeError:
+    "La note n'a pas été enregistrée : la tentative n'est peut-être plus à revoir.",
 
   deleteQuizTitle: 'Supprimer le quiz ?',
   deleteQuizBody:
@@ -84,4 +115,5 @@ export interface QuizEditorLabelsBundle {
   question?: Partial<QuestionFormLabels>;
   harness?: Partial<HarnessLabels>;
   test?: Partial<QuestionTestLabels>;
+  review?: Partial<ReviewAttemptsLabels>;
 }

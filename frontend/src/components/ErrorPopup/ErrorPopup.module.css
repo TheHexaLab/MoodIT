@@ -39,6 +39,15 @@ div.error-popup > div > div:first-child > p {
     font-weight: 400;
     line-height: 1.25rem;
     color: var(--text-muted);
+    /* Un message peut porter un diagnostic de compilateur sur plusieurs lignes (publication
+       refusée d'un quiz, #116) : lignes gardées, défilement au-delà d'une demi-hauteur
+       d'écran (le bouton Fermer reste visible), texte copiable. */
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 50vh;
+    overflow-y: auto;
+    user-select: text;
+    align-self: stretch;
 }
 
 /* Pied : boutons. */

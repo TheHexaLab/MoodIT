@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -128,6 +129,27 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
     }
 
     @Test
+    @DisplayName("Vue éditeur : compteur des tentatives à revoir par quiz ; vue étudiant : absent")
+    void listQuizzes_reviewCount() {
+        Quiz withReview = quiz(2, course);
+        withReview.setPosition(0);
+        Quiz without = quiz(3, course);
+        without.setPosition(1);
+        course.getQuizzes().addAll(List.of(withReview, without));
+        when(courseRepository.findById(1)).thenReturn(Optional.of(course));
+        when(attemptRepository.countByStatusPerQuiz(1, QuizService.REVIEW))
+                .thenReturn(List.<Object[]>of(new Object[] {2, 3L}));
+
+        assertThat(service.listQuizzes(1, false)).extracting(QuizDTO::getReviewAttemptCount)
+                .containsExactly(3, 0);
+        assertThat(service.listQuizzes(1, true)).extracting(QuizDTO::getReviewAttemptCount)
+                .containsOnlyNulls();
+        // Vue étudiant : la requête n'est pas faite.
+        org.mockito.Mockito.verify(attemptRepository, org.mockito.Mockito.times(1))
+                .countByStatusPerQuiz(1, QuizService.REVIEW);
+    }
+
+    @Test
     @DisplayName("Cours sans collection de quiz (null) → liste vide")
     void listQuizzes_collectionNull_vide() {
         course.setQuizzes(null);
@@ -142,6 +164,7 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         Question code = question(20, CODE, 5.0, 1);
         code.setLanguage(language(2, "python"));
         code.setStartCode("def f():");
+        code.setExecTimeoutMs(5_000);
         testCase(code, 30, "cas", 2);
         Question match = question(21, MATCHING, 2.0, 0);
         drag(match, 40, "Java", 1, "Objet");
@@ -196,6 +219,8 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         assertThat(match.getDragItems()).extracting(DragItemDTO::getCorrectOrder).containsExactly(1, 2);
         assertThat(match.getAnswers().get(0).getIsCorrect()).isTrue();
         QuestionDTO code = detail.getQuestions().get(1);
+        // L'éditeur relit le temps limite enregistré sur la question Code.
+        assertThat(code.getExecTimeoutMs()).isEqualTo(5_000);
         assertThat(code.getTestCases()).singleElement().satisfies(tc -> {
             assertThat(tc.getId()).isEqualTo(30);
             assertThat(tc.getName()).isEqualTo("cas");
@@ -270,6 +295,73 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
                             .build()))
                     .build());
 
+            verify(quizRepository).save(any(Quiz.class));
+        }
+
+        @Test
+        @DisplayName("execTimeoutMs : non positif → null (défaut du sandbox), plafonné à 60 s, arrondi à la seconde supérieure")
+        void execTimeout_normalizedOnWrite() {
+            when(courseRepository.findById(1)).thenReturn(Optional.of(course));
+            when(qTypeRepository.findByName(MULTIPLE)).thenReturn(Optional.of(type(3, MULTIPLE)));
+            when(quizRepository.save(any(Quiz.class))).thenAnswer(inv -> inv.getArgument(0));
+
+            java.util.function.Function<Integer, QuestionDTO> q = ms -> QuestionDTO.builder()
+                    .qType("multiple_choice").execTimeoutMs(ms)
+                    .answers(List.of(AnswerDTO.builder().content("A").isCorrect(true).build()))
+                    .build();
+
+            service.createQuiz(1, QuizDetailDTO.builder().title("T")
+                    .questions(List.of(q.apply(-5_000), q.apply(999_999), q.apply(30_000), q.apply(null),
+                            q.apply(1_500), q.apply(1), q.apply(Integer.MAX_VALUE), q.apply(0)))
+                    .build());
+
+            org.mockito.ArgumentCaptor<Quiz> saved = org.mockito.ArgumentCaptor.forClass(Quiz.class);
+            verify(quizRepository).save(saved.capture());
+            // 1 500 ms → 2 s : le runner tronquait à 1 s ce que core budgétait à 1,5 s.
+            assertThat(saved.getValue().getQuestions())
+                    .extracting(com.moodit.core_service.model.Question::getExecTimeoutMs)
+                    .containsExactly(null, 60_000, 30_000, null, 2_000, 1_000, 60_000, null);
+        }
+
+        @Test
+        @DisplayName("Code de départ, harnais trop longs ou trop nombreux → refusés à l'écriture (execution-service les refuserait à chaque correction)")
+        void executableSizes_bounded() {
+            java.util.function.BiFunction<String, List<TestCaseDTO>, QuizDetailDTO> quizWith =
+                    (start, cases) -> QuizDetailDTO.builder().title("T").questions(List.of(
+                            QuestionDTO.builder().qType("multiple_choice").startCode(start).testCases(cases)
+                                    .answers(List.of(AnswerDTO.builder().content("A").isCorrect(true).build()))
+                                    .build()))
+                            .build();
+            java.util.function.BiFunction<String, String, TestCaseDTO> tc =
+                    (name, harness) -> TestCaseDTO.builder().name(name).harnessCode(harness).weight(1).build();
+            when(courseRepository.findById(1)).thenReturn(Optional.of(course));
+
+            assertThatThrownBy(() -> service.createQuiz(1, quizWith.apply("x".repeat(100_001), List.of())))
+                    .isInstanceOf(InvalidQuizException.class)
+                    .hasMessage("Question 1 : le code de départ dépasse 100000 caractères.");
+            List<TestCaseDTO> tooMany = java.util.stream.IntStream.range(0, 101)
+                    .mapToObj(i -> tc.apply("c" + i, "return true;")).toList();
+            assertThatThrownBy(() -> service.createQuiz(1, quizWith.apply(null, tooMany)))
+                    .isInstanceOf(InvalidQuizException.class)
+                    .hasMessage("Question 1 : au plus 100 harnais.");
+            assertThatThrownBy(() -> service.createQuiz(1,
+                    quizWith.apply(null, List.of(tc.apply("c", "x".repeat(50_001))))))
+                    .isInstanceOf(InvalidQuizException.class)
+                    .hasMessage("Question 1 : un harnais dépasse 50000 caractères.");
+            assertThatThrownBy(() -> service.createQuiz(1,
+                    quizWith.apply(null, List.of(tc.apply("n".repeat(129), "return true;")))))
+                    .isInstanceOf(InvalidQuizException.class)
+                    .hasMessage("Question 1 : un nom de harnais dépasse 128 caractères.");
+            verify(quizRepository, never()).save(any());
+
+            // Aux bornes exactes : accepté.
+            when(qTypeRepository.findByName(MULTIPLE)).thenReturn(Optional.of(type(3, MULTIPLE)));
+            when(quizRepository.save(any(Quiz.class))).thenAnswer(inv -> inv.getArgument(0));
+            List<TestCaseDTO> atLimit = new java.util.ArrayList<>(java.util.stream.IntStream.range(0, 99)
+                    .mapToObj(i -> tc.apply("c" + i, "return true;")).toList());
+            // 128 : la colonne Test_Case.name, plus courte que la borne d'execution-service.
+            atLimit.add(tc.apply("n".repeat(128), "x".repeat(50_000)));
+            service.createQuiz(1, quizWith.apply("x".repeat(100_000), atLimit));
             verify(quizRepository).save(any(Quiz.class));
         }
 
@@ -414,6 +506,8 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
             assertThat(saved.getIsPublished()).isTrue();
             assertThat(saved.getIsDaily()).isFalse();
             assertThat(saved.getAllowRetry()).isFalse();
+            // Absente du DTO (client antérieur) : relecture, le comportement sûr.
+            assertThat(saved.getManualReview()).isTrue();
             assertThat(saved.getPosition()).isEqualTo(1);
             assertThat(saved.getCreatedAt()).isNotNull();
 
@@ -462,11 +556,12 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
             when(quizRepository.save(any(Quiz.class))).thenAnswer(inv -> inv.getArgument(0));
 
             QuizDetailDTO created = service.createQuiz(1, QuizDetailDTO.builder()
-                    .title("Vide").position(4).isDaily(true).allowRetry(true).build());
+                    .title("Vide").position(4).isDaily(true).allowRetry(true).manualReview(false).build());
 
             assertThat(created.getPosition()).isEqualTo(4);
             assertThat(created.getIsDaily()).isTrue();
             assertThat(created.getAllowRetry()).isTrue();
+            assertThat(created.getManualReview()).isFalse();
             assertThat(created.getQuestions()).isEmpty();
             // Pas d'id persisté → aucune diffusion (broadcastQuiz ignore un id null).
             verifyNoInteractions(realtimePublisher);
@@ -601,6 +696,20 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
                     .build()))
                     .isInstanceOf(InvalidQuizException.class)
                     .hasMessageContaining("Question 1");
+            verify(quizRepository, never()).save(any());
+        }
+
+        @Test
+        @DisplayName("Mise à jour avec un code de départ trop long → refusée, rien n'est enregistré")
+        void startCodeTooLong_rejected() {
+            when(quizRepository.findById(5)).thenReturn(Optional.of(quiz));
+
+            assertThatThrownBy(() -> service.updateQuiz(5, QuizDetailDTO.builder().title("T")
+                    .questions(List.of(QuestionDTO.builder().id(1).qType("single_choice")
+                            .startCode("x".repeat(100_001)).build()))
+                    .build()))
+                    .isInstanceOf(InvalidQuizException.class)
+                    .hasMessage("Question 1 : le code de départ dépasse 100000 caractères.");
             verify(quizRepository, never()).save(any());
         }
 
@@ -760,6 +869,27 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         }
 
         @Test
+        @DisplayName("execTimeoutMs d'une question réutilisée : remplacé et arrondi à la seconde supérieure (1 500 ms → 2 s)")
+        void execTimeout_normalizedOnUpdate() {
+            kept.setExecTimeoutMs(10_000);
+            when(quizRepository.findById(5)).thenReturn(Optional.of(quiz));
+            when(qTypeRepository.findByName(SINGLE)).thenReturn(Optional.of(type(2, SINGLE)));
+            when(quizRepository.save(any(Quiz.class))).thenAnswer(inv -> inv.getArgument(0));
+
+            service.updateQuiz(5, QuizDetailDTO.builder().title("T")
+                    .questions(List.of(QuestionDTO.builder().id(1).qType("single_choice")
+                            .execTimeoutMs(1_500)
+                            .answers(List.of(AnswerDTO.builder().id(10).content("A").isCorrect(true).build()))
+                            .build()))
+                    .build());
+
+            // Même entité (ids stables), valeur normalisée comme à la création : le runner
+            // tronquerait 1,5 s à 1 s, la base garde ce qui s'applique vraiment.
+            assertThat(quiz.getQuestions()).singleElement().isSameAs(kept);
+            assertThat(kept.getExecTimeoutMs()).isEqualTo(2_000);
+        }
+
+        @Test
         @DisplayName("Collections nulles (quiz et question réutilisée) → initialisées puis remplies")
         void collectionsNulles_initialisees() {
             kept.setAnswers(null);
@@ -879,5 +1009,140 @@ class QuizServiceEditorTest extends QuizServiceTestSupport {
         verify(realtimePublisher, never()).quizReordered(anyLong(), anyLong());
         verify(courseRepository, never()).save(any());
         verify(quizRepository, never()).findById(anyInt());
+    }
+
+    // ── Sonde des harnais avant publication (#116) ──────────────────────────────
+
+    @Nested
+    @DisplayName("harnessProbeTasks")
+    class HarnessProbeTasks {
+
+        private QuestionDTO coding(Integer id, String start, Integer timeout, TestCaseDTO... cases) {
+            return QuestionDTO.builder().id(id).qType("coding").language(LanguageDTO.builder().id(5).build())
+                    .startCode(start).execTimeoutMs(timeout).testCases(List.of(cases)).build();
+        }
+
+        private TestCaseDTO tc(String name, String code, Integer weight) {
+            return TestCaseDTO.builder().name(name).harnessCode(code).weight(weight).build();
+        }
+
+        @BeforeEach
+        void catalogs() {
+            lenient().when(qTypeRepository.findByName(CODE)).thenReturn(Optional.of(type(6, CODE)));
+            lenient().when(qTypeRepository.findByName(TRUE_FALSE)).thenReturn(Optional.of(type(1, TRUE_FALSE)));
+            lenient().when(languageRepository.findById(5)).thenReturn(Optional.of(language(5, "C")));
+        }
+
+        @Test
+        @DisplayName("Brouillon → rien à sonder")
+        void brouillon() {
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(false)
+                    .questions(List.of(coding(null, "int f;", null, tc("a", "x", 1)))).build();
+            assertThat(service.harnessProbeTasks(null, dto)).isEmpty();
+            assertThat(service.harnessProbeTasks(null, QuizDetailDTO.builder().isPublished(true).build())).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Publié : questions Code avec langage et harnais, position, temps limite normalisé, poids ≥ 1")
+        void publie_questionsCode() {
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    QuestionDTO.builder().qType("true_false").answers(List.of(
+                            AnswerDTO.builder().content("Vrai").isCorrect(true).build())).build(),
+                    coding(null, "int f;", 1500, tc("a", "return 1;", 0), tc("b", "return 2;", 3)),
+                    coding(null, "int g;", null),
+                    QuestionDTO.builder().qType("coding").testCases(List.of(tc("c", "x", 1))).build()))
+                    .build();
+
+            List<QuizService.HarnessProbeTask> tasks = service.harnessProbeTasks(null, dto);
+
+            assertThat(tasks).hasSize(1);
+            QuizService.HarnessProbeTask task = tasks.get(0);
+            assertThat(task.position()).isEqualTo(2);
+            assertThat(task.language()).isEqualTo("C");
+            assertThat(task.startCode()).isEqualTo("int f;");
+            assertThat(task.timeoutMs()).isEqualTo(2000);
+            assertThat(task.harnesses()).containsExactly(new ExecutionClient.Harness("a", "return 1;", 1),
+                    new ExecutionClient.Harness("b", "return 2;", 3));
+        }
+
+        @Test
+        @DisplayName("Sans code de départ, ou langage sans règle de blocage (SQL…) → pas sondée")
+        void sansCodeDeDepartOuLangageNonConcerne() {
+            lenient().when(languageRepository.findById(9)).thenReturn(Optional.of(language(9, "SQL")));
+            QuestionDTO sql = coding(null, "SELECT 1;", null, tc("a", "x", 1));
+            sql.setLanguage(LanguageDTO.builder().id(9).build());
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(null, "", null, tc("a", "x", 1)), coding(null, "  \n", null, tc("a", "x", 1)),
+                    coding(null, null, null, tc("a", "x", 1)), sql)).build();
+            assertThat(service.harnessProbeTasks(null, dto)).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Langage à mandataires (Python) avec code de départ → sondé")
+        void mandataires_sondes() {
+            lenient().when(languageRepository.findById(8)).thenReturn(Optional.of(language(8, "Python")));
+            QuestionDTO py = coding(null, "def f(x):\n    pass", null, tc("a", "return f(1) == 1", 1));
+            py.setLanguage(LanguageDTO.builder().id(8).build());
+            QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(py)).build();
+            assertThat(service.harnessProbeTasks(null, dto)).singleElement()
+                    .satisfies(task -> assertThat(task.language()).isEqualTo("Python"));
+        }
+
+        @Test
+        @DisplayName("Règles du quiz vérifiées AVANT toute sonde (taille, bonne réponse)")
+        void reglesAvantSonde() {
+            QuizDetailDTO trop = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(null, "int f;", null, tc("a", "x".repeat(QuizService.MAX_HARNESS_CHARS + 1), 1))))
+                    .build();
+            assertThatThrownBy(() -> service.harnessProbeTasks(null, trop))
+                    .isInstanceOf(InvalidQuizException.class).hasMessageContaining("50000");
+            QuizDetailDTO sansBonneReponse = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    QuestionDTO.builder().qType("true_false").answers(List.of(
+                            AnswerDTO.builder().content("Vrai").isCorrect(false).build())).build(),
+                    coding(null, "int f;", null, tc("a", "x", 1)))).build();
+            assertThatThrownBy(() -> service.harnessProbeTasks(null, sansBonneReponse))
+                    .isInstanceOf(InvalidQuizException.class).hasMessageStartingWith("Question 1 : ");
+        }
+
+        @Test
+        @DisplayName("Question déjà publiée et inchangée → pas rejouée ; modifiée ou quiz non publié → rejouée")
+        void inchangee_pasRejouee() {
+            Question stored = question(30, CODE, 2, 0);
+            stored.setLanguage(language(5, "C"));
+            stored.setStartCode("int f;");
+            stored.setExecTimeoutMs(2000);
+            TestCase a = testCase(stored, 1, "a", 1);
+            a.setHarnessCode("return 1;");
+            TestCase b = testCase(stored, 2, "b", 1);
+            b.setHarnessCode("return 2;");
+            Quiz existing = quiz(8, course, stored);
+            when(quizRepository.findById(8)).thenReturn(Optional.of(existing));
+
+            // Mêmes harnais dans un autre ordre, même temps limite après normalisation.
+            QuizDetailDTO same = QuizDetailDTO.builder().isPublished(true).questions(List.of(
+                    coding(30, "int f;", 1200, tc("b", "return 2;", 1), tc("a", "return 1;", 1)))).build();
+            assertThat(service.harnessProbeTasks(8, same)).isEmpty();
+
+            for (QuestionDTO changed : List.of(
+                    coding(30, "int f; ", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)),
+                    coding(30, "int f;", 3000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)),
+                    coding(30, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 3;", 1)),
+                    coding(30, "int f;", 2000, tc("a", "return 1;", 1)),
+                    coding(null, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1)))) {
+                QuizDetailDTO dto = QuizDetailDTO.builder().isPublished(true).questions(List.of(changed)).build();
+                assertThat(service.harnessProbeTasks(8, dto)).as(changed.toString()).hasSize(1);
+            }
+            when(languageRepository.findById(6)).thenReturn(Optional.of(language(6, "Go")));
+            QuestionDTO otherLanguage = coding(30, "int f;", 2000, tc("a", "return 1;", 1), tc("b", "return 2;", 1));
+            otherLanguage.setLanguage(LanguageDTO.builder().id(6).build());
+            assertThat(service.harnessProbeTasks(8, QuizDetailDTO.builder().isPublished(true)
+                    .questions(List.of(otherLanguage)).build())).hasSize(1);
+
+            existing.setIsPublished(false); // brouillon publié maintenant : tout est rejoué
+            assertThat(service.harnessProbeTasks(8, same)).hasSize(1);
+            stored.setLanguage(null);
+            existing.setIsPublished(true);
+            assertThat(service.harnessProbeTasks(8, same)).hasSize(1);
+        }
     }
 }

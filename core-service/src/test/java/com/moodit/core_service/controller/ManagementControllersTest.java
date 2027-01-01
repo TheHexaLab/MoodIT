@@ -65,6 +65,7 @@ class ManagementControllersTest {
     @MockitoBean private CourseService courseService;
     @MockitoBean private ForumService forumService;
     @MockitoBean private QuizService quizService;
+    @MockitoBean private com.moodit.core_service.service.QuizHarnessGuard harnessGuard;
     @MockitoBean private ProgramService programService;
     @MockitoBean private EstablishmentService establishmentService;
     @MockitoBean private UserService userService;

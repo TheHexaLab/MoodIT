@@ -61,12 +61,17 @@ export function ErrorPopup({
     >
       <div>
         <h1>{t.title}</h1>
-        <p>{content}</p>
+        {/* Focalisable : un long message (diagnostic de compilateur, #116) défile, et une zone
+            qui défile doit pouvoir se faire défiler au clavier. Le focus initial reste sur
+            « fermer » (data-autofocus). */}
+        {/* Pas de nom ARIA : un paragraphe n'en porte pas (son texte est lu tel quel). */}
+        <p tabIndex={0}>{content}</p>
       </div>
       <div>
         <button
           type="button"
           className={onRetry ? styles.secondary : styles.primary}
+          data-autofocus
           onClick={() => requestClose(onClose)}
         >
           {t.close}

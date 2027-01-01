@@ -95,6 +95,8 @@ export function QuestionTestBody({
           languageId: question.language?.id,
           code: answer.kind === 'coding' ? answer.code : '',
           testCases: question.testCases ?? [],
+          execTimeoutMs: question.execTimeoutMs,
+          startCode: question.startCode,
         });
         setResult(codingResult(question, tests));
       } catch (e) {
@@ -129,6 +131,7 @@ export function QuestionTestBody({
             result={result ?? undefined}
             onChange={setAnswer}
             onRunCode={onRunCode}
+            labels={{ notGradedNotice: t.notGradedNotice }}
           />
         </QuestionCard>
       </div>

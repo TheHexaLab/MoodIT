@@ -111,6 +111,7 @@ public class CourseService {
     dto.setIsPublished(quiz.getIsPublished());
     dto.setIsDaily(quiz.getIsDaily());
     dto.setAllowRetry(quiz.getAllowRetry());
+    dto.setManualReview(quiz.getManualReview());
     dto.setQuestionCount(quiz.getQuestions() == null ? 0 : quiz.getQuestions().size());
     dto.setCreatedAt(quiz.getCreatedAt());
     return dto;

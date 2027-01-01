@@ -13,7 +13,7 @@ import java.util.List;
 @SuperBuilder
 @NoArgsConstructor
 @AllArgsConstructor
-@JsonPropertyOrder({"id", "title", "position", "isPublished", "isDaily", "allowRetry", "questions"})
+@JsonPropertyOrder({"id", "title", "position", "isPublished", "isDaily", "allowRetry", "manualReview", "questions"})
 public class QuizDetailDTO {
     private Integer id;
     private String title;
@@ -22,5 +22,7 @@ public class QuizDetailDTO {
     private Boolean isDaily;
     /** L'étudiant peut-il refaire le quiz ? */
     private Boolean allowRetry;
+    /** Relecture manuelle d'une question Code non corrigeable (faux : formatif, elle vaut 0). */
+    private Boolean manualReview;
     private List<QuestionDTO> questions;
 }

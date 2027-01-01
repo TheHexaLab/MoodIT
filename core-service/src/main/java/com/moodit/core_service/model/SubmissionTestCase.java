@@ -26,4 +26,15 @@ public class SubmissionTestCase {
 
     @Column(nullable = false)
     private Boolean passed;
+
+    /**
+     * Raison d'un échec, montrée à l'étudiant (#116, V10) : code fixe de {@code CodeVerdict},
+     * jamais le diagnostic brut. NULL pour un cas réussi ou un verdict antérieur à V10.
+     */
+    @Column(length = 32)
+    private String reason;
+
+    /** Erreur de compilation du code soumis SEUL, ou motif d'un refus ; NULL sinon. */
+    @Column(name = "reason_detail", length = 2000)
+    private String reasonDetail;
 }

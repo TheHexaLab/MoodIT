@@ -15,6 +15,7 @@ import com.moodit.core_service.service.CourseService;
 
 import com.moodit.core_service.service.ForumService;
 import com.moodit.core_service.service.QuizService;
+import com.moodit.core_service.service.QuizHarnessGuard;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -29,6 +30,7 @@ public class CourseController {
   private final CourseService courseService;
   private final ForumService forumService;
   private final QuizService quizService;
+  private final QuizHarnessGuard harnessGuard;
 
   @GetMapping("/{courseId}")
   public ResponseEntity<?> findCourse(@PathVariable Integer courseId) {
@@ -125,7 +127,9 @@ public class CourseController {
   @PostMapping("/{courseId}/quizzes")
   public ResponseEntity<QuizDetailDTO> createQuiz(
       @PathVariable Integer courseId,
-      @RequestBody QuizDetailDTO request) {
+      @RequestBody QuizDetailDTO request,
+      @RequestHeader(value = "X-User-Email", required = false) String user) {
+    harnessGuard.requirePublishable(null, request, user); // avant toute écriture (#116)
     return ResponseEntity.ok(quizService.createQuiz(courseId, request));
   }
 

@@ -60,6 +60,39 @@ describe('HarnessBody', () => {
     expect(names.map((n) => n.value)).toEqual(['Cas A', 'Cas B']);
   });
 
+  it('« Ajouter » fait défiler la liste jusqu’au nouveau harnais', () => {
+    // jsdom n'implémente pas scrollIntoView, et rAF est rendu synchrone pour observer l'effet.
+    const scrolled = vi.fn();
+    const previousScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrolled;
+    const raf = vi
+      .spyOn(globalThis, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      });
+    try {
+      // Deux harnais existants : seule la 3e carte, celle qui vient d'être ajoutée, convient.
+      renderHarness({
+        testCases: [
+          { id: 1, name: 'Cas A', harnessCode: 'codeA', weight: 1 },
+          { id: 2, name: 'Cas B', harnessCode: 'codeB', weight: 1 },
+        ],
+      });
+      fireEvent.click(screen.getByText(`+ ${t.add}`));
+      const names = screen.getAllByPlaceholderText(t.namePlaceholder);
+      expect(names).toHaveLength(3);
+      const newCard = names[2].closest('[class*="harnessCard"]:not([class*="harnessCardHead"])');
+      expect(newCard).not.toBeNull();
+      expect(scrolled).toHaveBeenCalledTimes(1);
+      expect(scrolled.mock.contexts[0]).toBe(newCard);
+    } finally {
+      raf.mockRestore();
+      // Restaurer le prototype : sans ça, le mock fuyait dans les tests suivants du fichier.
+      Element.prototype.scrollIntoView = previousScrollIntoView;
+    }
+  });
+
   it('« Ajouter » insère une carte avec le squelette par défaut et poids 1', () => {
     renderHarness({ defaultHarnessCode: '// SKELETON\n' });
     fireEvent.click(screen.getByText(`+ ${t.add}`));
@@ -180,5 +213,22 @@ describe('HarnessBody', () => {
       const save = screen.getByText(t.save).closest('button') as HTMLButtonElement;
       expect(save.disabled).toBe(true);
     });
+  });
+
+  // Harnais-code PARTOUT, y compris les langages compilés (notés en deux processus isolés) :
+  // l'éditeur montre toujours l'éditeur de harnais-code.
+  describe('harnais-code pour un langage compilé', () => {
+    const JAVA: Language = { id: 5, name: 'Java' };
+
+    it("affiche l'éditeur de harnais-code pour un compilé", () => {
+      renderHarness({
+        harnessLanguage: JAVA,
+        testCases: [{ id: 1, name: 'A', harnessCode: 'return Main.doubler(5) == 10;', weight: 1 }],
+      });
+      expect(screen.getByLabelText(t.codeAria(1))).toBeTruthy();
+    });
+
+    // Le gabarit inséré par « Ajouter » (defaultHarness, branché par QuizEditor) est testé dans
+    // QuizEditor.test.tsx, sur le vrai branchement.
   });
 });

@@ -6,7 +6,6 @@ import com.moodit.execution_service.dto.RunRequest;
 import com.moodit.execution_service.dto.RunResult;
 import com.moodit.execution_service.dto.TestCaseInput;
 import com.moodit.execution_service.dto.TestResult;
-import com.moodit.execution_service.piston.PistonException;
 import com.moodit.execution_service.security.InternalTokenValidator;
 import com.moodit.execution_service.service.ExecutionBusyException;
 import com.moodit.execution_service.service.ExecutionLimiter;
@@ -106,22 +105,90 @@ class ExecutionControllersTest {
     }
 
     @Test
-    void piston_en_panne_donne_502_sans_fuiter_le_detail_interne() throws Exception {
-        when(service.evaluate(any())).thenThrow(new PistonException("Appel Piston échoué : http://piston:2000 refusé"));
+    void docker_runner_down_gives_502_without_leaking_internal_detail() throws Exception {
+        when(service.evaluate(any())).thenThrow(
+                new com.moodit.execution_service.sandbox.SandboxException("Démon Docker injoignable (npipe)"));
 
         mvc.perform(post("/exec/evaluate").contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
                 .andExpect(status().isBadGateway())
-                .andExpect(jsonPath("$.detail").value("Sandbox d'exécution indisponible"));
+                .andExpect(jsonPath("$.detail").value("Sandbox d'exécution indisponible"))
+                .andExpect(jsonPath("$.cause").value("indisponible"));
+    }
+
+    @Test
+    void container_without_verdict_gives_502_with_its_own_cause() throws Exception {
+        // Core compte ces échecs-là, et seulement eux, par étudiant et par quiz (#116, S4).
+        when(service.evaluate(any())).thenThrow(
+                new com.moodit.execution_service.sandbox.NoVerdictException("Superviseur muet (exit 137)"));
+
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.detail").value("Notation sans verdict"))
+                .andExpect(jsonPath("$.cause").value("sans_verdict"));
+    }
+
+    @Test
+    void case_to_review_gives_502_with_its_cause_and_reason() throws Exception {
+        // #116 : core garde la tentative pour l'enseignant et lui montre ce diagnostic.
+        when(service.evaluate(any())).thenThrow(
+                new com.moodit.execution_service.sandbox.NeedsReviewException("cas 1 : API absente"));
+
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.detail").value("cas 1 : API absente"))
+                .andExpect(jsonPath("$.cause").value("a_revoir"))
+                .andExpect(jsonPath("$.cases").doesNotExist());
+
+        org.mockito.Mockito.doThrow(new com.moodit.execution_service.sandbox.NeedsReviewException(
+                "cas 1 : API absente", List.of(
+                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 1", true, "API absente"),
+                        new com.moodit.execution_service.sandbox.NeedsReviewException.CaseReview("cas 2", false, "faux", "failed"))))
+                .when(service).evaluate(any());
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.cases[0].name").value("cas 1"))
+                .andExpect(jsonPath("$.cases[0].review").value(true))
+                .andExpect(jsonPath("$.cases[1].detail").value("faux"))
+                // Contrat lu par core (ExecutionClient.reviewCaseReasons) : nom du champ compris.
+                .andExpect(jsonPath("$.cases[1].reason").value("failed"));
     }
 
     @Test
     void interne_avec_le_bon_jeton_evalue() throws Exception {
-        when(service.evaluate(any())).thenReturn(List.of(new TestResult("t1", 2, true, null)));
+        when(service.evaluate(any())).thenReturn(List.of(new TestResult("t1", 2, true, null),
+                new TestResult("t2", 1, false, "x", "compile_error", "seul.c:1: error")));
 
         mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
                         .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].passed").value(true));
+                .andExpect(jsonPath("$[0].passed").value(true))
+                // Contrat lu par core (ExecutionClient.Verdict) : noms des champs de la raison.
+                .andExpect(jsonPath("$[1].reason").value("compile_error"))
+                .andExpect(jsonPath("$[1].reasonDetail").value("seul.c:1: error"));
+    }
+
+    @Test
+    void only_the_internal_call_is_marked_internal_during_evaluation() throws Exception {
+        // limiter.asInternal() donne à la correction d'une soumission son plafond de places et
+        // son attente plus longue (withSandboxSlot), et le mur interne (ExecutionService) ; le
+        // service le relit pendant l'évaluation via isInternal(). Le mock renvoie ce qu'il voit :
+        // sans asInternal dans InternalExecutionController, la correction attendrait comme un
+        // « Tester » public, et un refus y ferait échouer la tentative de l'étudiant.
+        when(service.evaluate(any())).thenAnswer(inv ->
+                List.of(new TestResult("t1", 2, true, String.valueOf(limiter.isInternal()))));
+
+        mvc.perform(post("/internal/exec/evaluate").header("X-Internal-Token", "secret-interne")
+                        .contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].detail").value("true"));
+        mvc.perform(post("/exec/evaluate").contentType(MediaType.APPLICATION_JSON).content(EVALUATE_BODY))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].detail").value("false"));
+        // Le marquage ne fuit pas hors de l'appel interne (fil de la requête réutilisé).
+        assertThat(limiter.isInternal()).isFalse();
     }
 
     @Test

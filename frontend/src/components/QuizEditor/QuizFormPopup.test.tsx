@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
-import { QuizFormBody } from './QuizFormPopup';
+import { render, screen, fireEvent, cleanup, act } from '@testing-library/react';
+import { CHECKING_NOTICE_DELAY_MS, QuizFormBody } from './QuizFormPopup';
 import { EditorShell } from './EditorShell';
 import { defaultQuizFormLabels } from './quizFormLabels';
 import { type Question, type Quiz } from '../../types/domain';
@@ -64,14 +64,28 @@ describe('QuizFormBody — méta du quiz', () => {
     expect(toggle(t.daily).getAttribute('aria-checked')).toBe('true');
     fireEvent.click(toggle(t.allowRetry));
     expect(toggle(t.allowRetry).getAttribute('aria-checked')).toBe('false');
-    expect(onDirty).toHaveBeenCalledTimes(2);
+    // Relecture manuelle : activée par défaut (quiz sans la valeur), décochée = quiz formatif.
+    expect(toggle(t.manualReview).getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(toggle(t.manualReview));
+    expect(toggle(t.manualReview).getAttribute('aria-checked')).toBe('false');
+    expect(onDirty).toHaveBeenCalledTimes(3);
     fireEvent.click(saveButton());
     expect(onSaveMeta).toHaveBeenCalledWith({
       title: 'Quiz A',
       isPublished: false,
       isDaily: true,
       allowRetry: false,
+      manualReview: false,
     });
+  });
+
+  it('relecture manuelle : reprend la valeur du quiz et explique ce qu’elle change', () => {
+    const { onSaveMeta } = renderForm({ manualReview: false });
+    const sw = toggle(t.manualReview);
+    expect(sw.getAttribute('aria-checked')).toBe('false');
+    expect(sw.getAttribute('title')).toBe(t.manualReviewHint);
+    fireEvent.click(saveButton());
+    expect(onSaveMeta).toHaveBeenCalledWith(expect.objectContaining({ manualReview: false }));
   });
 
   it('titre vide ou blanc : Enregistrer désactivé ; le titre est rogné à l’enregistrement', () => {
@@ -155,5 +169,68 @@ describe('QuizFormBody — liste des questions', () => {
     expect(onDeleteQuestion).toHaveBeenCalledWith(q);
     fireEvent.click(row.querySelector('[aria-hidden]') as HTMLElement); // poignée
     expect(actions().className).not.toContain('rowActionsRevealed');
+  });
+});
+
+describe('QuizFormBody — enregistrement en cours (#116 : vérification des harnais, longue)', () => {
+  it('corps inerte et « Annuler » désactivé : rien ne peut changer pendant l’attente', () => {
+    renderForm({ isPublished: true, questions: [question(1)] }, { saving: true });
+    const body = titleField().closest('[inert]');
+    expect(body).not.toBeNull();
+    expect(body?.contains(screen.getByRole('button', { name: t.editQuestionAria, hidden: true }))).toBe(true);
+    expect(body?.contains(screen.getByRole('button', { name: t.deleteQuestionAria, hidden: true }))).toBe(true);
+    expect((screen.getByRole('button', { name: t.cancel }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('quiz publié : état « vérification des harnais » annoncé seulement si l’attente dure ; non publié : rien', () => {
+    vi.useFakeTimers();
+    try {
+      renderForm({ isPublished: true }, { saving: true });
+      act(() => vi.advanceTimersByTime(CHECKING_NOTICE_DELAY_MS - 1));
+      expect(screen.getByRole('status').textContent).toBe(''); // enregistrement ordinaire : rien
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByRole('status').textContent).toBe(t.checkingHarnesses);
+      cleanup();
+      renderForm({ isPublished: false }, { saving: true });
+      act(() => vi.advanceTimersByTime(CHECKING_NOTICE_DELAY_MS));
+      expect(screen.getByRole('status').textContent).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hors enregistrement : corps actif, aucun état', () => {
+    renderForm({ isPublished: true });
+    expect(titleField().closest('[inert]')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('quitter la page pendant l’enregistrement demande confirmation, plus après', () => {
+    const quiz = { id: 1, title: 'Quiz A', questions: [] } as unknown as Quiz;
+    const props = {
+      quiz,
+      onCancel: vi.fn(),
+      onSaveMeta: vi.fn(),
+      onAddQuestion: vi.fn(),
+      onEditQuestion: vi.fn(),
+      onDeleteQuestion: vi.fn(),
+      onReorderQuestions: vi.fn(),
+    };
+    const view = render(
+      <EditorShell title="Quiz" onClose={() => {}}>
+        <QuizFormBody {...props} saving />
+      </EditorShell>
+    );
+    const during = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(during);
+    expect(during.defaultPrevented).toBe(true);
+    view.rerender(
+      <EditorShell title="Quiz" onClose={() => {}}>
+        <QuizFormBody {...props} saving={false} />
+      </EditorShell>
+    );
+    const after = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(after);
+    expect(after.defaultPrevented).toBe(false);
   });
 });

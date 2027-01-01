@@ -1,3 +1,5 @@
+import type { TestFailureReason } from '../quizAttempt';
+
 /**
  * Libellés partagés des rendus de question (passation + révision). Passés via
  * `labels` (en Partial) sur `QuestionRenderer` ; les champs omis prennent les défauts.
@@ -17,8 +19,28 @@ export interface QuestionLabels {
   testsResult: string;
   /** Note quand le détail des harnais n'est pas disponible. */
   serverNote: string;
-  /** Affiché tant que la correction async du code (exécution sandbox) n'a pas renvoyé les verdicts. */
-  evaluating: string;
+  /**
+   * Question Code sans verdict de test (question sans harnais, harnais remplacés depuis la
+   * correction, question ajoutée après la tentative) : cause permanente, pas une correction en
+   * cours — le résultat n'est lu qu'une fois la tentative corrigée.
+   */
+  notEvaluated: string;
+  /**
+   * Raison d'un cas en échec (#116), une phrase fixe par code : jamais le diagnostic du serveur,
+   * qui peut citer le harnais (caché à l'étudiant).
+   */
+  failureReasons: Record<TestFailureReason, string>;
+  /**
+   * Question Code qui n'a pas pu être corrigée automatiquement sur un quiz sans relecture
+   * (formatif) : elle vaut 0 (#116).
+   */
+  notGradedNotice: string;
+  /** aria-label de l'erreur de compilation commune à tous les cas, montrée une fois. */
+  sharedReasonDetailAria: string;
+  /** aria-label de l'erreur de compilation du code soumis (bloc défilant). */
+  reasonDetailAria: (testName: string) => string;
+  /** aria-label du diagnostic de plusieurs lignes d'un harnais en échec (bloc défilant). */
+  testDetailAria: (testName: string) => string;
   /** aria-label de l'éditeur de code (nom du langage). */
   codeAria: (language: string) => string;
   /** Libellé du bouton d'exécution (« play ») de l'éditeur de code. */
@@ -35,7 +57,25 @@ export const defaultQuestionLabels: QuestionLabels = {
   testsResult: 'Résultat des tests',
   serverNote:
     "Les harnais de test sont exécutés côté serveur ; le détail n'est pas disponible ici.",
-  evaluating: 'Évaluation du code en cours…',
+  notEvaluated: 'Non évalué : aucun verdict de test n’est disponible pour cette question.',
+  failureReasons: {
+    failed: 'Résultat incorrect, ou erreur pendant l’exécution.',
+    compile_error: 'Ton code ne compile pas.',
+    crash: 'Arrêt brutal pendant l’exécution (plantage ou mémoire épuisée).',
+    time_limit: 'Temps limite dépassé : ton code est trop lent ou ne se termine pas.',
+    budget: 'Non évalué : le temps total de correction était épuisé.',
+    not_graded: 'Non corrigé automatiquement.',
+    tampering: 'Incohérence détectée pendant la correction.',
+    environment: 'Ton code a saturé ou modifié son espace de travail.',
+    refused: 'Code refusé à la correction.',
+    teacher: 'Non réussi selon ton enseignant.',
+    no_code: 'Aucun code soumis.',
+  },
+  notGradedNotice:
+    'Cette question n’a pas pu être corrigée automatiquement : elle vaut 0 pour ce quiz.',
+  sharedReasonDetailAria: 'Message du correcteur sur ton code',
+  reasonDetailAria: (testName) => `Message du correcteur sur ton code (« ${testName} »)`,
+  testDetailAria: (testName) => `Diagnostic du harnais « ${testName} »`,
   codeAria: (language) => `Éditeur de code (${language})`,
   runCode: 'Exécuter',
 };

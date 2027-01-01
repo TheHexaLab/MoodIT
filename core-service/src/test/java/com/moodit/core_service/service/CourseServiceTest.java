@@ -125,6 +125,7 @@ class CourseServiceTest {
         .isPublished(published)
         .isDaily(false)
         .allowRetry(true)
+        .manualReview(false)
         .createdAt(LocalDateTime.of(2026, 1, 1, 0, 0))
         .questions(qs)
         .build();
@@ -228,6 +229,7 @@ class CourseServiceTest {
       assertThat(dto.getTitle()).isEqualTo("Q");
       assertThat(dto.getIsPublished()).isTrue();
       assertThat(dto.getAllowRetry()).isTrue();
+      assertThat(dto.getManualReview()).isFalse();
     }
   }
 

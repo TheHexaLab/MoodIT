@@ -36,11 +36,11 @@ final class CodeGrading {
     }
 
     /**
-     * Résultat corrigé : {@code passedByTestCaseId} = verdict (true/false) par id de Test_Case.
-     * Les harnais absents de la map comptent comme non réussis. Vide → « en cours ».
+     * Résultat corrigé : {@code passedByTestCaseId} = verdict (réussi + raison d'un échec) par id
+     * de Test_Case. Les harnais absents de la map comptent comme non réussis. Vide → « en cours ».
      */
     static QuestionResultDTO build(
-            Question question, List<TestCase> harnesses, Map<Integer, Boolean> passedByTestCaseId,
+            Question question, List<TestCase> harnesses, Map<Integer, CodeVerdict> passedByTestCaseId,
             String submittedCode) {
         if (harnesses.isEmpty() || passedByTestCaseId.isEmpty()) {
             return pending(question, submittedCode);
@@ -50,10 +50,12 @@ final class CodeGrading {
         List<Object> tests = new ArrayList<>();
         for (TestCase tc : harnesses) {
             int weight = tc.getWeight() != null && tc.getWeight() > 0 ? tc.getWeight() : 1;
-            boolean passed = Boolean.TRUE.equals(passedByTestCaseId.get(tc.getId()));
+            CodeVerdict verdict = passedByTestCaseId.get(tc.getId());
+            boolean passed = verdict != null && verdict.passed();
             totalWeight += weight;
             if (passed) passedWeight += weight;
-            tests.add(new CodingTestResultDTO(tc.getName(), passed, weight));
+            tests.add(new CodingTestResultDTO(tc.getName(), passed, weight,
+                    verdict == null ? null : verdict.reason(), verdict == null ? null : verdict.reasonDetail()));
         }
         double total = question.getTotalScore() != null ? question.getTotalScore() : 0.0;
         // Score au dixième près : total × (poids réussis / poids total).

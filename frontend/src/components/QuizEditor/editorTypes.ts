@@ -32,6 +32,8 @@ export interface QuizMetaDraft {
   isDaily: boolean;
   /** L'étudiant peut-il refaire le quiz (tentatives multiples) ? */
   allowRetry: boolean;
+  /** Relecture d'une question Code non corrigeable ; faux : formatif, elle vaut 0. */
+  manualReview: boolean;
 }
 
 /** Brouillon d'une option de réponse (Answer sans id pour les nouvelles). */
@@ -56,7 +58,70 @@ export interface QuestionDraft {
   dragItems?: DragItemDraft[];
   languageId?: number;
   startCode?: string;
+  /** Temps limite d'exécution d'un harnais en ms (question Code) ; absent → défaut du sandbox. */
+  execTimeoutMs?: number;
   testCases?: TestCaseDraft[];
+}
+
+/** Raison d'un refus d'enregistrement dont le texte vient des libellés de l'éditeur. */
+export type QuizSaveRejectionReason = 'tooLarge' | 'checkUnavailable' | 'checkRunning' | 'checkBusy';
+
+/**
+ * Enregistrement d'un quiz refusé. Sans `reason` : refus métier de core (HTTP 400) avec un
+ * message lisible, en français, qui nomme ce qu'il faut corriger (« Question 2 : un harnais
+ * dépasse 50000 caractères. »), affiché tel quel — le « Réessayez » générique faisait renvoyer le
+ * même quiz, refusé à chaque fois, sans dire quelle question corriger (#116). Avec `reason` (413,
+ * 503 marqués) : le texte vient des libellés de l'éditeur.
+ */
+export class QuizSaveRejectedError extends Error {
+  /**
+   * `tooLarge` : corps refusé par le gateway (HTTP 413, au-delà de 1 Mo). `checkUnavailable` :
+   * publication refusée faute d'avoir pu vérifier les harnais (503 de core, #116) ;
+   * `checkRunning` : leur vérification continue côté serveur ; `checkBusy` : pas commencée, un
+   * autre enregistrement du même compte en attend déjà une. Le texte affiché vient alors des
+   * libellés de l'éditeur (`saveTooLarge`, `saveCheckUnavailable`, `saveCheckRunning`,
+   * `saveCheckBusy`).
+   */
+  readonly reason?: QuizSaveRejectionReason;
+
+  constructor(message: string, reason?: QuizSaveRejectionReason) {
+    super(message);
+    this.name = 'QuizSaveRejectedError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * Tentative « à revoir » d'un quiz, vue par l'enseignant (#116) : sa correction automatique a
+ * échoué et core l'a gardée — relance de l'enseignant en échec (quelle que soit la cause), ou
+ * plafond d'échecs sans verdict atteint (règle complète : REVIEW_REASON, QuizView/quizAttempt.ts).
+ * `noVerdictFailures` = échecs sans verdict de l'étudiant sur ce quiz (peut valoir 0 : remis à
+ * zéro par une autre tentative corrigée).
+ */
+export interface ReviewAttempt {
+  attemptId: number;
+  attemptNo: number;
+  studentName: string;
+  submittedAt?: string | null;
+  noVerdictFailures: number;
+  /**
+   * Diagnostic quand un harnais n'a pas pu tourner (#116 : code soumis sans l'API de l'énoncé,
+   * harnais qui ne compile pas…) ; absent pour une tentative gardée au plafond d'échecs.
+   */
+  reviewReason?: string | null;
+  /** Questions Code de la tentative, pour la notation manuelle. */
+  codeQuestions?: ReviewCodeQuestion[];
+}
+
+/** Question Code d'une tentative à revoir : code soumis et cas de test à cocher. */
+export interface ReviewCodeQuestion {
+  questionId: number;
+  /** Position dans le quiz (1, 2…), celle que nomme le diagnostic (« Question N »). */
+  position?: number;
+  prompt?: string | null;
+  language?: string | null;
+  code?: string | null;
+  testCases: { testCaseId: number; name: string; weight: number }[];
 }
 
 /**
@@ -107,6 +172,19 @@ export interface QuizEditorHandlers {
    * l'onglet « Tester » d'une question Code. Renvoie la sortie brute (stdout/stderr/exit).
    */
   onRunCode?: (input: RunCodeInput) => MaybePromise<RunResult>;
+  /** Charge les tentatives « à revoir » d'un quiz (#116). */
+  onFetchReviewAttempts?: (quizId: number) => MaybePromise<ReviewAttempt[]>;
+  /** Relance la correction d'une tentative « à revoir » (#116). */
+  onRegradeAttempt?: (quizId: number, attemptId: number) => MaybePromise<unknown>;
+  /**
+   * Note À LA MAIN une tentative « à revoir » (#116) : verdict par cas de test (id → réussi ; un
+   * cas absent est non réussi). Sans ce handler, le bouton « Noter manuellement » n'apparaît pas.
+   */
+  onManualGradeAttempt?: (
+    quizId: number,
+    attemptId: number,
+    verdicts: Record<number, boolean>,
+  ) => MaybePromise<unknown>;
 }
 
 /** Langages disponibles pour les questions Code (fournis par le parent ; sinon défaut). */
@@ -175,18 +253,23 @@ export function defaultStartCode(language?: Language): string {
  * fourni. Le langage passé est celui du harnais (résolu via Language.harnessLanguageId).
  */
 const HARNESS_TEMPLATE_BY_LANGUAGE: Record<string, string> = {
-  python: '# Harnais : lève une exception (ou renvoie False) si la réponse est incorrecte.\n',
-  javascript: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  typescript: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  jsx: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  tsx: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  java: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  c: '// Harnais : renvoie 0 si la réponse est correcte, non-zéro sinon.\n',
-  'c++': '// Harnais : renvoie 0 si la réponse est correcte, non-zéro sinon.\n',
-  'c#': '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
-  go: '// Harnais : lève une erreur (ou renvoie false) si la réponse est incorrecte.\n',
-  rust: '// Harnais : panique (ou renvoie false) si la réponse est incorrecte.\n',
-  php: '// Harnais : lève une exception (ou renvoie false) si la réponse est incorrecte.\n',
+  // Interprétés : le harnais RENVOIE un booléen, comme les gabarits du backend (V2/V5) — un
+  // harnais qui ne fait qu'un `assert` (sans renvoyer vrai) échoue toujours.
+  python: '# Harnais : renvoie True si la réponse est correcte (False ou une exception = échec).\n',
+  javascript: '// Harnais : renvoie true si la réponse est correcte (false ou une exception = échec).\n',
+  typescript: '// Harnais : renvoie true si la réponse est correcte (false ou une exception = échec).\n',
+  jsx: '// Harnais : renvoie true si la réponse est correcte (false ou une exception = échec).\n',
+  tsx: '// Harnais : renvoie true si la réponse est correcte (false ou une exception = échec).\n',
+  // Compilés : le harnais est un corps qui RENVOIE UN BOOLÉEN. C'est cette forme que le
+  // superviseur note sans que l'étudiant puisse falsifier son résultat (harnais compilé dans un
+  // processus séparé, sous un UID séparé) — le gabarit du backend, plus détaillé, prime.
+  java: '// Harnais : renvoie true si la réponse est correcte, false sinon.\n',
+  c: '/* Harnais : renvoie vrai si la réponse est correcte, faux sinon. */\n',
+  'c++': '/* Harnais : renvoie vrai si la réponse est correcte, faux sinon. */\n',
+  'c#': '// Harnais : renvoie true si la réponse est correcte, false sinon.\n',
+  go: '// Harnais : renvoie true si la réponse est correcte, false sinon.\n',
+  rust: '// Harnais : une expression booléenne, vraie si la réponse est correcte.\n',
+  php: '// Harnais : renvoie true si la réponse est correcte (false ou une exception = échec).\n',
   sql: '-- Harnais : requête de vérification renvoyant vrai/faux.\n',
   bash: '# Harnais : sortie 0 si la réponse est correcte, non-zéro sinon.\n',
 };
@@ -273,6 +356,7 @@ export function questionToDraft(q: Question): QuestionDraft {
     dragItems: q.dragItems?.map((d) => ({ ...d })),
     languageId: q.language?.id,
     startCode: q.startCode,
+    execTimeoutMs: q.execTimeoutMs,
     testCases: q.testCases?.map((t) => ({ ...t })),
   };
 }
@@ -321,6 +405,7 @@ export function draftToQuestion(
     })),
     language,
     startCode: draft.startCode,
+    execTimeoutMs: draft.execTimeoutMs,
     testCases: draft.testCases?.map((t, i) => ({
       id: t.id ?? -(i + 1),
       name: t.name,

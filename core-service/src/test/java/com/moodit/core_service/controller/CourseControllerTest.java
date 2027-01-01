@@ -17,6 +17,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.util.List;
 
+import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -27,6 +28,9 @@ class CourseControllerTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @MockitoBean
+    private com.moodit.core_service.service.QuizHarnessGuard harnessGuard;
 
     @MockitoBean
     private CourseService courseService;
@@ -297,6 +301,42 @@ class CourseControllerTest {
 
             mockMvc.perform(delete("/api/courses/99"))
                     .andExpect(status().isNotFound());
+        }
+    }
+
+    @Nested
+    @DisplayName("POST /api/courses/{courseId}/quizzes — harnais vérifiés avant l'écriture (#116)")
+    class CreateQuiz {
+
+        @Test
+        @DisplayName("Valide → harnais vérifiés, puis quiz créé")
+        void verifieLesHarnaisPuisCree() throws Exception {
+            when(quizService.createQuiz(eq(1), any(QuizDetailDTO.class)))
+                    .thenReturn(QuizDetailDTO.builder().id(9).build());
+
+            mockMvc.perform(post("/api/courses/1/quizzes").contentType(MediaType.APPLICATION_JSON)
+                            .header("X-User-Email", "prof@test.ca")
+                            .content("{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.id").value(9));
+
+            var order = inOrder(harnessGuard, quizService);
+            order.verify(harnessGuard).requirePublishable(isNull(), argThat(d -> "Q".equals(d.getTitle())), eq("prof@test.ca"));
+            order.verify(quizService).createQuiz(eq(1), any(QuizDetailDTO.class));
+        }
+
+        @Test
+        @DisplayName("Harnais cassé → 400 avec le diagnostic, rien n'est créé")
+        void harnaisCasse_400() throws Exception {
+            doThrow(new com.moodit.core_service.exception.InvalidQuizException("Question 1 : cassé"))
+                    .when(harnessGuard).requirePublishable(isNull(), any(QuizDetailDTO.class), any());
+
+            mockMvc.perform(post("/api/courses/1/quizzes").contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"title\":\"Q\",\"isPublished\":true,\"questions\":[]}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(content().string("Question 1 : cassé"));
+
+            verify(quizService, never()).createQuiz(any(), any());
         }
     }
 }
