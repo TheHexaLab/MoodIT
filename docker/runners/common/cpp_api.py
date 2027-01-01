@@ -115,7 +115,7 @@ class Inv:
         # Formes de recherche de nom que les bouchons ne reproduisent pas (run_c_rpc
         # contre-vérifie alors les réussites) : amie, `using` dans un espace, surcharge non
         # publique (noms).
-        self.risks = {"friend": False, "ns_using": False, "nonpublic": []}
+        self.risks = {"friend": False, "ns_using": False, "nonpublic": [], "dropped": []}
         # Portée LEXICALE de la déclaration en cours (espaces de noms, puis classes englobantes) :
         # clang écrit un type dépendant sans qualificatif (`Boite<T>` dans `namespace a`), relu
         # de la portée la plus proche à la plus lointaine (ref_dependent), comme en C++.
@@ -463,6 +463,10 @@ class Inv:
                     continue
                 f = self.function(ch, (), tps)
                 if f is None:
+                    # Écartée (type non représentable) : elle ne masque plus la surcharge de la
+                    # base au noteur (`D::f(string_view)` contre `B::f(const char *)`) — nom
+                    # rapporté, réussites contre-vérifiées s'il est nommé.
+                    self.risks["dropped"].append(ch.spelling)
                     continue
                 f.update({"static": ch.is_static_method(), "const": ch.is_const_method(),
                           "virtual": ch.is_virtual_method(),
@@ -529,6 +533,8 @@ class Inv:
                     continue  # définition hors classe d'une méthode
                 self.where = list(ns)
                 f = self.function(ch, ns, [])
+                if f is None:
+                    self.risks["dropped"].append(ch.spelling)
                 if f is not None:
                     f["ns"] = list(ns)
                     f["defined"] = ch.is_definition()
@@ -606,7 +612,8 @@ def inventory(path, cpp=True, gcc_dir=None):
             "top_names": list(dict.fromkeys(inv.top_names)),
             "top_types": list(dict.fromkeys(inv.top_types)), "inline_ns": inv.inline_ns[:64],
             "lookup_risks": {"friend": inv.risks["friend"], "ns_using": inv.risks["ns_using"],
-                             "nonpublic": list(dict.fromkeys(inv.risks["nonpublic"]))[:256]}}
+                             "nonpublic": list(dict.fromkeys(inv.risks["nonpublic"]))[:256],
+                             "dropped": list(dict.fromkeys(inv.risks["dropped"]))[:256]}}
 
 
 def discover(path, gcc_dir=None):

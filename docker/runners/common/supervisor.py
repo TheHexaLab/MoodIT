@@ -3147,10 +3147,25 @@ def java_parent_mapping(parent_header, clause):
 # classe locale ou anonyme (un seul bouchon, le plus proche). Réussites contre-vérifiées.
 JAVA_SEMANTIC_TRIGGERS = ("getClass", "class", "Class", "forName", "reflect", "Modifier",
                           "Thread", "Executor", "Executors", "ExecutorService", "parallel",
-                          "parallelStream", "CompletableFuture", "ForkJoinPool", "instanceof")
+                          "parallelStream", "CompletableFuture", "ForkJoinPool", "instanceof",
+                          # Flux redirigés par le harnais : l'affichage du code soumis passe
+                          # par le serveur, pas par le flux du harnais.
+                          "setOut", "setIn", "setErr")
+JAVA_SEALED_DECL = re.compile(
+    r"(?<!-)\bsealed\s+(?:(?:public|protected|private|static|abstract|strictfp)\s+)*(?:class|interface)\s+(\w+)")
+JAVA_PRIVATE_NESTED = re.compile(
+    r"\bprivate\s+(?:(?:static|final|abstract|sealed|non-sealed|strictfp)\s+)*"
+    r"(?:class|interface|record|enum)\s+(\w+)")
+# Sous-classe ANONYME d'un bouchon dans le harnais (`new Source(5) { … }` : l'objet créé chez
+# le code soumis est de la classe de base, il ne voit pas les redéfinitions), motif de type dans
+# un `switch` (`case Marque m ->` : un objet d'une classe locale n'a qu'un bouchon) — réussites
+# contre-vérifiées. Sur le harnais blanchi.
+JAVA_SEMANTIC_PATTERNS = re.compile(
+    r"\bnew\s+[\w.]+\s*(?:<[^;{}()]*>)?\s*\([^;{}]*\)\s*\{"
+    r"|\bcase\s+[A-Z][\w.]*\s*(?:<[^;{}()]*>)?\s*(?:[a-z_]\w*\s*)?(?:\(|->|:)")
 
 
-def java_api_model(javap, klass, harness, report=None):
+def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
     """API ORIENTÉE OBJET du code soumis compilé, lue sur javap → (statiques aplaties de la
     principale, formes des bouchons, noms binaires bouchonnés, statiques de la principale).
     FONCTION PURE (testée). Lève SubmissionRefused (bornes de la hiérarchie).
@@ -3475,8 +3490,17 @@ def java_api_model(javap, klass, harness, report=None):
                 {s: (by_binary.get(java_type_base(headers[s]["extends"] or ""))) for s in entries})
             statics = [m for m in chain.get(src, statics) if (m[1], tuple(m[2])) not in blocked[src]]
         abstract = header["kind"] == "interface" or header["abstract"]
+        # `sealed … permits` (javap -p ne l'affiche pas : noms lus sur le source, `sealed`) :
+        # reproduit, sinon un `switch` exhaustif du harnais sans `default` ne compilait plus.
+        # Les bouchons permis sont `final`, scellés ou `non-sealed`, comme javac l'exige.
+        is_sealed = src.split(".")[-1] in sealed
+        permits = [c for c in emitted if any(p == src for p, _ in parent_links(c))] if is_sealed else []
+        under_sealed = any(p.split(".")[-1] in sealed for p, _ in parent_links(src))
         shapes.append({
             "name": src, "kind": header["kind"], "abstract": header["abstract"],
+            "sealed": is_sealed and bool(permits), "permits": permits,
+            "non_sealed": under_sealed and not is_sealed and (
+                header["kind"] == "interface" or src in subclassed),
             "final": src not in subclassed, "tparams": tparams, "tvars": tvars,
             "extends": extends, "implements": implements, "ctors": apis[src][0],
             "methods": methods, "statics": statics, "defaults": defaults_of[src],
@@ -3811,8 +3835,9 @@ def java_shape_lines(shape, top=False, main=False, flat=(), self_statics=frozens
     tvars, tparams = shape.get("tvars") or {}, shape.get("tparams") or ""
     head_pad = "" if (top or main) else "    "
     pad = "    " if main else "        "
+    seal = "sealed " if shape.get("sealed") else ("non-sealed " if shape.get("non_sealed") else "")
     if kind == "interface":
-        head = "%sinterface %s%s" % ("public " if (main or not top) else "", simple, tparams)
+        head = "%s%sinterface %s%s" % ("public " if (main or not top) else "", seal, simple, tparams)
         if shape.get("implements"):
             head += " extends " + ", ".join(shape["implements"])
     elif kind == "shell":
@@ -3824,12 +3849,14 @@ def java_shape_lines(shape, top=False, main=False, flat=(), self_statics=frozens
             prefix += "static "
         if shape.get("abstract"):
             prefix += "abstract "
-        elif shape.get("final", True):
+        elif shape.get("final", True) and not seal:
             prefix += "final "
-        head = "%sclass %s%s extends %s" % (prefix, simple, tparams,
-                                            shape.get("extends") or "MooditObjet")
+        head = "%s%sclass %s%s extends %s" % (prefix, seal, simple, tparams,
+                                              shape.get("extends") or "MooditObjet")
         if shape.get("implements"):
             head += " implements " + ", ".join(shape["implements"])
+    if shape.get("sealed"):
+        head += " permits " + ", ".join(shape["permits"])
     lines = [head_pad + head + " {"]
     if kind == "shell":
         lines.append(pad + "private %s() {}" % simple)
@@ -3869,7 +3896,10 @@ def java_shape_lines(shape, top=False, main=False, flat=(), self_statics=frozens
             continue
         target = name if (ident, tuple(types)) in self_statics else None
         lines += java_relay(ret, ident, types, {}, target=target, static=True, pad=pad)
-    if shape.get("impl") is not None and (kind == "interface" or shape.get("abstract")):
+    # Type SCELLÉ : aucune classe anonyme ni lambda ne peut l'implémenter, et un MooditImpl non
+    # permis ne compilerait pas (ou rendrait le `switch` du harnais non exhaustif).
+    if shape.get("impl") is not None and (kind == "interface" or shape.get("abstract")) \
+            and not shape.get("sealed"):
         # Objet d'une classe ABSTRAITE ou d'une INTERFACE rendu par le code soumis (classe
         # anonyme, lambda, sous-classe sans bouchon) : la fabrique le reçoit sous ce bouchon
         # concret, qui relaie toutes les méthodes visibles.
@@ -3895,7 +3925,8 @@ def java_factory_source(shapes):
              "        MooditRpc.Poignee p = new MooditRpc.Poignee(h);",
              "        switch (c) {"]
     for shape in shapes:
-        if shape["kind"] == "shell":
+        if shape["kind"] == "shell" or (shape.get("sealed") and (
+                shape["kind"] == "interface" or shape.get("abstract"))):
             continue
         concrete = shape["name"] + (".MooditImpl" if shape["kind"] == "interface"
                                     or shape.get("abstract") else "")
@@ -4024,8 +4055,15 @@ final class MooditRpc {
     private static final java.io.BufferedReader ENTREE = new java.io.BufferedReader(
             new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
     private static final java.io.PrintStream SORTIE = System.out;
+    // Flux d'erreur RÉEL (nonce), saisi avec les autres à l'initialisation.
+    static final java.io.PrintStream ERREUR = System.err;
 
     private MooditRpc() {}
+
+    // Initialisation FORCÉE au début de main, avant le harnais : un `System.setOut(tampon)` du
+    // harnais avant son premier appel faisait partir les requêtes dans son tampon (noteur
+    // bloqué jusqu'au temps limite), un `setErr` y envoyait le nonce.
+    static void demarre() {}
 
     private static final java.security.SecureRandom ALEA = new java.security.SecureRandom();
 
@@ -4288,6 +4326,7 @@ __CORPS__
     }
 
     public static void main(String[] args) {
+        MooditRpc.demarre();
         boolean ok;
         try {
             ok = harnais();
@@ -4305,9 +4344,9 @@ __CORPS__
         if (ok) {
             // Nonce sur STDERR : stdout est le tube vers l'étudiant, et l'étudiant ne tient
             // aucun descripteur sur ce flux-ci.
-            System.err.println();
-            System.err.println("__NONCE__");
-            System.err.flush();
+            MooditRpc.ERREUR.println();
+            MooditRpc.ERREUR.println("__NONCE__");
+            MooditRpc.ERREUR.flush();
         }
         System.exit(ok ? 0 : 1);
     }
@@ -4757,7 +4796,8 @@ def harness_catches(harness, language):
     `recover()`. Un harnais `try { fact(-1); return false; } catch (RuntimeException e) {…}`
     réussissait donc par RPC sur une récursion sans garde, que le direct note fausse : ses
     réussites sont contre-vérifiées (ExitState.verify_pass). Large exprès."""
-    word = {"java": r"\bcatch\b", "csharp": r"\bcatch\b", "go": r"\brecover\b"}[language]
+    word = {"java": r"\bcatch\b", "csharp": r"\bcatch\b", "cpp": r"\bcatch\b",
+            "go": r"\brecover\b"}[language]
     # Texte BRUT, sans blanchiment, dans tous les langages : blank_code ne connaît ni les
     # chaînes verbatim C# (`@"C:\"` : la barre finale lue comme un échappement) ni les text
     # blocks Java (`"""` à guillemets impairs) — tout le harnais qui suit était blanchi, son
@@ -9386,6 +9426,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
 
     # 1. Le code étudiant, SEUL. Son fichier harnais n'est même pas copié ici.
     student_file = None
+    java_sources = []
     for ident in sorted(os.listdir(src)):
         if not ident.endswith(".java") or ident.startswith("Moodit"):
             continue
@@ -9393,6 +9434,7 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
             body_text = f.read()
         if "__MOODIT_HARNAIS__" in body_text:
             continue                      # le harnais du prof ne suit JAMAIS l'etudiant
+        java_sources.append(body_text)
         student_file = os.path.join(student_src, ident)
         with open(student_file, "w", encoding="utf-8") as f:
             f.write(body_text)
@@ -9459,7 +9501,15 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # API ORIENTÉE OBJET : un bouchon par classe et interface, à sa place dans la hiérarchie,
     # génériques, méthodes `void` et objets transmis par poignée compris.
     report = {}
-    method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness, report)
+    student_text = blank_code("\n".join(java_sources))
+    # Types SCELLÉS (javap -p ne le montre pas) et classes imbriquées PRIVÉES (le bouchon les
+    # rend publiques : `new Solution.Noeud(3)` compilait au noteur, pas en vrai) — lus sur le
+    # source blanchi.
+    sealed_names = frozenset(JAVA_SEALED_DECL.findall(student_text))
+    private_nested = set(JAVA_PRIVATE_NESTED.findall(student_text))
+    method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness, report,
+                                                                sealed_names)
+    report["partial"] = sorted(set(report.get("partial", ())) | private_nested)
     # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
     check_relayed_params(method_list, [(s["name"], s.get("ctors") or [], s.get("methods") or [])
                                        for s in shapes],
@@ -9485,7 +9535,8 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # Sémantique que le bouchon ne reproduit pas (JAVA_SEMANTIC_TRIGGERS) : réflexion, fils,
     # `instanceof`.
     if report.get("foreign") or any(harness_mentions(harness, n) for n in JAVA_SEMANTIC_TRIGGERS) or any(
-            harness_mentions(harness, n) for n in report.get("partial", ())):
+            harness_mentions(harness, n) for n in report.get("partial", ())) \
+            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
         [klass] + [s["name"] for s in shapes if "." not in s["name"]], harness)
@@ -9908,6 +9959,13 @@ def cpp_plain_hierarchy(model):
 
     return any(not virtual_dtor(b[0][1]) for t in model.types.values()
                for b in t.get("bases_all") or ())
+
+
+# Mots du harnais qui interrogent la REPRÉSENTATION du type (le bouchon dérive de
+# `virtual moodit::Objet` et porte des mandataires de champ) — avec `std::is_…` / `std::has_…`
+# (run_c_rpc) : réussites contre-vérifiées.
+CPP_SEMANTIC_TRIGGERS = ("sizeof", "alignof", "offsetof", "noexcept", "typeid", "dynamic_cast",
+                         "is_polymorphic_v", "has_virtual_destructor_v")
 
 
 # Noms de surcharges non publiques lus dans l'inventaire (borne, cpp_api en rend autant).
@@ -10998,11 +11056,25 @@ def cpp_scalar_target(r):
 def cpp_inexact_relays(model, harness):
     """Entrées que le harnais nomme dont le relais n'est pas exact : pointeur vers un scalaire en
     paramètre (un seul élément sans taille connue) ou en retour (copie), référence vers un
-    scalaire rendue (écriture à travers perdue). FONCTION PURE (testée)."""
+    scalaire rendue (écriture à travers perdue). FONCTION PURE (testée).
+
+    Aussi : deux références vers un scalaire ou une chaîne dont une non const (le serveur en fait
+    deux variables : `echange(x, x)` n'y est plus un alias), une référence CONST rendue (le
+    noteur garde une copie figée), une référence non const en paramètre quand le harnais attrape
+    une exception (l'écriture faite avant le `throw` ne revient pas)."""
+    catches = harness_catches(harness, "cpp")
+
     def inexact(entry):
         refs = [p[0] for p in entry.get("params", [])] + [entry.get("ret")]
+        scalar_refs = [r[0] for r in refs[:-1] if isinstance(r, list) and len(r) == 2
+                       and isinstance(r[1], str) and r[0] in ("ref", "cref")]
+        if len(scalar_refs) >= 2 and "ref" in scalar_refs:
+            return True
+        if catches and "ref" in scalar_refs:
+            return True
         return any(r is not None and not isinstance(r, str) and len(r) == 2 and (
-            (isinstance(r[1], str) and (r[0] in ("ptr", "cptr") or (r[0] == "ref" and r is entry.get("ret"))))
+            (isinstance(r[1], str) and (r[0] in ("ptr", "cptr") or (
+                r[0] in ("ref", "cref") and r is entry.get("ret"))))
             # Référence NON CONSTANTE vers une enum, ou vers un paramètre de template (scalaire
             # une fois instancié) : l'argument n'est pas réécrit chez le harnais (moodit::Ref
             # ne vise qu'un scalaire nommé) — une écriture perdue ferait passer un code faux.
@@ -12721,13 +12793,16 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         # NON polymorphe : les bouchons, eux, le sont toujours (base virtuelle ::moodit::Objet) —
         # `delete` par la base, `typeid`, `dynamic_cast` passaient sans destructeur virtuel.
         risks = inv.get("lookup_risks") if isinstance(inv.get("lookup_risks"), dict) else {}
-        nonpublic = [n for n in itertools.islice(risks.get("nonpublic") or (), CPP_MAX_RISK_NAMES)
+        nonpublic = [n for n in itertools.islice(itertools.chain(
+            risks.get("nonpublic") or (), risks.get("dropped") or ()), 2 * CPP_MAX_RISK_NAMES)
                      if isinstance(n, str)]
         if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings
                 or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)
                 or any(n.startswith("operator") or harness_mentions(harness, n)
                        for n in sorted(model.qual_pairs))
-                or cpp_plain_hierarchy(model)):
+                or cpp_plain_hierarchy(model)
+                or any(harness_mentions(harness, n) for n in CPP_SEMANTIC_TRIGGERS)
+                or re.search(r"\bstd\s*::\s*(is|has)_\w+", harness)):
             EXIT_STATE.verify_pass = True
     else:
         model, methods = None, c_api_functions(inv)

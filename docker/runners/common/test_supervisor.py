@@ -7106,7 +7106,8 @@ def java_pair(student, harness, klass="Solution"):
                                capture_output=True, text=True).stdout
         JAVA_PAIR_REPORT.clear()
         method_list, shapes, stubbed, main_statics = supervisor.java_api_model(
-            javap, klass, harness, JAVA_PAIR_REPORT)
+            javap, klass, harness, JAVA_PAIR_REPORT,
+            frozenset(supervisor.JAVA_SEALED_DECL.findall(supervisor.blank_code(student))))
         files = {klass + ".java": supervisor.java_stub_file(
                      klass, method_list, shapes, {(i, tuple(t)) for _, i, t in main_statics}),
                  "MooditGrader.java": supervisor.java_grader_source(harness, "NONCE42")}
@@ -7542,6 +7543,40 @@ class JavaOopProxyTest(unittest.TestCase):
                     verdict, err = self._pair(template % value, harness)
                     self.assertEqual(expected, verdict, err)
 
+    def test_sealed_hierarchies_and_redirected_streams(self):
+        """`sealed … permits` reproduit (un `switch` exhaustif sans `default` compile au noteur) ;
+        `System.setOut` du harnais avant son premier appel ne détourne plus les requêtes."""
+        student = ("public class Solution { public static void main(String[] a) {} }\n"
+                   "sealed interface Forme permits Carre, Rond { int cotes(); }\n"
+                   "final class Carre implements Forme { public int cotes() { return %s; } }\n"
+                   "non-sealed class Rond implements Forme { public int cotes() { return 0; } }\n"
+                   "abstract sealed class Animal permits Chat {}\nfinal class Chat extends Animal {}\n")
+        harness = ("Forme f = new Carre();\nint n = switch (f) { case Carre c -> c.cotes(); "
+                   "case Rond r -> -1; };\nreturn n == 4;")
+        version = subprocess.run(["javac", "-version"], capture_output=True, text=True)
+        major = re.search(r"javac (\d+)", version.stdout + version.stderr)
+        # Motifs dans un `switch` : Java 21 (l'image java en a 25).
+        cases = (("4", "PASS"), ("3", "FAIL")) if major and int(major.group(1)) >= 21 else ()
+        for value, expected in cases:
+            with self.subTest(value=value):
+                verdict, err = self._pair(student % value, harness)
+                self.assertEqual(expected, verdict, err)
+        verdict, err = self._pair(
+            "public class Solution { static int k() { System.out.print(\"x\"); return 3; }\n"
+            "    public static void main(String[] a) {} }\n",
+            "java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();\n"
+            "System.setOut(new java.io.PrintStream(b));\nreturn Solution.k() == 3;")
+        self.assertEqual("PASS", verdict, err)
+        # Sous-classe anonyme d'un bouchon, motif de type : contre-vérifiés ; imbriquée privée lue.
+        for harness in ("Source s = new Source(5) { public int valeur() { return 1; } };",
+                        "return switch (f) { case Marque m -> false; default -> true; };"):
+            self.assertTrue(supervisor.JAVA_SEMANTIC_PATTERNS.search(supervisor.blank_code(harness)))
+        self.assertFalse(supervisor.JAVA_SEMANTIC_PATTERNS.search("return new Carre(2).aire() == 4;"))
+        self.assertEqual(["Noeud"], supervisor.JAVA_PRIVATE_NESTED.findall(
+            "public class Solution { private static class Noeud {} static class Autre {} }"))
+        self.assertEqual(["Forme"], supervisor.JAVA_SEALED_DECL.findall(
+            "sealed interface Forme permits A {} non-sealed class A implements Forme {}"))
+
     def test_unrelayed_overloads_are_reported_and_interface_implementations_kept(self):
         """Surcharge NON relayée (`k(char)`, `k(float)`, `k(Number)`, `k(CharSequence)`) : javac
         lie l'appel du harnais à une autre surcharge du bouchon, le serveur l'exécute — le nom est
@@ -7566,7 +7601,8 @@ class JavaOopProxyTest(unittest.TestCase):
         source = runner_source(supervisor.run_java_rpc)
         self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) for n in '
                       'JAVA_SEMANTIC_TRIGGERS) or any(\n'
-                      '            harness_mentions(harness, n) for n in report.get("partial", ())):\n'
+                      '            harness_mentions(harness, n) for n in report.get("partial", ())) \\\n'
+                      '            or JAVA_SEMANTIC_PATTERNS.search(blank_code(harness)):\n'
                       '        EXIT_STATE.verify_pass = True', source)
         # Les harnais qui sondent la classe réelle ou la concurrence déclenchent bien.
         for harness in ("return Point.class.getDeclaredFields().length == 1;",
@@ -9147,6 +9183,8 @@ class CppRelayFormsTest(unittest.TestCase):
                  "namespace a { int g(double) { return 2; } using b::g; }\n", {"ns_using": True}),
                 ("struct C { int k(double) { return 1; } C(double) {} private: int k(int) { return 0; }"
                  " C(int) {} };\n", {"nonpublic": ["k", "C"]}),
+                ("#include <string_view>\nstruct B { virtual ~B() {} int f(const char *) const { return 1; } };\n"
+                 "struct D : B { int f(std::string_view) const { return 2; } };\n", {"dropped": ["f"]}),
                 ("int f(int x) { return x; }\n", {}))
             for k, (src, expected) in enumerate(cases):
                 with self.subTest(src=src[:40]):
@@ -9160,13 +9198,31 @@ class CppRelayFormsTest(unittest.TestCase):
                     self.assertEqual(expected.get("friend", False), risks["friend"])
                     self.assertEqual(expected.get("ns_using", False), risks["ns_using"])
                     self.assertEqual(sorted(expected.get("nonpublic", [])), sorted(risks["nonpublic"]))
+                    self.assertEqual(sorted(expected.get("dropped", [])), sorted(risks["dropped"]))
         finally:
             shutil.rmtree(work, ignore_errors=True)
         source = runner_source(supervisor.run_c_rpc)
         self.assertIn('if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings',
                       source)
-        for needle in ('or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)',
-                       'for n in sorted(model.qual_pairs))', 'or cpp_plain_hierarchy(model)):'):
+        # Alias de références scalaires, référence const rendue, écriture avant un `throw`
+        # attrapé : relais inexacts (contre-vérifiés).
+        def fn(name, params, ret="void"):
+            return {"name": name, "ret": ret, "params": [[p, False] for p in params], "tparams": [],
+                    "variadic": False, "ns": [], "defined": True}
+        model = supervisor.CppModel({"functions": [
+            fn("echange", [["ref", "int"], ["ref", "int"]]),
+            fn("nom", [], ["cref", "string"]),
+            fn("divise", ["int", "int", ["ref", "int"]]),
+            fn("simple", [["ref", "int"]])]})
+        self.assertEqual(["echange"], supervisor.cpp_inexact_relays(model, "int x = 1; echange(x, x);"))
+        self.assertEqual(["nom"], supervisor.cpp_inexact_relays(model, "return nom() == \"A\";"))
+        self.assertEqual([], supervisor.cpp_inexact_relays(model, "int q; divise(1, 0, q); simple(q);"))
+        self.assertEqual(["divise", "simple"], supervisor.cpp_inexact_relays(
+            model, "int q; try { divise(1, 0, q); simple(q); } catch (int) {}"))
+        for needle in ('or any(harness_mentions(harness, n) for n in CPP_SEMANTIC_TRIGGERS)',
+                       'risks.get("nonpublic") or (), risks.get("dropped") or ()',
+                       'or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)',
+                       'for n in sorted(model.qual_pairs))', 'or cpp_plain_hierarchy(model)'):
             self.assertIn(needle, source)
 
     def test_const_and_reference_qualified_pairs_are_reported(self):
