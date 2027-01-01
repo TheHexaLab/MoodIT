@@ -2672,6 +2672,34 @@ class CppClangModelTest(unittest.TestCase):
         self.assertGreater(entries, 0)
         self.assertGreater(params, 0)
 
+    def test_clang_reads_injected_names_and_the_nothrow_move_trait(self):
+        # Lancé dans l'image C (libclang) : nom injecté `const Box &` = `Box<T>` (sans arguments,
+        # il faisait planter le superviseur) ; trait `noexcept` du déplacement du VRAI type,
+        # implicite compris (membre à copie seule : std::vector copie).
+        try:
+            import cpp_api
+        except ImportError:
+            self.skipTest("libclang absent : inventaire réel non lu")
+        src = ("#include <deque>\n"
+               "template <class T> struct Box { T v; Box(T x) : v(x) {} Box(const Box &o) : v(o.v) {}\n"
+               "  bool same(const Box &o) const { return v == o.v; } };\n"
+               "struct B { int v; B(int x) : v(x) {} B(const B &) : v(0) {} B(B &&o) noexcept : v(o.v) {} };\n"
+               "struct C { C() {} C(const C &) {} };\n"
+               "struct A1 { B b; C c; };\nstruct A2 { B b; };\nstruct A3 { B b; std::deque<int> d; };\n"
+               "struct A4 { B b; ~A4() noexcept(false) {} };")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            inv = cpp_api.inventory(path, cpp=True, gcc_dir=cpp_api.gcc_install_dir())
+        by = {t["name"]: t for t in inv["types"]}
+        same = next(m for m in by["Box"]["methods"] if m["name"] == "same")
+        self.assertEqual(["cref", ["t", by["Box"]["usr"], [["tp", 0, 0]]]], same["params"][0][0])
+        self.assertEqual({"Box": None, "B": True, "C": False, "A1": False, "A2": True, "A3": False,
+                          "A4": False}, {n: t["nt"] for n, t in by.items()})
+        model = supervisor.CppModel(inv)
+        self.assertTrue(supervisor.cpp_move_inexact(model))      # Box : template, trait inconnu
+
     def test_hostile_inventory_entries_are_dropped_not_copied(self):
         base = json.loads(json.dumps(CPP_INV))
         rect = next(t for t in base["types"] if t["name"] == "Rect")
@@ -6274,15 +6302,13 @@ class PlatformInterruptionTest(unittest.TestCase):
             # Déplacement du bouchon : `noexcept` du code soumis s'il le déclare (std::vector
             # déplace à la réallocation seulement s'il l'est), sinon noexcept ; un déplacement
             # non noexcept ou inconnu fait contre-vérifier les réussites.
-            self.assertTrue(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": True}))
-            self.assertFalse(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": False}))
-            self.assertFalse(supervisor.cpp_stub_move_nothrow({"move_user": True, "move_nothrow": None}))
-            self.assertTrue(supervisor.cpp_stub_move_nothrow({"move_user": False}))
-            model = types.SimpleNamespace(types={"a": {"move_user": True, "move_nothrow": True}})
+            self.assertTrue(supervisor.cpp_stub_move_nothrow({"nt": True}))
+            self.assertFalse(supervisor.cpp_stub_move_nothrow({"nt": False}))
+            self.assertTrue(supervisor.cpp_stub_move_nothrow({"nt": None}))
+            model = types.SimpleNamespace(types={"a": {"nt": True}, "b": {"nt": False}})
             self.assertFalse(supervisor.cpp_move_inexact(model))
-            for nothrow in (False, None):
-                model.types["b"] = {"move_user": True, "move_nothrow": nothrow}
-                self.assertTrue(supervisor.cpp_move_inexact(model))
+            model.types["c"] = {"nt": None}
+            self.assertTrue(supervisor.cpp_move_inexact(model))
             self.assertIn("or cpp_move_inexact(model)", runner_source(supervisor.run_c_rpc))
             self.assertIn("clock", supervisor.cpp_class_clash_message({"clock"}))
             self.assertTrue(supervisor.needs_review(supervisor.cpp_class_clash_message({"clock"})))
@@ -6907,6 +6933,24 @@ class DirectCrossCheckTest(unittest.TestCase):
             self.assertEqual(build, err)
         self.assertEqual(supervisor.GRADER_LIMIT_REVIEW + ".",
                          supervisor.grader_limit_message(supervisor.HARNESS_BUILD_ERROR))
+        # Repli imbriqué Java/C# permis sur ce chemin SEULEMENT si la classe séparée n'a buté que
+        # sur des accès (membre privé relayé par réflexion) ; pas sur `carre(3)` non qualifié.
+        access = supervisor.direct_access_errors_only
+        self.assertTrue(access("java", "/b/MooditDirect.java:4: error: aide(int) has private "
+                                       "access in Solution\n    return Solution.aide(2);\n1 error\n"))
+        self.assertFalse(access("java", "/b/MooditDirect.java:4: error: aide(int) has private "
+                                        "access in Solution\n/b/MooditDirect.java:5: error: "
+                                        "cannot find symbol\n2 errors\n"))
+        self.assertFalse(access("java", "/b/MooditDirect.java:4: error: cannot find symbol\n"))
+        self.assertTrue(access("csharp", "a.cs(9,17): error CS0122: `Solution.Double(int)' is "
+                                         "inaccessible due to its protection level\n"
+                                         "a.cs(1,36): (Location of the symbol related to previous error)\n"))
+        self.assertFalse(access("csharp", "a.cs(9,35): error CS0103: The name `Carre' does not exist\n"))
+        self.assertFalse(access("java", "x" * 1500))
+        self.assertFalse(access("cpp", "error: private"))
+        self.assertFalse(access("java", ""))
+        self.assertIn("if allow_nested or direct_access_errors_only(language, diag)",
+                      inspect.getsource(supervisor.direct_check))
 
     def test_nothing_to_confirm_is_left_alone(self):
         # Réussi, sauté, interrompu, mort par signal, cause posée, review déjà décidée, langage

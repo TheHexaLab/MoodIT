@@ -10446,6 +10446,8 @@ class CppModel:
                 t[flag] = bool(t.get(flag))
             if t.get("move_nothrow") not in (True, False):
                 t["move_nothrow"] = None
+            if t.get("nt") not in (True, False):
+                t["nt"] = None
 
             # Affectation de copie ou de déplacement soumise : le bouchon a la sienne (relayée).
             def own_assign(m, usr=t["usr"]):
@@ -10665,6 +10667,11 @@ class CppModel:
                 return False
             target = self.types[r[1]]
             if len(r[2]) > len(target["tparams"]):
+                return False
+            # Argument manquant SANS défaut (nom injecté mal lu) : cpp_full_args le complétait
+            # par None, et cpp_wire_name plantait le superviseur.
+            if any(not (isinstance(p, list) and len(p) > 3 and p[3] is not None)
+                   for p in (target["tparams"] or [])[len(r[2]):]):
                 return False
             return all(self.ref_ok(a, ntparams, nmparams, depth + 1) for a in r[2])
         return False
@@ -13263,20 +13270,19 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
 
 
 def cpp_stub_move_nothrow(t):
-    """Le déplacement du bouchon est-il `noexcept` ? PURE (testée). Déclaré par le code soumis :
-    le sien. Sinon noexcept : le serveur déplace le vrai objet par std::move, qui COPIE quand le
-    vrai type n'a pas de déplacement — l'effet de la copie que std::vector aurait faite. Seul
-    écart possible (un membre dont le déplacement n'est pas noexcept : le vrai vector copie, le
-    bouchon déplace) : cpp_move_inexact, réussites contre-vérifiées."""
-    return bool(t.get("move_nothrow")) if t.get("move_user") else True
+    """Le déplacement du bouchon est-il `noexcept` ? PURE (testée). Celui du VRAI type
+    (`std::is_nothrow_move_constructible_v`, lu par clang : entrée "nt" de cpp_api) —
+    std::vector déplace à la réallocation seulement s'il l'est, sinon il copie ; un déplacement
+    faux `noexcept`, ou une copie fausse sous un déplacement implicite non noexcept,
+    RÉUSSISSAIT au noteur. Trait inconnu (template, type privé) : noexcept, et cpp_move_inexact
+    fait contre-vérifier les réussites."""
+    return t.get("nt") is not False
 
 
 def cpp_move_inexact(model):
-    """Réussite à contre-vérifier : un type dont le `noexcept` du déplacement est inconnu, ou
-    qui déclare un déplacement NON noexcept — membre d'un type au déplacement implicite, il
-    fait copier le vrai std::vector là où le bouchon déplace. PURE (testée)."""
-    return any(t.get("move_user") and t.get("move_nothrow") is not True
-               for t in model.types.values())
+    """Réussite à contre-vérifier : un type soumis dont le trait `noexcept` du déplacement est
+    inconnu (template de classe, type inaccessible, lecture impossible). PURE (testée)."""
+    return any(t.get("nt") not in (True, False) for t in model.types.values())
 
 
 def cpp_class_clash_message(names):
@@ -14145,6 +14151,27 @@ def direct_renames(language, inventory, harness, case_dir, env):
     return tuple(n for n in found if n in function_names), found
 
 
+# Erreur d'ACCÈS d'une compilation directe séparée (javac, mcs) : ligne d'erreur entière.
+DIRECT_ACCESS_ERROR = {
+    "java": re.compile(r": error: .*(?: has (?:private|protected) access in "
+                       r"| is not public in .*; cannot be accessed from outside package)"),
+    "csharp": re.compile(r"error CS0122: .* is inaccessible due to its protection level"),
+}
+DIRECT_ERROR_LINE = {"java": re.compile(r"^\S.*?:\d+: error: "),
+                     "csharp": re.compile(r"error CS\d+:")}
+
+
+def direct_access_errors_only(language, diag):
+    """Le diagnostic de la classe directe SÉPARÉE ne porte-t-il QUE des erreurs d'accès (membre
+    privé ou protégé) ? PURE (testée). Diagnostic coupé (1 500 caractères) : non — une erreur
+    d'une autre sorte peut suivre."""
+    text = diag or ""
+    if language not in DIRECT_ACCESS_ERROR or len(text) >= 1500:
+        return False
+    errors = [l for l in text.splitlines() if DIRECT_ERROR_LINE[language].search(l)]
+    return bool(errors) and all(DIRECT_ACCESS_ERROR[language].search(l) for l in errors)
+
+
 def direct_check(language, case_dir, env, timeout_s, case_index, build_only=False,
                  allow_nested=True):
     """Chemin DIRECT d'un cas → (DIRECT_PASS | DIRECT_FAIL | DIRECT_UNFINISHED | DIRECT_CUT,
@@ -14219,11 +14246,13 @@ def direct_check(language, case_dir, env, timeout_s, case_index, build_only=Fals
             # Java/C# : même repli, la classe directe imbriquée dans le type que le harnais nomme,
             # qui voit ses membres privés (direct_nested_source).
             if language in ("java", "csharp"):
-                # `allow_nested=False` (noteur qui ne compile pas, cross_check) : pas de repli imbriqué
-                # — dans le type hôte, `carre(3)` non qualifié compile, et un harnais vraiment
-                # faux passait pour une limite des bouchons (publication non bloquée).
+                # `allow_nested=False` (noteur qui ne compile pas, cross_check) : repli imbriqué
+                # SEULEMENT si la classe séparée n'a buté que sur des ACCÈS (membre privé, que
+                # le noteur relaie par réflexion) — dans le type hôte, `carre(3)` non qualifié
+                # compile aussi, et un harnais vraiment faux passait pour une limite des
+                # bouchons (publication non bloquée).
                 nested = (direct_nested_source(language, student_source, harness)
-                          if allow_nested else None)
+                          if allow_nested or direct_access_errors_only(language, diag) else None)
                 if nested is None:
                     return nobuild(diag)
                 area, run_cmd, second = build("direct_imbrique", (), nested)

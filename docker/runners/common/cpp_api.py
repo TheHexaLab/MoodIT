@@ -113,6 +113,7 @@ def ref_qualified(c):
 
 class Inv:
     def __init__(self, main):
+        self.spellings = {}
         self.main = main
         self.ids = {}
         self.types = []
@@ -194,6 +195,13 @@ class Inv:
         tmpl = decl
         args = []
         n = t.get_num_template_arguments()
+        if n < 0 and "<" in spelling:
+            # Nom de classe INJECTÉ (`const Box &` dans le corps de `template <class T> struct
+            # Box`) : clang le rend `Box<T>` sur la déclaration du patron (STRUCT_DECL, sans
+            # arguments lisibles). Rendu sans arguments, il faisait planter le superviseur
+            # (argument manquant, cpp_full_args) sur tout cas qui instancie le template : relu
+            # sur l'écriture, comme un template de classe.
+            return self.ref_dependent(spelling, tparams, head=self.usr(decl))
         if decl.kind == K.CLASS_TEMPLATE:
             # Tête par son USR (clang l'écrit sans qualificatif, `Boite<T>` pour `a::Boite`
             # comme pour `::Boite`) ; les arguments, eux, sont écrits qualifiés.
@@ -415,6 +423,10 @@ class Inv:
                  "deleted": [], "has_user_ctor": False}
         if tps is None:
             entry["skip"] = True
+        # Écriture qualifiée du type (trait `noexcept` du déplacement, move_traits) : types
+        # ordinaires seulement — un template dépend de ses arguments.
+        if c.kind != K.CLASS_TEMPLATE and "(anonymous" not in c.type.spelling:
+            self.spellings[len(self.types)] = c.type.spelling
         self.types.append(entry)
         for ch in c.get_children():
             pub = ch.access_specifier == ci.AccessSpecifier.PUBLIC
@@ -632,6 +644,48 @@ def included_lines(tu):
     return sorted(lines)[:256]
 
 
+def move_traits(path, args, inv):
+    """`std::is_nothrow_move_constructible_v<T>` de chaque type ordinaire soumis, lu par clang
+    (entrée "nt" : True/False ; None = inconnu). std::vector DÉPLACE à la réallocation seulement
+    si ce trait est vrai, sinon il copie : le bouchon doit faire le même choix, et son trait
+    dépend des bases, des membres et du destructeur, pas du seul déplacement déclaré. Une
+    assertion par ligne, ajoutée APRÈS le code soumis : celle qui échoue porte son marqueur
+    (trait vrai) ; une autre erreur sur sa ligne (type privé, incomplet) : inconnu."""
+    for entry in inv.types:
+        entry["nt"] = None
+    if not inv.spellings:
+        return
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            source = fh.read()
+        if not source.endswith("\n"):
+            source += "\n"
+        base = source.count("\n") + 2      # ligne vide, puis <type_traits>
+        order = sorted(inv.spellings)
+        extra = "\n#include <type_traits>\n" + "".join(
+            'static_assert(!std::is_nothrow_move_constructible_v<%s>, "moodit_nt_%d");\n'
+            % (inv.spellings[i], i) for i in order)
+        tu = ci.Index.create().parse(path, args=args, unsaved_files=[(path, source + extra)])
+        line_of = {base + 1 + k: i for k, i in enumerate(order)}
+        failed, broken = set(), set()
+        for d in tu.diagnostics:
+            if d.severity < ci.Diagnostic.Error or d.location.file is None:
+                continue
+            i = line_of.get(d.location.line)
+            if i is None or d.location.file.name != tu.spelling:
+                continue
+            m = re.search(r"moodit_nt_(\d+)\b", d.spelling)
+            if m and int(m.group(1)) == i and "static assertion failed" in d.spelling:
+                failed.add(i)
+            else:
+                broken.add(i)
+        for i in order:
+            inv.types[i]["nt"] = None if i in broken else (i in failed)
+    except Exception:  # noqa: BLE001 — trait inconnu : réussites contre-vérifiées
+        for entry in inv.types:
+            entry["nt"] = None
+
+
 def inventory(path, cpp=True, gcc_dir=None):
     # Corps ANALYSÉS : le type de retour déduit (`auto f(int n) { … }`) n'est connu qu'ainsi.
     args = ["-x", "c++" if cpp else "c", "-std=c++20" if cpp else "-std=gnu17",
@@ -642,6 +696,8 @@ def inventory(path, cpp=True, gcc_dir=None):
     errors = [str(d) for d in tu.diagnostics if d.severity >= ci.Diagnostic.Error]
     inv = Inv(tu.spelling)
     inv.scope(tu.cursor, [])
+    if cpp:
+        move_traits(path, args, inv)
     return {"errors": errors[:20], "types": inv.types, "functions": inv.functions,
             "usings": inv.usings, "std_exceptions": std_exceptions(tu) if cpp else [],
             "top_names": list(dict.fromkeys(inv.top_names)),
