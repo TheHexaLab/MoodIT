@@ -6223,10 +6223,23 @@ class PlatformInterruptionTest(unittest.TestCase):
         src = ('#include <utility>\n#include "moi.h"\n// #include <vector>\n'
                '#include </etc/passwd>\n#include <../x>\n  #  include <bits/stdc++.h>\n'
                'const char *s = "#include <map>";\n#include <utility>\n')
+        lines = [k + 1 for k in range(src.count("\n") + 1)]
         self.assertEqual("#include <utility>\n#include <bits/stdc++.h>\n",
-                         supervisor.student_std_includes(src))
-        self.assertIn("STUDENT_STD_INCLUDES = student_std_includes(student_source)",
+                         supervisor.student_std_includes(src, lines))
+        # Seulement les lignes que le préprocesseur a suivies (clang, include_lines).
+        self.assertEqual("#include <bits/stdc++.h>\n", supervisor.student_std_includes(src, [6]))
+        self.assertEqual("", supervisor.student_std_includes(src))
+        self.assertIn('STUDENT_STD_INCLUDES = student_std_includes(\n        student_source, '
+                      '[n for n in (inv.get("include_lines") or ()) if isinstance(n, int)])',
                       runner_source(supervisor.run_c_rpc))
+        # La sonde des noms réservés ne voit que les en-têtes PROPRES au noteur.
+        saved = supervisor.STUDENT_STD_INCLUDES
+        try:
+            supervisor.STUDENT_STD_INCLUDES = "#include <ctime>\n"
+            self.assertNotIn("<ctime>", supervisor.c_probe_source(["time"], True))
+            self.assertNotIn("ctime", supervisor.c_harness_headers(True))
+        finally:
+            supervisor.STUDENT_STD_INCLUDES = saved
         saved = supervisor.STUDENT_STD_INCLUDES
         try:
             supervisor.STUDENT_STD_INCLUDES = "#include <utility>\n"
@@ -7571,8 +7584,12 @@ class JavaOopProxyTest(unittest.TestCase):
                    "    static Couleur suivante(Couleur c) { return c == Couleur.ROUGE ? Couleur.VERT : Couleur.ROUGE; }\n"
                    "    public static void main(String[] a) {} }\n"
                    "enum Couleur { ROUGE, VERT }\n")
-        harness = ("return Solution.MAX == 10 && Solution.NOM.equals(\"abc\")\n"
-                   "    && Solution.suivante(Couleur.ROUGE) == Couleur.VERT;")
+        # Valeur RENDUE d'abord, constante ensuite : même bouchon (identité) ; champ non nommé
+        # non encodable (`Object VERROU`) : pas relayé, la classe reste utilisable.
+        harness = ("return Solution.suivante(Couleur.VERT) == Couleur.ROUGE && Solution.MAX == 10\n"
+                   "    && Solution.NOM.equals(\"abc\") && Solution.suivante(Couleur.ROUGE) == Couleur.VERT;")
+        student = student.replace("public static void main", "static final Object VERROU = new Object();\n"
+                                  "    public static void main")
         for value, expected in (("10", "PASS"), ("11", "FAIL")):
             with self.subTest(value=value):
                 verdict, err = self._pair(student % value, harness)
@@ -7591,6 +7608,15 @@ class JavaOopProxyTest(unittest.TestCase):
         self.assertEqual(["ROUGE"], supervisor.java_harness_fields(
             report, "switch (c) { case ROUGE: return true; default: return false; }"))
         self.assertEqual([], supervisor.java_harness_fields(report, "int x = 1; return p.x() == x;"))
+        self.assertEqual(["N"], supervisor.java_harness_fields(
+            {"sfields": ["N"]}, "switch (k) { case Solution.N: return true; } return false;"))
+        self.assertEqual(["Couleur"], supervisor.java_harness_fields(
+            {"enums": ["Couleur"]}, "return Couleur.ROUGE.ordinal() == 0;"))
+        # Classé APRÈS l'échec de compilation du noteur seulement (`Math.PI` d'un harnais qui
+        # compile n'est pas un champ soumis).
+        source = runner_source(supervisor.run_java_rpc)
+        self.assertLess(source.index('os.path.join(private, "nc.out")'),
+                        source.index("fields = java_harness_fields(report, harness)"))
         self.assertEqual({"mods": {"public", "static", "final"}, "type": "Solution$Couleur", "name": "ROUGE"},
                          supervisor.java_field("  public static final Solution$Couleur ROUGE;"))
         self.assertIsNone(supervisor.java_field("  public int f(int);"))
@@ -9308,6 +9334,22 @@ class CppRelayFormsTest(unittest.TestCase):
             self.assertEqual(0, inv.returncode, inv.stderr[-800:])
             model = supervisor.CppModel(json.loads(inv.stdout))
             self.assertLessEqual({"get", "r"}, model.qual_pairs)
+            # `int r() &` / `int r() &&` : une seule gardée (pas d'ambiguïté, le noteur compile).
+            self.assertEqual([[0]], [m["ar"] for t in model.types.values() for m in t["methods"]
+                                     if m["name"] == "r"])
+            # `#include` réellement suivis seulement (clang, include_lines) : un `#ifdef _WIN32`
+            # ou un `#if 0` n'entre pas au noteur.
+            path = os.path.join(work, "i.cpp")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("#include <utility>\n#ifdef _WIN32\n#include <windows.h>\n#endif\n"
+                        "#if 0\n#include <conio.h>\n#endif\nint f(int x) { return x; }\n"
+                        "int main() { return 0; }\n")
+            inv = subprocess.run([sys.executable, "-I", supervisor.CPP_API, "--api", path, "cpp"],
+                                 capture_output=True, text=True, timeout=120)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual("#include <utility>\n", supervisor.student_std_includes(
+                text, json.loads(inv.stdout)["include_lines"]))
             self.assertEqual(["B"], supervisor.cpp_qualified_calls(model, "B b; return b.B::f() == 7;"))
             self.assertEqual([], supervisor.cpp_qualified_calls(model, "B b; return b.f() == 7;"))
             self.assertEqual(["shared"], supervisor.cpp_harness_static_objects(

@@ -606,6 +606,17 @@ def std_exceptions(tu):
     return sorted(found)
 
 
+def included_lines(tu):
+    """Lignes du fichier soumis dont l'`#include` a RÉELLEMENT été suivi par le préprocesseur
+    (profondeur 1) : un `#include <windows.h>` sous `#ifdef _WIN32` ou `#if 0` n'y est pas."""
+    lines = set()
+    for inc in tu.get_includes():
+        loc = inc.location
+        if inc.depth == 1 and loc.file is not None and loc.file.name == tu.spelling:
+            lines.add(loc.line)
+    return sorted(lines)[:256]
+
+
 def inventory(path, cpp=True, gcc_dir=None):
     # Corps ANALYSÉS : le type de retour déduit (`auto f(int n) { … }`) n'est connu qu'ainsi.
     args = ["-x", "c++" if cpp else "c", "-std=c++20" if cpp else "-std=gnu17",
@@ -620,6 +631,7 @@ def inventory(path, cpp=True, gcc_dir=None):
             "usings": inv.usings, "std_exceptions": std_exceptions(tu) if cpp else [],
             "top_names": list(dict.fromkeys(inv.top_names)),
             "top_types": list(dict.fromkeys(inv.top_types)), "inline_ns": inv.inline_ns[:64],
+            "include_lines": included_lines(tu),
             "lookup_risks": {"friend": inv.risks["friend"], "ns_using": inv.risks["ns_using"],
                              "nonpublic": list(dict.fromkeys(inv.risks["nonpublic"]))[:256],
                              "dropped": list(dict.fromkeys(inv.risks["dropped"]))[:256]}}

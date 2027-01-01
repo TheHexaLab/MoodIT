@@ -2350,8 +2350,10 @@ def note_grader_fs_full(state, detail):
 # « Disk quota exceeded » est le strerror d'EDQUOT. Le code soumis ne peut pas forger ces lignes :
 # il n'entre dans la source du noteur que par des IDENTIFIANTS (\w+, sans espace) et des types
 # d'une liste fermée (bouchons générés), et aucun compilateur du noteur ne lit d'artefact soumis
-# (pas de -r: vers une DLL soumise, pas de classpath, pas d'en-tête) : la phrase, ses espaces et
-# le « : » qui la précède viennent du compilateur ou du harnais du prof.
+# (pas de -r: vers une DLL soumise, pas de classpath, pas d'en-tête soumis — les en-têtes
+# STANDARD que le code soumis inclut n'y entrent que par leur NOM, sans espace ni « : », cf.
+# student_std_includes) : la phrase, ses espaces et le « : » qui la précède viennent du
+# compilateur ou du harnais du prof.
 GRADER_BUILD_FULL = re.compile(
     r": (?:No space left on device|no space left on device|Disk quota exceeded"
     r"|disk quota exceeded)(?: \(os error \d+\)(?: at path .*)?)?\r?$"
@@ -3178,16 +3180,19 @@ def java_harness_fields(report, harness):
     code = blank_code(harness)
     found = {n for n in report.get("fields", ())
              if re.search(r"\.\s*%s\b(?!\s*\()" % re.escape(n), code)}
-    found |= {n for n in report.get("enum_constants", ())
+    found |= {n for n in list(report.get("enum_constants", ())) + list(report.get("sfields", ()))
               if re.search(r"\bcase\s+(?:[\w.]+\.)?%s\s*(?:->|:|,)" % re.escape(n), code)}
+    # Énumération soumise nommée par le harnais : ses méthodes héritées d'Enum (`ordinal()`,
+    # `name()`, `values()`, EnumSet) n'ont pas de bouchon.
+    found |= {n for n in report.get("enums", ()) if harness_mentions(harness, n)}
     return sorted(found)
 
 
 def java_fields_message(names):
     """Message d'un harnais qui emploie un champ non relayé : à relire. PURE."""
     return ("Notation isolée impossible : le harnais emploie %s, que la notation isolée ne relaie "
-            "pas (champ d'instance, champ statique modifiable, ou constante d'énumération en "
-            "étiquette de `switch`) ; la réponse est à relire."
+            "pas (champ d'instance, champ statique modifiable, constante en étiquette de "
+            "`switch`, méthodes héritées d'une énumération) ; la réponse est à relire."
             % ", ".join("`%s`" % n for n in names))
 
 
@@ -3572,7 +3577,9 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
             "final": not open_stub, "tparams": tparams, "tvars": tvars,
             "extends": extends, "implements": implements, "ctors": apis[src][0],
             "methods": methods, "statics": statics, "defaults": defaults_of[src],
-            "sfields": sfields.get(src, []),
+            # Seulement ceux que le harnais NOMME : un `static final Object VERROU` non encodable
+            # faisait échouer l'initialisation du bouchon, donc tous les appels de sa classe.
+            "sfields": [f for f in sfields.get(src, []) if harness_mentions(harness, f[1])],
             "impl": (visible + extra) if abstract else None})
     main_statics = []
     for shape in shapes:
@@ -3640,6 +3647,8 @@ def java_api_model(javap, klass, harness, report=None, sealed=frozenset()):
         report["foreign"] = bool(foreign_lineage)
         report["fields"] = sorted(unrelayed_fields)
         report["enum_constants"] = sorted(enum_constants)
+        report["enums"] = sorted(headers[s]["binary"].split("$")[-1] for s in entries
+                                 if (headers[s]["extends"] or "").startswith("java.lang.Enum"))
         report["sfields"] = sorted({n for fs in sfields.values() for _, n in fs})
     return method_list, shapes, stubbed, main_statics
 
@@ -4291,7 +4300,10 @@ final class MooditRpc {
      */
     private static final java.util.HashMap<Integer, MooditObjet> CONNUS = new java.util.HashMap<>();
 
-    static void enregistre(int h, MooditObjet o) { CONNUS.put(h, o); }
+    // Le PREMIER bouchon d'une poignée reste le sien : créer un bouchon initialise sa classe,
+    // dont un champ `static final` relayé (`Couleur.ROUGE`) peut rendre la MÊME poignée — un
+    // second bouchon écrasait alors le premier, et `couleur(0) == Couleur.ROUGE` était faux.
+    static void enregistre(int h, MooditObjet o) { CONNUS.putIfAbsent(h, o); }
 
     /** Poignée de l'objet sur lequel une méthode `default` d'interface est appelée. */
     static int poignee(Object o) {
@@ -4335,7 +4347,9 @@ final class MooditRpc {
                 int h = Integer.parseInt(sep < 0 ? r : r.substring(0, sep));
                 MooditObjet connu = CONNUS.get(h);
                 if (connu != null) { return connu; }
-                return MooditFabrique.cree(sep < 0 ? "" : r.substring(sep + 1), h);
+                MooditObjet neuf = MooditFabrique.cree(sep < 0 ? "" : r.substring(sep + 1), h);
+                MooditObjet premier = CONNUS.get(h);
+                return premier != null ? premier : neuf;
             }
             default: throw new RuntimeException("valeur illisible");
         }
@@ -5684,29 +5698,37 @@ STUDENT_INCLUDE_LINE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<([A-Za-z0-9_+]+(
 STUDENT_MAX_INCLUDES = 64
 
 
-def student_std_includes(source):
-    """Lignes `#include <…>` du code soumis, hors commentaires et chaînes (source blanchie), au
-    plus STUDENT_MAX_INCLUDES, sans doublon : noms d'en-têtes sans chemin relatif ni absolu.
-    FONCTION PURE (testée)."""
-    names = list(dict.fromkeys(STUDENT_INCLUDE_LINE.findall(blank_code(source or ""))))
+def student_std_includes(source, lines=()):
+    """Lignes `#include <…>` du code soumis RÉELLEMENT suivies par le préprocesseur (`lines`,
+    numéros rendus par clang, cpp_api « include_lines » : un `#include <windows.h>` sous `#ifdef
+    _WIN32` ou `#if 0` n'y est pas — recopié, il cassait le noteur et la sonde), hors
+    commentaires et chaînes (source blanchie), au plus STUDENT_MAX_INCLUDES, sans doublon :
+    noms d'en-têtes sans chemin relatif ni absolu. FONCTION PURE (testée)."""
+    text, keep = blank_code(source or ""), set(lines)
+    names = list(dict.fromkeys(m.group(1) for m in STUDENT_INCLUDE_LINE.finditer(text)
+                               if text.count("\n", 0, m.start()) + 1 in keep))
     return "".join("#include <%s>\n" % n for n in names[:STUDENT_MAX_INCLUDES])
 
 
-def c_grader_header(cpp=False):
+def c_grader_header(cpp=False, student=True):
     """En-têtes propres au NOTEUR C/C++, avant C_RUNTIME. FONCTION PURE (testée). SEULE source
     des en-têtes du noteur ET de la sonde des noms réservés : en C++, le noteur inclut aussi
     `<exception>` (relais des exceptions du harnais, CPP_GRADER_GUARD), qui déclare à son tour
     `offsetof`, `ptrdiff_t`, `max_align_t`, `nullptr_t`… — absente de la sonde, une fonction
     soumise de ce nom que le harnais emploie donnait « Le harnais ne compile pas » au lieu du
     refus qui la nomme."""
-    return C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "") + STUDENT_STD_INCLUDES
+    # `student=False` : en-têtes PROPRES au noteur seulement (sonde des noms réservés, message) —
+    # un nom qu'un en-tête inclus par le code soumis déclare (`int time(int)` surchargé avec
+    # <ctime>) a le même ensemble de surcharges au vrai programme : rien à refuser.
+    return (C_GRADER_HEADER + (CPP_GRADER_INCLUDES if cpp else "")
+            + (STUDENT_STD_INCLUDES if student else ""))
 
 
 def c_harness_headers(cpp=False):
     """Noms des en-têtes que voit le harnais C/C++ (ceux de c_grader_header puis de C_RUNTIME),
     triés, pour le message de refus d'un nom réservé. FONCTION PURE (testée) : dérivés des mêmes
     lignes que le noteur et la sonde, ils ne peuvent plus oublier `<exception>` en C++."""
-    lines = (c_grader_header(cpp) + C_RUNTIME).splitlines()
+    lines = (c_grader_header(cpp, student=False) + C_RUNTIME).splitlines()
     return sorted({l.split("<", 1)[1].split(">", 1)[0] for l in lines
                    if l.startswith("#include <")})
 
@@ -5729,7 +5751,7 @@ def c_probe_source(names, cpp=False, classes=()):
     checks = "".join("#ifdef %s\n#error moodit_reserve\n#endif\nint %s;\n" % (n, n)
                      + ("struct %s { int moodit_x; };\n" % n if n in classes else "")
                      for n in names)
-    return c_grader_header(cpp) + includes + checks
+    return c_grader_header(cpp, student=False) + includes + checks
 
 
 # Identifiants RÉSERVÉS À L'IMPLÉMENTATION, règle de CHAQUE langage : en C (C17 7.1.3), tout
@@ -9757,9 +9779,6 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     method_list, shapes, stubbed, main_statics = java_api_model(javap, klass, harness, report,
                                                                 sealed_names)
     report["partial"] = sorted(set(report.get("partial", ())) | private_nested)
-    fields = java_harness_fields(report, harness)
-    if fields:
-        return None, java_fields_message(fields)
     # API FINALE, toutes classes, avant toute génération et sans regarder le harnais.
     check_relayed_params(method_list, [(s["name"], s.get("ctors") or [], s.get("methods") or [])
                                        for s in shapes],
@@ -9812,6 +9831,14 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                             os.path.join(private, "nc.out"), os.path.join(private, "nc.err"),
                             preexec_compile)
     if expired or code != 0:
+        # Noteur qui ne compile pas ET harnais qui emploie ce que le bouchon ne reproduit pas
+        # (champ non relayé, constante en `case`, méthodes héritées d'Enum) : relecture, avec
+        # un message qui le dit — jamais « le harnais ne compile pas », que la sonde de
+        # publication prend pour un harnais cassé. Classé APRÈS l'échec seulement : `Math.PI`
+        # ou `t.length` d'un harnais qui compile ne sont pas des champs soumis.
+        fields = java_harness_fields(report, harness) if not expired else []
+        if fields:
+            return None, java_fields_message(fields)
         return None, grader_build_failure(expired, code, "contre la signature du code soumis",
                                           read_capped(os.path.join(private, "nc.err")))
 
@@ -10558,6 +10585,20 @@ class CppModel:
                 if m.get("refq") is True:
                     self.qual_pairs.add(m["name"])
             self.qual_pairs.update(k[0] for k, v in quals.items() if len(v) > 1)
+            # Paire qui ne diffère QUE par `&` / `&&` (retours différents : `int get() &`,
+            # `long get() &&`) : le bouchon n'a pas de qualification de référence, les deux
+            # étaient ambiguës et écartées — « has no member named » bloquait la publication.
+            # La première est gardée (nom déjà dans qual_pairs : réussites contre-vérifiées,
+            # un échec part en relecture).
+            seen_refq, kept_methods = set(), []
+            for m in t["methods"]:
+                rkey = (m["name"], m.get("static", False), bool(m.get("const")), repr(m["params"]))
+                if m.get("refq") is True:
+                    if rkey in seen_refq:
+                        continue
+                    seen_refq.add(rkey)
+                kept_methods.append(m)
+            t["methods"] = kept_methods
             for m in t["methods"]:
                 key = (m["name"], m.get("static", False), repr(m["params"]), repr(m.get("ret")))
                 if key in kept:
@@ -13057,7 +13098,7 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
             with open(os.path.join(src, ident), "r", encoding="utf-8", errors="replace") as f:
                 student_source = f.read()
     global STUDENT_STD_INCLUDES
-    STUDENT_STD_INCLUDES = student_std_includes(student_source)
+    STUDENT_STD_INCLUDES = ""
     # 1. Le code soumis compilé SEUL d'abord (une fois par job, compile_student) : son échec est
     #    la seule issue sans exécution qui reste un 0 (STUDENT_BUILD_ERROR) ; tout échec APRÈS —
     #    serveur généré, noteur — va à l'enseignant (needs_review).
@@ -13095,6 +13136,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     if not isinstance(inv, dict):
         return None, cpp_inventory_aborted_message()
     C_INVENTORIES[case_index] = inv
+    STUDENT_STD_INCLUDES = student_std_includes(
+        student_source, [n for n in (inv.get("include_lines") or ()) if isinstance(n, int)])
     harness = harness_rpc_body(case_dir) or ""
     if cpp:
         model = CppModel(json.loads(json.dumps(inv)))
