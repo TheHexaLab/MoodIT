@@ -7564,9 +7564,19 @@ class JavaOopProxyTest(unittest.TestCase):
         # chemin direct tranche) et jamais vers A.
         # run_java_rpc contre-vérifie la réussite quand le harnais nomme un nom rapporté.
         source = runner_source(supervisor.run_java_rpc)
-        self.assertIn('if report.get("foreign") or harness_mentions(harness, "getClass") or any(\n'
+        self.assertIn('if report.get("foreign") or any(harness_mentions(harness, n) for n in '
+                      'JAVA_SEMANTIC_TRIGGERS) or any(\n'
                       '            harness_mentions(harness, n) for n in report.get("partial", ())):\n'
                       '        EXIT_STATE.verify_pass = True', source)
+        # Les harnais qui sondent la classe réelle ou la concurrence déclenchent bien.
+        for harness in ("return Point.class.getDeclaredFields().length == 1;",
+                        "return p.getClass() == Point.class;", "Thread t = new Thread(() -> {});",
+                        "return x instanceof J;"):
+            with self.subTest(harness=harness):
+                self.assertTrue(any(supervisor.harness_mentions(harness, n)
+                                    for n in supervisor.JAVA_SEMANTIC_TRIGGERS))
+        self.assertFalse(any(supervisor.harness_mentions("return Solution.k(1) == 3;", n)
+                             for n in supervisor.JAVA_SEMANTIC_TRIGGERS))
         # Vraie surcharge plus précise écartée comme pont (`Forme` borne un `<T extends Forme>`
         # ailleurs) : nom rapporté.
         self._pair("public class Solution { static <T extends Forme> T g(T a) { return a; }\n"
@@ -9021,7 +9031,7 @@ class CppRelayFormsTest(unittest.TestCase):
         """Dérivée sans virtuel dans sa lignée : contre-vérifiée (bouchons toujours polymorphes).
         Une base polymorphe, même lointaine, ou une exception standard suffit."""
         def ty(usr, bases, poly=False, std=None):
-            return {"usr": usr, "polymorphic": poly, "stdbase": std,
+            return {"usr": usr, "polymorphic": poly, "virtual_dtor": poly, "stdbase": std,
                     "bases_all": [[["t", b], "public", False] for b in bases]}
         class M:
             pass
@@ -9029,7 +9039,9 @@ class CppRelayFormsTest(unittest.TestCase):
                  ({"B": ty("B", [], True), "D": ty("D", ["B"])}, False),
                  ({"A": ty("A", [], True), "B": ty("B", ["A"]), "D": ty("D", ["B"])}, False),
                  ({"E": ty("E", [], std="runtime_error"), "D": ty("D", ["E"])}, False),
-                 ({"P": ty("P", [])}, False))
+                 ({"P": ty("P", [])}, False),
+                 # Base polymorphe SANS destructeur virtuel (`virtual int f()`, `~B() {}`).
+                 ({"B": dict(ty("B", [], True), virtual_dtor=False), "D": ty("D", ["B"])}, True))
         for types, expected in cases:
             m = M()
             m.types = types
@@ -9128,6 +9140,7 @@ class CppRelayFormsTest(unittest.TestCase):
         work = tempfile.mkdtemp()
         try:
             cases = (
+                ("struct B { virtual ~B() {} }; struct D : B { private: ~D() {} };\n", {"nonpublic": ["D"]}),
                 ("struct P { int v = 1; friend int f(const P &p, int k) { return 0; } };\n"
                  "int f(const P &p, double k) { return p.v + 1; }\n", {"friend": True}),
                 ("namespace b { int g(int) { return 0; } }\n"
@@ -9152,6 +9165,28 @@ class CppRelayFormsTest(unittest.TestCase):
         source = runner_source(supervisor.run_c_rpc)
         self.assertIn('if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings',
                       source)
+        for needle in ('or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)',
+                       'for n in sorted(model.qual_pairs))', 'or cpp_plain_hierarchy(model)):'):
+            self.assertIn(needle, source)
+
+    def test_const_and_reference_qualified_pairs_are_reported(self):
+        """`int v() const` / `int v()` fusionnées, `f(int &)` / `f(const int &)` : le serveur
+        relit en non const, le vrai C++ prend la const — noms rapportés (contre-vérifiés)."""
+        def m(name, params, const=False):
+            return {"name": name, "ret": "int", "params": params, "tparams": [], "variadic": False,
+                    "static": False, "const": const, "virtual": False}
+        model = supervisor.CppModel({
+            "types": [{"usr": "P", "name": "P", "ns": [], "kind": "struct", "tparams": [],
+                       "fields": [], "ctors": [], "bases": [],
+                       "methods": [m("v", [], True), m("v", []), m("w", [])]}],
+            "functions": [
+                {"name": "f", "ret": "int", "params": [[["ref", "int"], False]], "tparams": [],
+                 "variadic": False, "ns": [], "defined": True},
+                {"name": "f", "ret": "int", "params": [[["cref", "int"], False]], "tparams": [],
+                 "variadic": False, "ns": [], "defined": True},
+                {"name": "g", "ret": "int", "params": [[["cref", "int"], False]], "tparams": [],
+                 "variadic": False, "ns": [], "defined": True}]})
+        self.assertEqual({"f", "v"}, model.qual_pairs)
 
     @unittest.skipUnless(shutil.which("g++") and subprocess.run(
         [sys.executable, "-c", "import clang.cindex"], capture_output=True).returncode == 0,
@@ -9304,6 +9339,10 @@ class CppRelayFormsTest(unittest.TestCase):
              "int appel(const B &b) { return b.v; } struct H { int v = 7; int k(const B &b) const { return b.v; } };\n",
              "D d; B b; H h; return code(d) == 3 && deballe(d) == 4 && code(b) == 3 && appel(b) == 2"
              " && h.k(b) == 2;", 0),
+            # Destructeur protégé d'une interface (`protected: ~Forme()`) : le serveur compile.
+            ("protected_dtor", "struct Forme { virtual int aire() const = 0; protected: ~Forme() = default; };\n"
+             "struct Carre final : Forme { int aire() const override { return 4; } };\n",
+             "Carre k; return k.aire() == 4;", 0),
             # `reecrit(const B &, int)` soumis (récursion du noteur) ; `deballe(int)` appelé sur
             # un champ : l'aide du runtime (ADL par Champ) ne bat plus le bouchon soumis.
             ("adl_runtime_fields", "struct B { int v = 1; }; int lit(const B &b) { return b.v; }\n"

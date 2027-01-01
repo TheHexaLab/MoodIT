@@ -3141,6 +3141,15 @@ def java_parent_mapping(parent_header, clause):
     return {n: java_erasure(n, tvars) for n in names}
 
 
+# Mots du harnais qui interrogent ce que le BOUCHON ne reproduit pas : sa classe (`getClass()`,
+# `X.class`, réflexion : champs, modificateurs, `final`), l'exécution concurrente (les appels
+# relayés sont sérialisés : une course ne se produit jamais), `instanceof` sur un objet d'une
+# classe locale ou anonyme (un seul bouchon, le plus proche). Réussites contre-vérifiées.
+JAVA_SEMANTIC_TRIGGERS = ("getClass", "class", "Class", "forName", "reflect", "Modifier",
+                          "Thread", "Executor", "Executors", "ExecutorService", "parallel",
+                          "parallelStream", "CompletableFuture", "ForkJoinPool", "instanceof")
+
+
 def java_api_model(javap, klass, harness, report=None):
     """API ORIENTÉE OBJET du code soumis compilé, lue sur javap → (statiques aplaties de la
     principale, formes des bouchons, noms binaires bouchonnés, statiques de la principale).
@@ -4426,7 +4435,11 @@ public final class MooditServer {
             // Classe NOMMEE (`D#util`) : elle, puis ses classes meres — une statique heritee de
             // `Base` est declaree par le bouchon de `D` (java_inherited_statics), elle doit etre
             // trouvee ici. Sans classe nommee, chaque classe soumise seule, comme avant.
-            for (Class<?> __k = Class.forName(__c); __k != null && cible == null;
+            // Sans l'INITIALISER (`false`) : la vraie JVM n'initialise que la classe qui declare
+            // la statique (JLS 12.4.1), au moment d'invoke — un `static {}` de D tournait pour
+            // `D.util()` heritee de Base.
+            for (Class<?> __k = Class.forName(__c, false, MooditServer.class.getClassLoader());
+                    __k != null && cible == null;
                     __k = diese >= 0 ? __k.getSuperclass() : null) {
                 for (Method m : __k.getDeclaredMethods()) {
                     // STATIQUE exigee : une methode d'instance de meme signature dans une autre
@@ -9469,9 +9482,9 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
     # pu lier son appel à une autre surcharge du bouchon — réussite contre-vérifiée.
     # Une classe de l'API a un supertype hors code soumis (enum compris) : ses méthodes
     # manquent au bouchon, l'objet peut venir d'une fabrique — toute réussite contre-vérifiée.
-    # `getClass()` (final, non relayé) : la classe du BOUCHON, pas celle du code soumis (classe
-    # anonyme rendue sous le bouchon de son interface ou de sa mère).
-    if report.get("foreign") or harness_mentions(harness, "getClass") or any(
+    # Sémantique que le bouchon ne reproduit pas (JAVA_SEMANTIC_TRIGGERS) : réflexion, fils,
+    # `instanceof`.
+    if report.get("foreign") or any(harness_mentions(harness, n) for n in JAVA_SEMANTIC_TRIGGERS) or any(
             harness_mentions(harness, n) for n in report.get("partial", ())):
         EXIT_STATE.verify_pass = True
     shadowed = java_shadowed_names(
@@ -9876,23 +9889,25 @@ CPP_STD_EXCEPTIONS = ("out_of_range", "invalid_argument", "length_error", "domai
 
 
 def cpp_plain_hierarchy(model):
-    """Un type soumis dérive d'un autre sans qu'aucun de sa lignée soit polymorphe : le bouchon,
-    lui, l'est (cpp_stub_class). FONCTION PURE (testée)."""
-    for t in model.types.values():
-        if not t.get("bases_all"):
-            continue
-        seen, stack, poly = set(), [t], False
-        while stack and not poly and len(seen) <= MAX_ANCESTORS:
-            cur = stack.pop()
-            if id(cur) in seen:
-                continue
-            seen.add(id(cur))
-            poly = bool(cur.get("polymorphic") or cur.get("stdbase"))
-            stack.extend(model.types[b[0][1]] for b in cur.get("bases_all") or ()
-                         if b[0][1] in model.types)
-        if not poly:
-            return True
-    return False
+    """Une BASE d'un type soumis n'a pas de destructeur virtuel (ni le sien ni hérité) : les
+    bouchons, eux, détruisent toujours par `virtual ~Objet` et le serveur par le type dynamique
+    — `delete` par la base, et sans aucun virtuel `typeid` / `dynamic_cast`, réussissaient.
+    FONCTION PURE (testée)."""
+    memo = {}
+
+    def virtual_dtor(usr, depth=0):
+        if usr in memo:
+            return memo[usr]
+        memo[usr] = True                             # garde contre un cycle
+        t = model.types.get(usr)
+        ok = t is None or bool(t.get("virtual_dtor") or t.get("stdbase")) or (
+            depth < MAX_ANCESTORS and any(virtual_dtor(b[0][1], depth + 1)
+                                          for b in t.get("bases_all") or ()))
+        memo[usr] = ok
+        return ok
+
+    return any(not virtual_dtor(b[0][1]) for t in model.types.values()
+               for b in t.get("bases_all") or ())
 
 
 # Noms de surcharges non publiques lus dans l'inventaire (borne, cpp_api en rend autant).
@@ -10168,6 +10183,22 @@ class CppModel:
                                 t["has_user_ctor"] = True
             t["member_usings"] = [u for u in t["member_usings"] if not u["ctor"]]
 
+        # Surcharges qui ne diffèrent que par `T &` / `const T &` (ou `T *` / `const T *`) d'un
+        # paramètre : le serveur relit l'argument en lvalue NON const, la surcharge `T &`
+        # l'emporte là où le vrai C++ prenait `const T &` — noms rapportés (contre-vérifiés).
+        self.qual_pairs = set()
+
+        def unqualified(params):
+            return re.sub(r"'c(ref|ptr)'", r"'\1'", repr(params))
+        for entries in [self.functions] + [t["methods"] for t in self.types.values()
+                                           if t["kind"] != "enum"]:
+            seen = {}
+            for e in entries:
+                k = (e["name"], repr(e.get("ns")), unqualified(e.get("params")))
+                if k in seen and seen[k] != repr(e.get("params")):
+                    self.qual_pairs.add(e["name"])
+                seen.setdefault(k, repr(e.get("params")))
+
         # Surcharges qui ne diffèrent que par la qualification de l'objet (`int valeur() const`
         # et `int valeur()`) : UN bouchon, const s'il en existe une const (appelable sur les
         # deux). Le serveur appelle sur son objet non const, la version que le harnais aurait
@@ -10180,6 +10211,10 @@ class CppModel:
             for m in t["methods"]:
                 key = (m["name"], m.get("static", False), repr(m["params"]), repr(m.get("ret")))
                 if key in kept:
+                    # Le serveur appelle la non-const : sur un objet const, le vrai C++ prend
+                    # la const — nom rapporté (réussites contre-vérifiées).
+                    if kept[key].get("const", False) != m.get("const", False):
+                        self.qual_pairs.add(m["name"])
                     kept[key]["const"] = kept[key].get("const", False) or m.get("const", False)
                 else:
                     kept[key] = m
@@ -11942,7 +11977,9 @@ class CppServer:
         K = self.cpp(r)
         subs = cpp_subtypes(m, self.concrete, r)
         out = []
-        out.append("static void moodit_del_%s(void *moodit_p) { if constexpr (requires (%s *moodit_q) { delete moodit_q; }) { delete (%s *) moodit_p; } }" % (k, K, K))
+        # Template : le `requires` est alors un vrai repli — non template, un destructeur
+        # protégé (`protected: ~Forme()`) était une erreur dure et le serveur ne compilait pas.
+        out.append("template <class moodit_Z = int> static void moodit_del_%s(void *moodit_p) { using moodit_T = typename moodit_d<moodit_Z, %s>::moodit_t; if constexpr (requires (moodit_T *moodit_q) { delete moodit_q; }) { delete (moodit_T *) moodit_p; } }" % (k, K))
         # Conversion vers la base par un cast C, vérifié à la compilation : il franchit une base
         # privée (le harnais l'atteint par un `using` public) ; une base AMBIGUË (losange non
         # virtuel) n'a pas de conversion — l'appel est refusé, il ne casse pas le serveur.
@@ -11971,12 +12008,12 @@ class CppServer:
                 if cpp_wire_name(m, d) == cpp_wire_name(m, r):
                     continue
                 kd = self.k_index(d)
-                lines.append("    if (auto *moodit_q = dynamic_cast<%s *>(moodit_p)) { long moodit_h = moodit_enregistre(dynamic_cast<const void *>(moodit_p), moodit_q, moodit_ty_%s, moodit_del_%s); moodit_printf(\"\\n%%s|ok|%%ld:%s\\n\", moodit_id, moodit_h); return; }"
+                lines.append("    if (auto *moodit_q = dynamic_cast<%s *>(moodit_p)) { long moodit_h = moodit_enregistre(dynamic_cast<const void *>(moodit_p), moodit_q, moodit_ty_%s, moodit_del_%s<>); moodit_printf(\"\\n%%s|ok|%%ld:%s\\n\", moodit_id, moodit_h); return; }"
                              % (self.cpp(d), kd, kd, cpp_wire_name(m, d)))
             key = "dynamic_cast<const void *>(moodit_p)"
         else:
             key = "(const void *) moodit_p"
-        lines.append("    long moodit_h = moodit_enregistre(%s, moodit_p, moodit_ty_%s, moodit_del_%s);" % (key, k, k))
+        lines.append("    long moodit_h = moodit_enregistre(%s, moodit_p, moodit_ty_%s, moodit_del_%s<>);" % (key, k, k))
         lines.append("    moodit_printf(\"\\n%%s|ok|%%ld:%s\\n\", moodit_id, moodit_h);" % cpp_wire_name(m, r))
         lines.append("    (void) moodit_neuf;")
         lines.append("}")
@@ -12155,7 +12192,7 @@ class CppServer:
                 "    using moodit_K = typename moodit_d<moodit_Z, %s>::moodit_t;" % self.cpp(r),
                 "    if constexpr (requires { new moodit_K(moodit_e); }) {",
                 "        moodit_K *moodit_n = new moodit_K(moodit_e);",
-                "        long moodit_h = moodit_enregistre((const void *) moodit_n, moodit_n, moodit_ty_%s, moodit_del_%s);" % (k, k),
+                "        long moodit_h = moodit_enregistre((const void *) moodit_n, moodit_n, moodit_ty_%s, moodit_del_%s<>);" % (k, k),
                 '        moodit_printf("\\n%%s|exc|o|%%ld:%s\\n", moodit_id, moodit_h);' % cpp_wire_name(self.model, r),
                 '    } else { moodit_printf("\\n%s|exc|x|\\n", moodit_id); }',
                 "}"]
@@ -12688,6 +12725,8 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
                      if isinstance(n, str)]
         if (risks.get("friend") is True or risks.get("ns_using") is True or model.usings
                 or any(n.startswith("operator") or harness_mentions(harness, n) for n in nonpublic)
+                or any(n.startswith("operator") or harness_mentions(harness, n)
+                       for n in sorted(model.qual_pairs))
                 or cpp_plain_hierarchy(model)):
             EXIT_STATE.verify_pass = True
     else:

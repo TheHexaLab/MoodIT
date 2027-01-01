@@ -472,6 +472,11 @@ class Inv:
             elif ch.kind == K.DESTRUCTOR:
                 if ch.is_virtual_method():
                     entry["polymorphic"] = True
+                    entry["virtual_dtor"] = True
+                if not pub:
+                    # Destructeur non public : un harnais qui détruit l'objet compile au noteur
+                    # (bouchon, destructeur public) mais pas en vrai — nom du type rapporté.
+                    self.risks["nonpublic"].append(c.spelling)
             elif ch.kind == K.FIELD_DECL and pub:
                 r = self.ref(ch.type, tps)
                 if r is not None:
