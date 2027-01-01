@@ -2748,8 +2748,8 @@ class CppClangModelTest(unittest.TestCase):
         self.assertIn("c:@S@Rect@S@In", [t["usr"] for t in base["types"]])   # copie : intact
         source = runner_source(supervisor.run_c_rpc)
         self.assertIn("model = CppModel(cpp_without_top_level(inv, hidden))", source)
-        # Les deux sondes du cas partagent UNE échéance (C_PROBE_BUDGET_S de DockerEvaluator).
-        self.assertEqual(2, source.count("deadline=probe_deadline"))
+        # Les trois sondes du cas partagent UNE échéance (C_PROBE_BUDGET_S de DockerEvaluator).
+        self.assertEqual(3, source.count("deadline=probe_deadline"))
 
     def test_c_inventory_keeps_only_transportable_top_level_functions(self):
         inv = {"functions": [
@@ -6245,12 +6245,20 @@ class PlatformInterruptionTest(unittest.TestCase):
         finally:
             supervisor.STUDENT_STD_INCLUDES = saved
         # Macros de sélection de fonctionnalités reprises en tête du noteur (liste fermée).
-        self.assertEqual("#define _GNU_SOURCE\n#define _POSIX_C_SOURCE 200809L\n",
+        self.assertEqual("#define _GNU_SOURCE\n",
                          supervisor.student_feature_macros(
                              "#define _GNU_SOURCE\n# define _POSIX_C_SOURCE 200809L\n"
                              "#define N 5\n// #define _XOPEN_SOURCE 700\n#define _GNU_SOURCE\n"))
         saved = supervisor.STUDENT_STD_MACROS
         try:
+            self.assertIn("cpp_class_clash_message(clash)", runner_source(supervisor.run_c_rpc))
+            self.assertIn("clock", supervisor.cpp_class_clash_message({"clock"}))
+            self.assertTrue(supervisor.needs_review(supervisor.cpp_class_clash_message({"clock"})))
+            # Le programme direct garde _GNU_SOURCE (le noteur la reprend) ; les autres macros
+            # du code soumis sont retirées après lui.
+            direct = supervisor.direct_c_source("#define _GNU_SOURCE\n#define N 3\n", "return 1;")
+            self.assertNotIn("#undef _GNU_SOURCE", direct)
+            self.assertIn("#undef N", direct)
             supervisor.STUDENT_STD_MACROS = "#define _GNU_SOURCE\n"
             self.assertTrue(supervisor.c_grader_header(False).startswith("#define _GNU_SOURCE\n"))
             self.assertNotIn("_GNU_SOURCE", supervisor.c_probe_source(["f"], False))
@@ -6847,6 +6855,24 @@ class DirectCrossCheckTest(unittest.TestCase):
         (out, err), _ = self.run_cross(None, build, (supervisor.DIRECT_FAIL, None))
         self.assertEqual(supervisor.DIRECT_BUILD_DISAGREES, err)
         self.assertTrue(supervisor.needs_review(err))
+
+    def test_grader_build_error_is_review_when_the_harness_compiles_with_the_submission(self):
+        # Noteur qui ne compile pas : le harnais compile-t-il avec le code soumis ? Oui → limite
+        # des bouchons, relecture (jamais « ne compile pas », que la sonde de publication prend
+        # pour une preuve) ; non → harnais cassé, le diagnostic reste.
+        build = supervisor.HARNESS_BUILD_ERROR + " contre la signature du code soumis :\nG.java:2: x"
+        (out, err), calls = self.run_cross(None, build, (supervisor.DIRECT_FAIL, None))
+        self.assertIsNone(out)
+        self.assertTrue(err.startswith(supervisor.GRADER_LIMIT_REVIEW), err)
+        self.assertIn("G.java:2: x", err)
+        self.assertFalse(supervisor.is_harness_build_failure(err))
+        self.assertTrue(supervisor.needs_review(err))
+        self.assertEqual([True], calls)
+        for verdict in (supervisor.DIRECT_NOBUILD, supervisor.DIRECT_CUT):
+            (out, err), _ = self.run_cross(None, build, (verdict, "diag"))
+            self.assertEqual(build, err)
+        self.assertEqual(supervisor.GRADER_LIMIT_REVIEW + ".",
+                         supervisor.grader_limit_message(supervisor.HARNESS_BUILD_ERROR))
 
     def test_nothing_to_confirm_is_left_alone(self):
         # Réussi, sauté, interrompu, mort par signal, cause posée, review déjà décidée, langage
@@ -7619,39 +7645,12 @@ class JavaOopProxyTest(unittest.TestCase):
             "interface Op<T> { T ap(T x); }\ninterface IntOp extends Op<Integer> {}\n",
             "return Solution.succ().ap(3) == 4;")
         self.assertEqual("PASS", verdict, err)
-        report = {"fields": ["x", "limite"], "enum_constants": ["ROUGE"]}
-        self.assertEqual(["x"], supervisor.java_harness_fields(report, "P p = new P(); return p.x == 1;"))
-        self.assertEqual(["limite"], supervisor.java_harness_fields(report, "Solution.limite = 3; return true;"))
-        self.assertEqual(["ROUGE"], supervisor.java_harness_fields(
-            report, "switch (c) { case ROUGE: return true; default: return false; }"))
-        self.assertEqual([], supervisor.java_harness_fields(report, "int x = 1; return p.x() == x;"))
-        self.assertEqual(["N"], supervisor.java_harness_fields(
-            {"sfields": ["N"]}, "switch (k) { case Solution.N: return true; } return false;"))
-        self.assertEqual(["Couleur"], supervisor.java_harness_fields(
-            {"enums": ["Couleur"]}, "return Couleur.ROUGE.ordinal() == 0;"))
-        # Seulement si le diagnostic de javac ne désigne QUE ce que le bouchon ne reproduit pas :
-        # un harnais vraiment faux qui nomme une énumération reste « ne compile pas ».
-        rep = {"enums": ["Couleur"], "fields": ["x"], "enum_constants": ["ROUGE"]}
-        err = "G.java:2: error: cannot find symbol\n  symbol:   method %s\n  location: %s\n"
-        self.assertTrue(supervisor.java_unrelayed_diagnostic(
-            rep, err % ("ordinal()", "variable ROUGE of type Couleur")))
-        self.assertTrue(supervisor.java_unrelayed_diagnostic(rep, err % ("values()", "class Couleur")))
-        self.assertTrue(supervisor.java_unrelayed_diagnostic(
-            rep, "G.java:2: error: cannot find symbol\n  symbol:   variable x\n  location: class P\n"))
-        self.assertTrue(supervisor.java_unrelayed_diagnostic(rep, "G.java:2: error: constant expression required\n"))
-        self.assertTrue(supervisor.java_unrelayed_diagnostic(
-            rep, "G.java:2: error: no suitable method found for of(Couleur)\n"))
-        self.assertFalse(supervisor.java_unrelayed_diagnostic(
-            rep, err % ("chaudee(Couleur)", "class Solution")))
-        self.assertFalse(supervisor.java_unrelayed_diagnostic(rep, "G.java:2: error: ';' expected\n"))
-        self.assertFalse(supervisor.java_unrelayed_diagnostic(
-            rep, err % ("values()", "class Couleur") + "G.java:3: error: ';' expected\n"))
-        self.assertFalse(supervisor.java_unrelayed_diagnostic(rep, ""))
-        # Classé APRÈS l'échec de compilation du noteur seulement (`Math.PI` d'un harnais qui
-        # compile n'est pas un champ soumis).
-        source = runner_source(supervisor.run_java_rpc)
-        self.assertLess(source.index('os.path.join(private, "nc.out")'),
-                        source.index("fields = java_harness_fields(report, harness)"))
+        # Forme non reproduite (méthode héritée d'Enum) : le NOTEUR ne compile pas — classée par
+        # cross_check (harnais compilé avec le code soumis), plus par motif dans run_java_rpc.
+        verdict, _ = self._pair("public class Solution { public static void main(String[] a) {} }\n"
+                                "enum Couleur { ROUGE, VERT }\n", "return Couleur.ROUGE.ordinal() == 0;")
+        self.assertEqual("GRADER_BUILD", verdict)
+        self.assertNotIn("java_harness_fields", runner_source(supervisor.run_java_rpc))
         self.assertEqual({"mods": {"public", "static", "final"}, "type": "Solution$Couleur", "name": "ROUGE"},
                          supervisor.java_field("  public static final Solution$Couleur ROUGE;"))
         self.assertIsNone(supervisor.java_field("  public int f(int);"))

@@ -3171,78 +3171,6 @@ JAVA_SEMANTIC_TRIGGERS = ("getClass", "class", "Class", "forName", "reflect", "M
                           # Flux redirigés par le harnais : l'affichage du code soumis passe
                           # par le serveur, pas par le flux du harnais.
                           "setOut", "setIn", "setErr")
-def java_harness_fields(report, harness):
-    """Champs que le bouchon ne relaie pas et que le harnais emploie : accès `.x` à un champ
-    d'instance ou statique modifiable (`p.x`, `Solution.limite = 10`), ou constante
-    d'énumération en étiquette de `switch` (`case ROUGE:` — le bouchon n'est pas une enum).
-    FONCTION PURE (testée). Sans bouchon, « le harnais ne compile pas », pris à la publication
-    pour un harnais cassé."""
-    code = blank_code(harness)
-    found = {n for n in report.get("fields", ())
-             if re.search(r"\.\s*%s\b(?!\s*\()" % re.escape(n), code)}
-    found |= {n for n in list(report.get("enum_constants", ())) + list(report.get("sfields", ()))
-              if re.search(r"\bcase\s+(?:[\w.]+\.)?%s\s*(?:->|:|,)" % re.escape(n), code)}
-    # Énumération soumise nommée par le harnais : ses méthodes héritées d'Enum (`ordinal()`,
-    # `name()`, `values()`, EnumSet) n'ont pas de bouchon.
-    found |= {n for n in report.get("enums", ()) if harness_mentions(harness, n)}
-    return sorted(found)
-
-
-# Méthodes qu'une énumération hérite d'Enum (et ses statiques implicites) : sans bouchon.
-JAVA_ENUM_METHODS = frozenset(("ordinal", "name", "compareTo", "getDeclaringClass", "values",
-                               "valueOf", "describeConstable", "hashCode", "equals", "toString"))
-
-
-def java_unrelayed_diagnostic(report, javac_err):
-    """Le diagnostic de javac sur le NOTEUR ne désigne-t-il QUE ce que le bouchon ne reproduit
-    pas ? FONCTION PURE (testée). Chaque erreur doit être : un symbole introuvable qui est une
-    méthode héritée d'Enum sur une énumération soumise, ou une VARIABLE non relayée (champ,
-    constante d'énumération en `case`) ; `constant expression required` ; une fabrique
-    d'EnumSet refusée. Sinon — faute de frappe, type, syntaxe — c'est le harnais qui est faux :
-    « le harnais ne compile pas », que la sonde de publication doit voir."""
-    enums = set(report.get("enums", ()))
-    variables = set(report.get("fields", ())) | set(report.get("enum_constants", ()))
-    blocks, current = [], None
-    for line in (javac_err or "").splitlines():
-        m = re.match(r"^\S.*?:\d+: error: (.*)$", line)
-        if m:
-            current = [m.group(1)]
-            blocks.append(current)
-        elif current is not None:
-            current.append(line.strip())
-    if not blocks:
-        return False
-
-    def explained(block):
-        head, rest = block[0], " ".join(block[1:])
-        if head == "constant expression required":
-            return True
-        if re.match(r"no suitable method found for (?:of|noneOf|allOf|range|copyOf|complementOf)\(",
-                    head):
-            return any(re.search(r"\b%s\b" % re.escape(e), head) for e in enums)
-        if head != "cannot find symbol":
-            return False
-        sym = re.search(r"symbol:\s+(method|variable)\s+([\w$]+)", rest)
-        if not sym:
-            return False
-        if sym.group(1) == "variable":
-            return sym.group(2) in variables
-        where = re.search(r"location:\s+(?:class\s+([\w.$]+)|variable\s+\w+\s+of\s+type\s+([\w.$]+))",
-                          rest)
-        target = where and (where.group(1) or where.group(2))
-        return (sym.group(2) in JAVA_ENUM_METHODS and target is not None
-                and re.split(r"[.$]", target)[-1] in enums)
-    return all(explained(b) for b in blocks)
-
-
-def java_fields_message(names):
-    """Message d'un harnais qui emploie un champ non relayé : à relire. PURE."""
-    return ("Notation isolée impossible : le harnais emploie %s, que la notation isolée ne relaie "
-            "pas (champ d'instance, champ statique modifiable, constante en étiquette de "
-            "`switch`, méthodes héritées d'une énumération) ; la réponse est à relire."
-            % ", ".join("`%s`" % n for n in names))
-
-
 JAVA_SEALED_DECL = re.compile(
     r"(?<!-)\bsealed\s+(?:(?:public|protected|private|static|abstract|strictfp)\s+)*(?:class|interface)\s+(\w+)")
 JAVA_PRIVATE_NESTED = re.compile(
@@ -5757,13 +5685,14 @@ def student_std_includes(source, lines=()):
     return "".join("#include <%s>\n" % n for n in names[:STUDENT_MAX_INCLUDES])
 
 
-# Macros de SÉLECTION de fonctionnalités que le code soumis définit avant ses en-têtes (`#define
-# _GNU_SOURCE`) : reprises EN TÊTE du noteur avec ses en-têtes — sans elles, `asprintf` ou
-# `strchrnul` du harnais n'étaient pas déclarées (gcc -std=gnu17 ne définit pas _GNU_SOURCE).
-# Liste fermée, valeur vide ou numérique.
+# Macro de SÉLECTION de fonctionnalités que le code soumis définit (`#define _GNU_SOURCE`) :
+# reprise EN TÊTE du noteur avec ses en-têtes — sans elle, `asprintf` ou `strchrnul` du harnais
+# n'étaient pas déclarées (gcc -std=gnu17 ne définit pas _GNU_SOURCE). _GNU_SOURCE SEULE : elle
+# ne fait qu'AJOUTER des déclarations, reprise à tort (sous `#if 0`, après un include) elle ne
+# retire rien. `_POSIX_C_SOURCE`, `_XOPEN_SOURCE`, `_ISOC11_SOURCE`… RETIRENT _DEFAULT_SOURCE
+# (`M_PI` non déclaré) : jamais reprises.
 STUDENT_FEATURE_MACRO = re.compile(
-    r"^[ \t]*#[ \t]*define[ \t]+(_GNU_SOURCE|_POSIX_C_SOURCE|_XOPEN_SOURCE|_DEFAULT_SOURCE"
-    r"|_BSD_SOURCE|_ISOC11_SOURCE|_LARGEFILE64_SOURCE)(?:[ \t]+(\d+L?))?[ \t]*$", re.M)
+    r"^[ \t]*#[ \t]*define[ \t]+(_GNU_SOURCE)(?:[ \t]+(\d+L?))?[ \t]*$", re.M)
 STUDENT_STD_MACROS = ""
 
 
@@ -9900,17 +9829,10 @@ def run_java_rpc(case_dir, env, timeout_s, case_index):
                             os.path.join(private, "nc.out"), os.path.join(private, "nc.err"),
                             preexec_compile)
     if expired or code != 0:
-        # Noteur qui ne compile pas ET harnais qui emploie ce que le bouchon ne reproduit pas
-        # (champ non relayé, constante en `case`, méthodes héritées d'Enum) : relecture, avec
-        # un message qui le dit — jamais « le harnais ne compile pas », que la sonde de
-        # publication prend pour un harnais cassé. Classé APRÈS l'échec seulement : `Math.PI`
-        # ou `t.length` d'un harnais qui compile ne sont pas des champs soumis.
-        nc_err = read_capped(os.path.join(private, "nc.err"))
-        fields = java_harness_fields(report, harness) if not expired else []
-        if fields and java_unrelayed_diagnostic(report, nc_err):
-            return None, java_fields_message(fields)
+        # Forme que le bouchon ne reproduit pas (champ d'instance, méthodes héritées d'Enum…) :
+        # cross_check compile le harnais avec le code soumis et en fait une relecture.
         return None, grader_build_failure(expired, code, "contre la signature du code soumis",
-                                          nc_err)
+                                          read_capped(os.path.join(private, "nc.err")))
 
     # 5. Le serveur de l'étudiant, compilé AVEC ses classes.
     with open(os.path.join(student_src, "MooditServer.java"), "w", encoding="utf-8") as f:
@@ -13281,6 +13203,15 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
         return None, reserved_name_message(
             reserved, "la bibliothèque standard (%s)" % ", ".join(c_harness_headers(ext == "cpp")),
             classes)
+    if cpp and classes:
+        # CLASSE soumise employée par le harnais qui porte le nom d'une FONCTION d'un en-tête
+        # soumis (`struct clock` avec <iostream>) : le vrai programme compile (`struct clock c;`),
+        # mais un bouchon `::clock` désigne la fonction — serveur et noteur ne compilent pas.
+        # Sondée AVEC les en-têtes soumis : notation isolée impossible, relecture.
+        clash = c_reserved_names(sorted(classes), compiler, std, case_dir, env, classes,
+                                 deadline=probe_deadline, student=True)
+        if clash:
+            return None, cpp_class_clash_message(clash)
     if cpp:
         # Noms de premier niveau que le harnais n'emploie PAS mais que les en-têtes du noteur
         # déclarent (`class remove` d'aide, contre remove() de <stdio.h>) : leur bouchon ne
@@ -13311,6 +13242,15 @@ def run_c_rpc(case_dir, env, timeout_s, case_index, compiler, std, ext):
     insts, finsts = cpp_instantiations(model, found)
     return c_rpc_pair(case_dir, env, timeout_s, case_index, compiler, std, student_source,
                       harness, None, model=model, insts=insts, finsts=finsts)
+
+
+def cpp_class_clash_message(names):
+    """Relecture d'une classe soumise, employée par le harnais, homonyme d'une fonction d'un
+    en-tête que le code soumis inclut. PURE (testée)."""
+    return ("Notation isolée impossible : la ou les classes soumises %s portent le nom d'une "
+            "fonction d'un en-tête inclus par le code soumis ; la notation isolée ne peut pas les "
+            "nommer (`::nom` désigne la fonction). La réponse est à relire."
+            % ", ".join(sorted(names)))
 
 
 def cpp_harness_derived(model, harness):
@@ -13812,6 +13752,18 @@ DIRECT_NO_VERDICT = ("Contre-vérification inachevée : le chemin du noteur a re
 # Langages notés par le chemin RPC (RUNNERS) qui ont une contre-vérification.
 DIRECT_LANGUAGES = ("c", "cpp", "java", "csharp", "go", "rust")
 
+# Noteur qui ne compile pas alors que le harnais compile avec le code soumis (cross_check).
+GRADER_LIMIT_REVIEW = ("Notation isolée impossible : le harnais compile avec le code soumis, mais "
+                       "pas contre les bouchons de la notation isolée (forme du code soumis qu'elle "
+                       "ne reproduit pas) ; la réponse est à relire")
+
+
+def grader_limit_message(compile_error):
+    """Message de relecture d'un noteur qui ne compile pas contre un harnais JUSTE (il compile
+    avec le code soumis) : le diagnostic du noteur suit, pour l'enseignant. PURE (testée)."""
+    diag = compile_error.split("\n", 1)[1] if "\n" in compile_error else ""
+    return GRADER_LIMIT_REVIEW + (". Diagnostic du noteur :\n" + diag if diag else ".")
+
 
 def indent_body(code, prefix="    "):
     """Harnais d'un programme DIRECT, mot pour mot (harness_verbatim : `prefix` n'est plus
@@ -13836,10 +13788,11 @@ def direct_c_source(student_source, harness, cpp=False, renames=()):
     call = ("int moodit_r = 0;\n    try { moodit_r = moodit_harnais_direct(); } catch (...) "
             "{ moodit_r = 0; }" if cpp else "int moodit_r = moodit_harnais_direct();")
     # Macros du code soumis retirées APRÈS lui : comme dans le noteur, le harnais et ses en-têtes
-    # ne les voient pas. Sans cela, `#define return return 1 ||` cassait <stdlib.h> et la
+    # ne les voient pas — sauf _GNU_SOURCE, que le noteur reprend aussi (STUDENT_FEATURE_MACRO). Sans cela, `#define return return 1 ||` cassait <stdlib.h> et la
     # contre-vérification n'aboutissait pas (relecture au lieu du 0 mérité).
     undefs = "".join("#undef %s\n" % name for name in dict.fromkeys(
-        C_MACRO_DEFINE.findall(blank_code(student_source or ""))) if name != "main")
+        C_MACRO_DEFINE.findall(blank_code(student_source or "")))
+        if name not in ("main", "_GNU_SOURCE"))
     renamed = "".join("#define %s __moodit_direct_%s\n" % (n, n) for n in renames)
     unrenamed = "".join("#undef %s\n" % n for n in renames)
     return ("#define main __moodit_student_main\n" + renamed + (student_source or "")
@@ -14315,6 +14268,17 @@ def cross_check(language, case_dir, env, timeout_s, case_index, outcome, compile
                 raise
             return DIRECT_CUT, ""
 
+    if compile_error is not None and compile_error.startswith(HARNESS_BUILD_ERROR):
+        # Le NOTEUR ne compile pas : harnais cassé, ou forme du code soumis que les bouchons ne
+        # reproduisent pas (énumération Java employée comme type, champ d'instance, classe
+        # dérivée par le harnais, membre statique objet C++…). Le harnais compilé AVEC le code
+        # soumis, sans rien exécuter, tranche : s'il compile, le harnais n'est pas cassé —
+        # relecture, jamais « le harnais ne compile pas », que la sonde de publication prend
+        # pour une preuve ; sinon le diagnostic reste (publication bloquée sur le code de départ).
+        verdict, _ = direct(build_only=True)
+        if verdict == DIRECT_FAIL:
+            return None, grader_limit_message(compile_error)
+        return outcome, compile_error
     if compile_error is not None:
         if not compile_error.startswith(STUDENT_BUILD_ERROR):
             return outcome, compile_error
